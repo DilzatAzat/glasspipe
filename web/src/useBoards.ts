@@ -1,0 +1,121 @@
+import { useEffect, useState } from 'react'
+import type { Boards, BoardsStore } from './pipeline'
+
+const api = (import.meta.env.VITE_API_URL || 'http://localhost:3100').replace(/\/+$/, '')
+const snapshotUrl = api.endsWith('/api/boards') ? api : `${api}/api/boards`
+const socketUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:3100/ws'
+
+type SocketMessage =
+  | { type: 'snapshot' | 'board_updated'; boards: Boards }
+  | { type: 'pong' }
+
+export type Connection = 'connected' | 'reconnecting' | 'disconnected'
+
+export function useBoards() {
+  const [boards, setBoards] = useState<Boards>()
+  const [connection, setConnection] = useState<Connection>('reconnecting')
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    let socket: WebSocket | undefined
+    let attempt = 0
+    let retry: number | undefined
+    let heartbeat: number | undefined
+    let deadline: number | undefined
+    let request: AbortController | undefined
+
+    async function hydrate() {
+      // An incoming WS snapshot cancels this read, even during response parsing.
+      request?.abort()
+      const controller = new AbortController()
+      request = controller
+      const timeout = window.setTimeout(() => controller.abort(), 8000)
+      try {
+        const res = await fetch(snapshotUrl, { signal: controller.signal, cache: 'no-store' })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const data: BoardsStore = await res.json()
+        if (data.version !== 1 || !data.boards) throw new Error('Invalid snapshot')
+        if (request === controller) setBoards(data.boards)
+      } catch {
+        if (request === controller) setFailed(true)
+      } finally {
+        clearTimeout(timeout)
+      }
+    }
+
+    function disconnect() {
+      clearInterval(heartbeat)
+      clearTimeout(deadline)
+      clearTimeout(retry)
+      if (socket) {
+        socket.onopen = socket.onclose = socket.onerror = socket.onmessage = null
+        socket.close()
+        socket = undefined
+      }
+    }
+
+    function reconnect() {
+      disconnect()
+      const online = navigator.onLine
+      setConnection(online ? 'reconnecting' : 'disconnected')
+      if (online) {
+        retry = window.setTimeout(connect, Math.min(1000 * 2 ** attempt++, 30000))
+      }
+    }
+
+    function connect() {
+      disconnect()
+      setConnection(navigator.onLine ? 'reconnecting' : 'disconnected')
+      void hydrate()
+      if (!navigator.onLine) return
+      try {
+        socket = new WebSocket(socketUrl)
+      } catch {
+        reconnect()
+        return
+      }
+      deadline = window.setTimeout(reconnect, 10000)
+      socket.onclose = socket.onerror = reconnect
+      socket.onopen = () => {
+        clearTimeout(deadline)
+        setConnection('connected')
+        heartbeat = window.setInterval(() => {
+          if (socket?.readyState !== WebSocket.OPEN) return
+          socket.send(JSON.stringify({ type: 'ping' }))
+          deadline = window.setTimeout(reconnect, 8000)
+        }, 15000)
+      }
+      socket.onmessage = ({ data }) => {
+        let message: SocketMessage
+        try {
+          message = JSON.parse(data)
+        } catch {
+          return
+        }
+        if (message?.type === 'pong') {
+          clearTimeout(deadline)
+          attempt = 0
+        } else if ((message?.type === 'snapshot' || message?.type === 'board_updated') && message.boards) {
+          attempt = 0
+          request?.abort()
+          request = undefined
+          // Both message types contain the entire store, including newly created boards.
+          setBoards(message.boards)
+        }
+      }
+    }
+
+    connect()
+    window.addEventListener('online', connect)
+    window.addEventListener('offline', reconnect)
+    return () => {
+      window.removeEventListener('online', connect)
+      window.removeEventListener('offline', reconnect)
+      request?.abort()
+      request = undefined
+      disconnect()
+    }
+  }, [])
+
+  return { boards, connection, failed }
+}
