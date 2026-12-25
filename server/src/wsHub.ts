@@ -40,6 +40,7 @@ export class WsHub {
   broadcast(event: MutatingTool, result: MutationResult<unknown>): void {
     this.sendAll({
       type: 'board_updated',
+      project_name: result.project_name,
       board_id: result.board_id,
       board: result.board,
       boards: result.boards,
@@ -71,7 +72,12 @@ export class WsHub {
         send(ws, { type: 'pong', timestamp: new Date().toISOString() });
       }
     });
-    send(ws, { type: 'snapshot', boards: this.store.snapshot().boards, timestamp: new Date().toISOString() });
+    send(ws, {
+      type: 'snapshot',
+      project_name: this.store.projectName,
+      boards: this.store.snapshot().boards,
+      timestamp: new Date().toISOString(),
+    });
   }
 
   private sendAll(message: object): void {

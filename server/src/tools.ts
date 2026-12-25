@@ -21,6 +21,9 @@ const specShape = {
   outputs: z.array(z.string()).optional(),
 };
 const spec = z.object(specShape);
+const layer = z.string().nullable().describe('Architecture layer / column, e.g. "Client", "Core", "Storage".');
+const modulePath = z.string().nullable().describe('Source path owned by the module, e.g. "server/src/store.ts".');
+const currentTask = z.string().nullable().describe('What the assignee is doing in this module right now. "" or null clears it.');
 const detail = z.object({
   summary: z.string().optional(),
   files_changed: z.array(z.string()).optional(),
@@ -70,6 +73,11 @@ function requireNode(board: PipelineBoard, id: string): PipelineNode {
   return node;
 }
 
+/** Empty strings clear a nullable text field, same as null. */
+function clearable(value: string | null): string | null {
+  return value === '' ? null : value;
+}
+
 /** Drops keys whose value is undefined so merges never erase existing fields. */
 function defined<T extends object>(obj: T): Partial<T> {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
@@ -93,17 +101,22 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
     {
       title: 'Sync pipeline',
       description:
-        'Create or replace a board\'s nodes and edges. Missing status defaults to "todo", missing spec/detail to {}. ' +
-        'Nodes without a position are laid out left-to-right by dependency layer.',
+        "Create or replace a board's architecture: modules (nodes) and data-flow edges. " +
+        'Missing status defaults to "todo", missing spec/detail to {}. Nodes without a position are laid out ' +
+        'left to right: one column per layer (first-seen order) when layers are given, otherwise by dependency depth.',
       inputSchema: {
         board_id: boardId,
         title: z.string().min(1).optional().describe('Display title. Keeps the existing title if omitted.'),
+        description: z.string().optional().describe('Short summary of the system. Keeps the existing one if omitted.'),
         nodes: z
           .array(
             z.object({
               id: z.string().min(1),
               title: z.string().min(1),
+              layer: layer.optional(),
+              module_path: modulePath.optional(),
               assignee: z.string().nullable().optional(),
+              current_task: currentTask.optional(),
               status: status.optional(),
               position: position.optional(),
               spec: spec.optional(),
@@ -150,13 +163,18 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
 
         const result = await write('sync_pipeline', args.board_id, (boards, now) => {
           const existing = boards[args.board_id];
+          const description = args.description ?? existing?.description;
           boards[args.board_id] = {
             board_id: args.board_id,
             title: args.title ?? existing?.title ?? defaultBoardTitle(args.board_id),
+            ...(description !== undefined ? { description } : {}),
             nodes: args.nodes.map((n) => ({
               id: n.id,
               title: n.title,
-              assignee: n.assignee ?? null,
+              layer: clearable(n.layer ?? null),
+              module_path: clearable(n.module_path ?? null),
+              assignee: clearable(n.assignee ?? null),
+              current_task: clearable(n.current_task ?? null),
               status: n.status ?? 'todo',
               position: positions.get(n.id)!,
               spec: n.spec ?? {},
@@ -175,12 +193,15 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
     'assign_task',
     {
       title: 'Assign task',
-      description: 'Set the assignee of a node and merge fields into its spec.',
+      description:
+        'Take over an architecture module: set the assignee, optionally describe the current task, ' +
+        'and optionally merge fields into the module spec. Omit spec to keep the existing definition.',
       inputSchema: {
         board_id: boardId,
         node_id: nodeId,
-        assignee: z.string().min(1).describe('Agent or person taking the task.'),
-        spec: spec.default({}).describe('Fields merged into the node spec; omitted fields are kept.'),
+        assignee: z.string().min(1).describe('Agent taking over the module, e.g. "claude" or "codex".'),
+        current_task: z.string().optional().describe('What the agent is about to do in this module. Omit to keep the current value.'),
+        spec: spec.optional().describe('Fields merged into the module spec; omitted fields are kept.'),
       },
     },
     (args) =>
@@ -188,7 +209,8 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
         const result = await write('assign_task', args.board_id, (boards, now) => {
           const node = requireNode(requireBoard(boards, args.board_id), args.node_id);
           node.assignee = args.assignee;
-          node.spec = { ...node.spec, ...defined(args.spec) };
+          if (args.current_task !== undefined) node.current_task = clearable(args.current_task);
+          if (args.spec) node.spec = { ...node.spec, ...defined(args.spec) };
           node.updated_at = now;
           return node;
         });
@@ -200,23 +222,32 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
     'update_node',
     {
       title: 'Update node',
-      description: 'Change the status and/or assignee of a node. Pass assignee: null to unassign.',
+      description:
+        'Update live takeover state or architecture metadata on a module. ' +
+        'assignee: null releases the module; current_task "" or null clears the task.',
       inputSchema: {
         board_id: boardId,
         node_id: nodeId,
         status: status.optional(),
-        assignee: z.string().nullable().optional(),
+        assignee: z.string().nullable().optional().describe('Agent working on the module; null releases it.'),
+        current_task: currentTask.optional(),
+        layer: layer.optional(),
+        module_path: modulePath.optional(),
       },
     },
     (args) =>
       guarded(async () => {
-        if (args.status === undefined && args.assignee === undefined) {
-          return fail('Nothing to update: pass status and/or assignee.');
+        const fields = ['status', 'assignee', 'current_task', 'layer', 'module_path'] as const;
+        if (fields.every((f) => args[f] === undefined)) {
+          return fail(`Nothing to update: pass at least one of ${fields.join(', ')}.`);
         }
         const result = await write('update_node', args.board_id, (boards, now) => {
           const node = requireNode(requireBoard(boards, args.board_id), args.node_id);
           if (args.status !== undefined) node.status = args.status;
-          if (args.assignee !== undefined) node.assignee = args.assignee;
+          if (args.assignee !== undefined) node.assignee = clearable(args.assignee);
+          if (args.current_task !== undefined) node.current_task = clearable(args.current_task);
+          if (args.layer !== undefined) node.layer = clearable(args.layer);
+          if (args.module_path !== undefined) node.module_path = clearable(args.module_path);
           node.updated_at = now;
           return node;
         });
