@@ -1,9 +1,10 @@
 import { useEffect, useRef } from 'react'
-import { ArrowUpRight, Bot, Clock3, FileCode2, Layers, MousePointerClick, TriangleAlert, X } from 'lucide-react'
+import { ArrowUpRight, Bot, Clock3, FileCode2, GitBranch, Layers, MousePointerClick, TriangleAlert, X } from 'lucide-react'
 import { Status, Agent } from './Status'
 import { KindBadge } from './NodeCard'
 import type { Rollup } from './hierarchy'
-import type { PipelineNode } from './pipeline'
+import { Commits, FileList } from './ActivityRadar'
+import type { NodeLiveActivity, PipelineNode } from './pipeline'
 
 function Items({ values }: { values?: string[] }) {
   if (!values?.length) return '—'
@@ -21,6 +22,9 @@ function Descendants({ summary, navigate }: Navigation) {
     <div className="descendants">
       <h4>内部动态 · {summary.boardCount} 个画布 / {summary.nodeCount} 个节点</h4>
       <p>{summary.active.length} 处活跃，{summary.blocked} 处卡点</p>
+      {(summary.dirty.size > 0 || summary.recent.size > 0) && (
+        <p>内部实时改动 {summary.dirty.size} 文件，近期变更 {summary.recent.size} 文件</p>
+      )}
       {summary.active.map(({ board, node }) => (
         <button key={JSON.stringify([board.board_id, node.id])} className="jump"
           onClick={() => navigate(board.board_id, node.id)}>
@@ -37,7 +41,12 @@ function Descendants({ summary, navigate }: Navigation) {
   )
 }
 
-function Details({ node, summary, navigate }: Navigation & { node: PipelineNode }) {
+interface DetailsProps extends Navigation {
+  node: PipelineNode
+  match?: NodeLiveActivity
+}
+
+function Details({ node, match, summary, navigate }: DetailsProps) {
   const { spec, detail, layer, module_path, current_task } = node
   const agent = node.assignee?.trim()
   return (
@@ -86,6 +95,17 @@ function Details({ node, summary, navigate }: Navigation & { node: PipelineNode 
           <dt>下游输出</dt><dd><Items values={spec.outputs} /></dd>
         </dl>
       </section>
+      {match && (
+        <section className="local-changes" aria-label="实时本地改动与近期提交">
+          <h3><GitBranch size={17} />实时本地改动与近期提交</h3>
+          {!!match.agents.length && <p>关联进程（推测）：{match.agents.join('、')}</p>}
+          <h4>实时修改 · {match.dirty_files.length}</h4>
+          {match.dirty_files.length ? <FileList files={match.dirty_files} /> : <p>无未提交改动</p>}
+          {!!match.recent_files.length && <><h4>近期变更</h4><FileList files={match.recent_files} /></>}
+          <h4>相关提交 · {match.recent_commits.length}</h4>
+          <Commits items={match.recent_commits} />
+        </section>
+      )}
       <section aria-label="Agent 接手与子树动态" className="activity">
         <h3><Bot size={18} />Agent 接手与子树动态<Status status={node.status} /></h3>
         <div aria-live="polite">
@@ -123,7 +143,7 @@ function Details({ node, summary, navigate }: Navigation & { node: PipelineNode 
   )
 }
 
-export function NodeDrawer({ node, close, summary, navigate }: Navigation & { node?: PipelineNode; close: () => void }) {
+export function NodeDrawer({ node, close, summary, navigate, match }: Omit<DetailsProps, 'node'> & { node?: PipelineNode; close: () => void }) {
   const panel = useRef<HTMLElement>(null)
   useEffect(() => {
     if (!node) return
@@ -148,7 +168,7 @@ export function NodeDrawer({ node, close, summary, navigate }: Navigation & { no
         节点详情
         <button className="icon-button" onClick={close} aria-label="关闭详情"><X size={18} /></button>
       </div>
-      {node && <Details node={node} summary={summary} navigate={navigate} key={node.id} />}
+      {node && <Details match={match} node={node} summary={summary} navigate={navigate} key={node.id} />}
     </aside>
   )
 }

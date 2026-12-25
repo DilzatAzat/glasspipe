@@ -31,11 +31,8 @@ export function LayerBands({ nodes }: { nodes: ModuleNode[] }) {
     <ViewportPortal>
       {groups.map(group => {
         const { name, members, left, right } = group
-        // Align normal columns; use individual bounds for hand-positioned rows.
-        const overlaps = groups.some(other => other !== group && other.left < right && other.right > left)
-        const extent = overlaps ? members : nodes
-        const top = Math.min(...extent.map(n => n.position.y)) - 58
-        const bottom = Math.max(...extent.map(n => n.position.y + n.height)) + 18
+        const top = Math.min(...members.map(n => n.position.y)) - 52
+        const bottom = Math.max(...members.map(n => n.position.y + n.height)) + 20
         return (
           <div className="layer-band absolute" key={name}
             style={{ left: left - 16, top, width: right - left + 32, height: bottom - top }}>
@@ -115,7 +112,7 @@ export function ProtocolEdge(props: EdgeProps<Protocol>) {
   const offset = Math.sign(targetX - sourceX) * 22
   const path = detour === undefined ? curve :
     `M${sourceX},${sourceY} h${offset} V${detour} H${targetX - offset} V${targetY} H${targetX}`
-  const width = vertical ? 100 : Math.min(154, Math.max(52, gap - 14))
+  const width = vertical ? 100 : Math.min(154, Math.max(24, gap - 12))
   return (
     <>
       <BaseEdge id={id} path={path} style={style} markerEnd={markerEnd} />

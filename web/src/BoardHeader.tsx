@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
-import { ArrowLeft, Bot, ChevronRight, Folder, Layers, Network, Radio, Workflow } from 'lucide-react'
-import { statuses, type NodeStatus, type PipelineBoard } from './pipeline'
+import { ArrowLeft, Bot, ChevronRight, Folder, Layers, Network, PanelLeftClose, PanelLeftOpen, Radio, Workflow } from 'lucide-react'
+import { statuses, type LiveActivity, type NodeStatus, type PipelineBoard } from './pipeline'
+import { ActivityRadar } from './ActivityRadar'
 import { Status } from './Status'
 import type { Connection } from './useBoards'
 
@@ -12,13 +13,17 @@ const connectionText = {
 
 interface HeaderProps {
   projectName?: string
+  activity?: LiveActivity | null
+  outline: boolean
+  toggleOutline: () => void
   boards: PipelineBoard[]
   path: PipelineBoard[]
   onSwitch: (id: string) => void
   connection: Connection
 }
 
-export function BoardHeader({ projectName, boards, path, onSwitch, connection }: HeaderProps) {
+export function BoardHeader({ projectName, boards, path, onSwitch, connection, activity, outline, toggleOutline }: HeaderProps) {
+  const Toggle = outline ? PanelLeftClose : PanelLeftOpen
   const current = path.at(-1)
   const parent = path.at(-2)
   const tree = current?.view_mode === 'tree'
@@ -37,6 +42,10 @@ export function BoardHeader({ projectName, boards, path, onSwitch, connection }:
   return (
     <header className="relative z-10 shrink-0 bg-white">
       <div className="toolbar flex flex-wrap items-center">
+        <button className="icon-button" aria-expanded={outline} onClick={toggleOutline}
+          aria-controls={outline ? 'outline' : undefined} title={outline ? '收起项目大纲' : '展开项目大纲'}>
+          <Toggle size={20} />
+        </button>
         <h1 className="flex items-center gap-2.5">
           <img width="32" height="32" src="/pipeline.svg" alt="" />
           Glasspipe
@@ -48,21 +57,8 @@ export function BoardHeader({ projectName, boards, path, onSwitch, connection }:
             <span className="truncate">{projectName}</span>
           </div>
         )}
-        {current && (
-          <div className="takeover-count flex items-center gap-1.5">
-            <Bot size={17} />本层 Agent 接管 <strong>{assigned}</strong> 个节点
-          </div>
-        )}
-        {current && (
-          <ul aria-label="当前画布节点状态" className="counts flex items-center">
-            {(Object.keys(statuses) as NodeStatus[]).map(status => (
-              <li key={status} className="flex items-center gap-2">
-                <Status status={status} />
-                <strong className="tabular-nums">{counts[status]}</strong>
-              </li>
-            ))}
-          </ul>
-        )}
+        <div className="ml-auto" />
+        {activity && <ActivityRadar activity={activity} />}
         <div role="status" className="connection flex items-center gap-2" data-connection={connection}>
           <span className="lamp" />
           <span>WS {connectionText[connection]}</span>
@@ -91,6 +87,19 @@ export function BoardHeader({ projectName, boards, path, onSwitch, connection }:
           {current.description && (
             <p className="board-description line-clamp-2" title={current.description}>{current.description}</p>
           )}
+          <div className="board-counts flex items-center">
+            <div className="takeover-count flex items-center gap-1.5">
+              <Bot size={17} />本层接管 <strong>{assigned}</strong>
+            </div>
+            <ul aria-label="当前画布节点状态" className="counts flex items-center">
+              {(Object.keys(statuses) as NodeStatus[]).map(status => (
+                <li key={status} className="flex items-center gap-2">
+                  <Status status={status} />
+                  <strong className="tabular-nums">{counts[status]}</strong>
+                </li>
+              ))}
+            </ul>
+          </div>
         </div>
       )}
       {parent && (
