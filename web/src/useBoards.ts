@@ -1,18 +1,18 @@
 import { useEffect, useState } from 'react'
-import type { Boards, BoardsStore } from './pipeline'
+import type { BoardsStore, Snapshot } from './pipeline'
 
 const api = (import.meta.env.VITE_API_URL || 'http://localhost:3100').replace(/\/+$/, '')
 const snapshotUrl = api.endsWith('/api/boards') ? api : `${api}/api/boards`
 const socketUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:3100/ws'
 
 type SocketMessage =
-  | { type: 'snapshot' | 'board_updated'; boards: Boards }
+  | (Snapshot & { type: 'snapshot' | 'board_updated' })
   | { type: 'pong' }
 
 export type Connection = 'connected' | 'reconnecting' | 'disconnected'
 
 export function useBoards() {
-  const [boards, setBoards] = useState<Boards>()
+  const [snapshot, setSnapshot] = useState<Snapshot>()
   const [connection, setConnection] = useState<Connection>('reconnecting')
   const [failed, setFailed] = useState(false)
 
@@ -35,7 +35,7 @@ export function useBoards() {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const data: BoardsStore = await res.json()
         if (data.version !== 1 || !data.boards) throw new Error('Invalid snapshot')
-        if (request === controller) setBoards(data.boards)
+        if (request === controller) setSnapshot(data)
       } catch {
         if (request === controller) setFailed(true)
       } finally {
@@ -100,7 +100,10 @@ export function useBoards() {
           request?.abort()
           request = undefined
           // Both message types contain the entire store, including newly created boards.
-          setBoards(message.boards)
+          setSnapshot(previous => ({
+            boards: message.boards,
+            project_name: message.project_name ?? previous?.project_name,
+          }))
         }
       }
     }
@@ -117,5 +120,5 @@ export function useBoards() {
     }
   }, [])
 
-  return { boards, connection, failed }
+  return { boards: snapshot?.boards, projectName: snapshot?.project_name, connection, failed }
 }

@@ -5,7 +5,7 @@ import { PipelineCanvas } from './PipelineCanvas'
 import { useBoards } from './useBoards'
 
 export function App() {
-  const { boards, connection, failed } = useBoards()
+  const { boards, projectName, connection, failed } = useBoards()
   const [activeId, setActiveId] = useState('live')
   const [selectedId, setSelectedId] = useState<string>()
   const close = useCallback(() => setSelectedId(undefined), [])
@@ -26,13 +26,13 @@ export function App() {
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden">
-      <BoardHeader boards={tabs} current={current} onSwitch={switchBoard} connection={connection} />
-      <main className="relative min-h-0 flex-1 overflow-clip" data-details={!!selected}>
+      <BoardHeader projectName={projectName} boards={tabs} current={current} onSwitch={switchBoard} connection={connection} />
+      <main key={projectName} className="relative min-h-0 flex-1 overflow-clip" data-details={!!selected}>
         {current ? (
           <PipelineCanvas board={current} open={setSelectedId} selected={selected?.id} close={close} />
         ) : (
           <div role="status" className="empty-state grid h-full place-items-center px-6 text-center text-sm text-slate-600">
-            {boards ? '暂无画布，等待同步流水线。' : failed || connection === 'disconnected'
+            {boards ? '暂无画布，等待同步项目架构。' : failed || connection === 'disconnected'
               ? '暂时无法加载画布，请检查后端连接。恢复后将自动同步。' : '正在同步画布…'}
           </div>
         )}

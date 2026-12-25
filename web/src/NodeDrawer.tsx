@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
-import { Clock3, FileCode2, TriangleAlert, X } from 'lucide-react'
-import { Status, Assignee } from './Status'
+import { Bot, Clock3, FileCode2, Layers, TriangleAlert, X } from 'lucide-react'
+import { Status, Agent } from './Status'
 import type { PipelineNode } from './pipeline'
 
 function Items({ values }: { values?: string[] }) {
@@ -9,43 +9,43 @@ function Items({ values }: { values?: string[] }) {
 }
 
 function Details({ node }: { node: PipelineNode }) {
-  const { spec, detail } = node
+  const { spec, detail, layer, module_path, current_task } = node
+  const agent = node.assignee?.trim()
   return (
     <div className="drawer-body min-h-0 overflow-y-auto">
-      <section>
-        <h2 id="node-name">{node.title}</h2>
-        <p className="mt-1 font-mono text-xs text-slate-500">ID: {node.id}</p>
-        <div className="mt-4 flex flex-wrap items-center gap-3">
-          <Status status={node.status} />
-          <span className="sr-only">负责人</span><Assignee name={node.assignee} />
-        </div>
-      </section>
-      {detail.blocker && (
-        <div role="alert" className="blocker">
-          <h3 className="flex items-center gap-2"><TriangleAlert size={16} />当前卡点</h3>
-          <p>{detail.blocker}</p>
-        </div>
-      )}
-      <section>
-        <h3>职责与输入输出</h3>
-        <p>{spec.responsibility || '暂未填写职责'}</p>
-        <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2">
-          <dt>输入</dt><dd><Items values={spec.inputs} /></dd>
-          <dt>输出</dt><dd><Items values={spec.outputs} /></dd>
+      <h2>{node.title}</h2>
+      <p className="mt-1 font-mono text-xs text-slate-500">ID: {node.id}</p>
+      <section aria-label="模块架构定义">
+        <h3><Layers size={17} />模块架构定义</h3>
+        <dl className="definition">
+          <dt>所属分层</dt><dd>{layer || '未分层'}</dd>
+          <dt>源码路径</dt><dd><code>{module_path || '—'}</code></dd>
+          <dt>模块职责</dt><dd><p>{spec.responsibility || '—'}</p></dd>
+          <dt>上游输入</dt><dd><Items values={spec.inputs} /></dd>
+          <dt>下游输出</dt><dd><Items values={spec.outputs} /></dd>
         </dl>
       </section>
-      <section>
-        <h3>实现总结</h3>
-        <p>{detail.summary || '暂无实现总结'}</p>
-      </section>
-      <section>
-        <h3>改动文件</h3>
+      <section aria-label="Agent 实时接手动态" className="activity">
+        <h3><Bot size={18} />Agent 实时接手动态<Status status={node.status} /></h3>
+        <div aria-live="polite">
+          {agent ? <Agent name={agent} status={node.status} /> : <p>当前空闲 / 无 Agent 占坑</p>}
+          {current_task && <p className="mt-2 font-medium text-slate-800">当前任务：{current_task}</p>}
+        </div>
+        {detail.blocker && (
+          <div role="alert" className="blocker">
+            <h4 className="flex items-center gap-2"><TriangleAlert size={16} />当前卡点</h4>
+            <p>{detail.blocker}</p>
+          </div>
+        )}
+        <h4>改动总结</h4>
+        <p>{detail.summary || '暂无改动总结'}</p>
+        <h4>改动文件</h4>
         {detail.files_changed?.length ? (
           <ul className="grid gap-1.5">
             {detail.files_changed.map((file, i) => (
-              <li key={i} className="flex items-start gap-2 rounded-md bg-slate-50 px-2.5 py-2">
-                <FileCode2 size={15} className="mt-0.5 shrink-0 text-slate-500" />
-                <code className="text-xs leading-5">{file}</code>
+              <li key={i} className="flex items-start gap-2">
+                <FileCode2 size={15} className="mt-1 shrink-0 text-slate-500" />
+                <code>{file}</code>
               </li>
             ))}
           </ul>
@@ -81,9 +81,9 @@ export function NodeDrawer({ node, close }: { node?: PipelineNode; close: () => 
 
   return (
     <aside className="drawer absolute inset-y-0 right-0 flex flex-col bg-white" tabIndex={-1}
-      aria-label="节点详情" inert={!node} ref={panel}>
+      aria-label="模块详情" inert={!node} ref={panel}>
       <div className="drawer-heading flex items-center justify-between">
-        节点详情
+        模块详情
         <button className="icon-button" onClick={close} aria-label="关闭详情"><X size={18} /></button>
       </div>
       {node && <Details node={node} key={node.id} />}
