@@ -1,12 +1,18 @@
 import { autoLayout } from './layout.js';
-import type { NodeStatus, PipelineBoard, PipelineEdge, PipelineNode } from './types.js';
+import type { BoardViewMode, NodeStatus, PipelineBoard, PipelineEdge, PipelineNode } from './types.js';
 
 export function defaultBoardTitle(boardId: string): string {
   return boardId === 'live' ? 'Live Architecture' : boardId;
 }
 
-type SeedNode = Omit<PipelineNode, 'position' | 'updated_at' | 'detail' | 'status' | 'assignee' | 'current_task'> &
-  Partial<Pick<PipelineNode, 'position' | 'detail' | 'status' | 'assignee' | 'current_task'>>;
+type Defaulted = 'position' | 'spec' | 'detail' | 'status' | 'assignee' | 'current_task';
+type SeedNode = Omit<PipelineNode, Defaulted | 'updated_at'> & Partial<Pick<PipelineNode, Defaulted>>;
+
+interface BoardMeta {
+  view_mode?: BoardViewMode;
+  parent_board_id?: string;
+  parent_node_id?: string;
+}
 
 function board(
   board_id: string,
@@ -15,18 +21,32 @@ function board(
   nodes: SeedNode[],
   edges: Omit<PipelineEdge, 'id'>[],
   now: string,
+  meta: BoardMeta = {},
 ): PipelineBoard {
-  const positions = autoLayout(nodes, edges);
+  const view_mode = meta.view_mode ?? 'architecture';
+  const positions = autoLayout(nodes, edges, view_mode);
   return {
     board_id,
     title,
     description,
+    view_mode,
+    parent_board_id: meta.parent_board_id ?? null,
+    parent_node_id: meta.parent_node_id ?? null,
     updated_at: now,
+    // Same defaults sync_pipeline applies, so seeded and synced nodes have one shape.
     nodes: nodes.map((n) => ({
       ...n,
+      kind: n.kind ?? 'module',
+      layer: n.layer ?? null,
+      module_path: n.module_path ?? null,
+      child_board_id: n.child_board_id ?? null,
+      trigger: n.trigger ?? null,
+      outcome: n.outcome ?? null,
+      error_cases: n.error_cases ?? [],
       assignee: n.assignee ?? null,
       current_task: n.current_task ?? null,
       status: n.status ?? ('todo' satisfies NodeStatus),
+      spec: n.spec ?? {},
       detail: n.detail ?? {},
       position: positions.get(n.id)!,
       updated_at: now,
@@ -64,9 +84,10 @@ function liveBoard(now: string): PipelineBoard {
         title: 'Live Canvas UI',
         layer: 'Client / UI',
         module_path: 'web/src/PipelineCanvas.tsx',
+        child_board_id: 'live-canvas-flow',
         status: 'blocked',
         assignee: 'codex',
-        current_task: 'Rendering layer columns and the agent takeover bar on module cards',
+        current_task: 'Wiring the drill-down button to open child boards',
         position: { x: 0, y: 190 },
         spec: {
           responsibility: 'Render boards as layered module cards and apply live updates',
@@ -74,9 +95,9 @@ function liveBoard(now: string): PipelineBoard {
           outputs: ['Architecture canvas', 'Module inspector'],
         },
         detail: {
-          summary: 'Layer columns render; takeover bar styling in progress.',
+          summary: 'Layer columns and takeover bar render; drill-down is next. See the inner flow for details.',
           files_changed: ['web/src/PipelineCanvas.tsx', 'web/src/NodeDrawer.tsx'],
-          blocker: 'Cards overlap when a module title wraps to three lines',
+          blocker: 'Breadcrumb loses its trail after a WS snapshot replaces the boards map',
         },
       },
       {
@@ -150,6 +171,130 @@ function liveBoard(now: string): PipelineBoard {
       { source: 'canvas', target: 'ws-hub', label: 'WS subscribe' },
     ],
     now,
+  );
+}
+
+/**
+ * Behavior tree behind the "Live Canvas UI" module: what happens when a user drills into
+ * a module. codex is stuck on one branch, so the blocker bubbles up to the live board.
+ */
+function canvasFlowBoard(now: string): PipelineBoard {
+  return board(
+    'live-canvas-flow',
+    'Live Canvas UI › Drill-down flow',
+    'User journey for opening a module\'s inner board, including how live updates and errors are handled.',
+    [
+      {
+        id: 'page-canvas',
+        title: 'Architecture canvas',
+        kind: 'page',
+        module_path: 'web/src/PipelineCanvas.tsx',
+        status: 'done',
+        trigger: 'User opens http://localhost:5173 or selects a board tab',
+        outcome: 'Module cards render in layer columns with live agent bars',
+        spec: { responsibility: 'Entry page for every board' },
+      },
+      {
+        id: 'act-drill',
+        title: 'Click "展开内部 ↗" on a card',
+        kind: 'action',
+        module_path: 'web/src/PipelineCanvas.tsx',
+        status: 'in_progress',
+        trigger: 'Click the drill-down button, or double-click a card that has child_board_id',
+        spec: { responsibility: 'Navigate one level down the board hierarchy' },
+      },
+      {
+        id: 'br-child-exists',
+        title: 'Child board exists in store?',
+        kind: 'branch',
+        status: 'done',
+        trigger: 'boards[node.child_board_id] lookup',
+        spec: { responsibility: 'Guard against dangling drill-down links' },
+      },
+      {
+        id: 'out-subboard',
+        title: 'Sub-board opens with breadcrumb',
+        kind: 'outcome',
+        module_path: 'web/src/BoardHeader.tsx',
+        status: 'done',
+        outcome: 'Canvas switches to the child board; breadcrumb shows every ancestor plus "← 返回上一层"',
+      },
+      {
+        id: 'err-missing-child',
+        title: 'Dangling child_board_id',
+        kind: 'error',
+        status: 'done',
+        error_cases: [
+          {
+            condition: 'node.child_board_id points to a board that is not in the store',
+            code: 'CHILD_BOARD_MISSING',
+            message: '子画布不存在或已被删除',
+            suggestion: 'Ask the agent to sync_pipeline the child board, or clear child_board_id with update_node',
+          },
+        ],
+      },
+      {
+        id: 'act-live-update',
+        title: 'Receive board_updated while drilled in',
+        kind: 'action',
+        module_path: 'web/src/useBoards.ts',
+        status: 'blocked',
+        assignee: 'codex',
+        current_task: 'Keeping the breadcrumb trail stable across WS snapshots',
+        trigger: 'WS message { type: "board_updated" } or a reconnect snapshot',
+        detail: {
+          summary: 'Updates re-render the current sub-board correctly.',
+          files_changed: ['web/src/useBoards.ts'],
+          blocker: 'Breadcrumb loses its trail after a WS snapshot replaces the boards map',
+        },
+      },
+      {
+        id: 'br-board-still-there',
+        title: 'Current board still exists?',
+        kind: 'branch',
+        status: 'todo',
+        trigger: 'Check boards[currentBoardId] after each update',
+      },
+      {
+        id: 'out-rerender',
+        title: 'Cards update in place',
+        kind: 'outcome',
+        status: 'done',
+        outcome: 'Changed cards animate; viewport and breadcrumb stay where they were',
+      },
+      {
+        id: 'err-board-removed',
+        title: 'Board removed while viewing',
+        kind: 'error',
+        status: 'todo',
+        error_cases: [
+          {
+            condition: 'The board being viewed disappears from a snapshot',
+            code: 'BOARD_GONE',
+            message: '当前画布已被移除，已返回上一层',
+            suggestion: 'Navigate to the nearest ancestor that still exists',
+          },
+          {
+            condition: 'WebSocket closes and reconnect attempts keep failing',
+            code: 'WS_OFFLINE',
+            message: '实时连接已断开，正在重连…',
+            suggestion: 'Check that the server on port 3100 is running',
+          },
+        ],
+      },
+    ],
+    [
+      { source: 'page-canvas', target: 'act-drill', label: 'click' },
+      { source: 'page-canvas', target: 'act-live-update', label: 'WS push' },
+      { source: 'act-drill', target: 'br-child-exists' },
+      { source: 'br-child-exists', target: 'out-subboard', label: 'yes' },
+      { source: 'br-child-exists', target: 'err-missing-child', label: 'no' },
+      { source: 'act-live-update', target: 'br-board-still-there' },
+      { source: 'br-board-still-there', target: 'out-rerender', label: 'yes' },
+      { source: 'br-board-still-there', target: 'err-board-removed', label: 'no' },
+    ],
+    now,
+    { view_mode: 'tree', parent_board_id: 'live', parent_node_id: 'canvas' },
   );
 }
 
@@ -249,5 +394,9 @@ function ragReferenceBoard(now: string): PipelineBoard {
 
 /** Boards written on first boot so the UI has something to show. */
 export function createSeedBoards(now: string): Record<string, PipelineBoard> {
-  return { live: liveBoard(now), 'ref-rag-agent': ragReferenceBoard(now) };
+  return {
+    live: liveBoard(now),
+    'live-canvas-flow': canvasFlowBoard(now),
+    'ref-rag-agent': ragReferenceBoard(now),
+  };
 }

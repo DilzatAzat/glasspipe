@@ -1,8 +1,27 @@
-// Shared data schema. Must stay in sync with docs/CONTRACT.md §3 (V0.2).
+// Shared data schema. Must stay in sync with docs/CONTRACT.md §2 (V0.3).
 
 export type NodeStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
 
 export const NODE_STATUSES = ['todo', 'in_progress', 'blocked', 'done'] as const;
+
+export type NodeKind = 'module' | 'page' | 'action' | 'branch' | 'outcome' | 'error';
+
+export const NODE_KINDS = ['module', 'page', 'action', 'branch', 'outcome', 'error'] as const;
+
+export type BoardViewMode = 'architecture' | 'tree';
+
+export const BOARD_VIEW_MODES = ['architecture', 'tree'] as const;
+
+export interface ErrorCase {
+  /** Exact condition that triggers the error, e.g. "File exceeds 20 MB". */
+  condition: string;
+  /** HTTP status or internal code, e.g. "413", "ZIP_SLIP". */
+  code?: string;
+  /** Exact user-facing message. */
+  message: string;
+  /** Recovery guidance shown to the user or agent. */
+  suggestion?: string;
+}
 
 export interface NodeSpec {
   responsibility?: string;
@@ -25,10 +44,19 @@ export interface PipelineNode {
   id: string;
   /** Architecture module name. */
   title: string;
+  /** Node role; missing means "module". */
+  kind?: NodeKind;
   /** Architectural layer / column, e.g. "Client", "Gateway", "Core", "Storage". */
   layer?: string | null;
   /** Source path owned by the module, e.g. "server/src/mcpHttp.ts". */
   module_path?: string | null;
+  /** Board to drill down into from this node. */
+  child_board_id?: string | null;
+  /** User action, event or API call that triggers this node. */
+  trigger?: string | null;
+  /** Success output, UI state or side effect this node produces. */
+  outcome?: string | null;
+  error_cases?: ErrorCase[];
   /** Agent currently working on the module; null when nobody holds it. */
   assignee?: string | null;
   /** Short live description of what the assignee is doing right now. */
@@ -51,6 +79,10 @@ export interface PipelineBoard {
   board_id: string;
   title: string;
   description?: string;
+  /** Missing means "architecture". */
+  view_mode?: BoardViewMode;
+  parent_board_id?: string | null;
+  parent_node_id?: string | null;
   nodes: PipelineNode[];
   edges: PipelineEdge[];
   updated_at: string;

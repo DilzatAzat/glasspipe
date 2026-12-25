@@ -1,7 +1,9 @@
-import type { Position } from './types.js';
+import type { BoardViewMode, Position } from './types.js';
 
 export const LAYOUT_X_GAP = 340;
 export const LAYOUT_Y_GAP = 190;
+export const TREE_X_STEP = 360;
+export const TREE_Y_LEAF_STEP = 185;
 
 interface LayoutNode {
   id: string;
@@ -14,8 +16,17 @@ interface LayoutEdge {
   target: string;
 }
 
+/** Lays out nodes without a position: tree layout for "tree" boards, layer columns otherwise. */
+export function autoLayout(
+  nodes: LayoutNode[],
+  edges: LayoutEdge[],
+  viewMode: BoardViewMode = 'architecture',
+): Map<string, Position> {
+  return viewMode === 'tree' ? treeLayout(nodes, edges) : architectureLayout(nodes, edges);
+}
+
 /**
- * Computes left-to-right coordinates for nodes that have no explicit position.
+ * Architecture layout: computes left-to-right coordinates for nodes without a position.
  *
  * Columns:
  * - If any node has a `layer`, each distinct layer becomes one column, in the order the
@@ -26,7 +37,7 @@ interface LayoutEdge {
  * column is centred against the tallest one. Explicitly positioned nodes are kept as is;
  * an auto-placed node moves down until it no longer overlaps any already-placed node.
  */
-export function autoLayout(nodes: LayoutNode[], edges: LayoutEdge[]): Map<string, Position> {
+function architectureLayout(nodes: LayoutNode[], edges: LayoutEdge[]): Map<string, Position> {
   const column = nodes.some((n) => n.layer) ? layerColumns(nodes) : depthColumns(nodes, edges);
 
   const auto = nodes.filter((n) => !n.position);
@@ -57,8 +68,116 @@ export function autoLayout(nodes: LayoutNode[], edges: LayoutEdge[]): Map<string
   return result;
 }
 
-function overlaps(a: Position, b: Position): boolean {
-  return Math.abs(a.x - b.x) < LAYOUT_X_GAP && Math.abs(a.y - b.y) < LAYOUT_Y_GAP;
+function overlaps(a: Position, b: Position, xGap = LAYOUT_X_GAP, yGap = LAYOUT_Y_GAP): boolean {
+  return Math.abs(a.x - b.x) < xGap && Math.abs(a.y - b.y) < yGap;
+}
+
+/**
+ * Tree layout, left to right.
+ *
+ * 1. Roots are nodes with in-degree 0 that have at least one outgoing edge. A BFS from
+ *    each root (in node order) claims every node it reaches, so a node reachable from two
+ *    parents (a DAG merge) is drawn once, under the parent that reached it first.
+ * 2. Depth is the X column (TREE_X_STEP). Every leaf gets its own vertical band of
+ *    TREE_Y_LEAF_STEP; a parent is centred between its first and last direct child. Bands
+ *    never overlap, so no two cards collide.
+ * 3. Nodes not reached from any root sit on a cycle (or hang off one). Each such group is
+ *    laid out the same way below the main forest, starting from its first node in input order.
+ * 4. Nodes with no edges at all are placed in one row along the bottom.
+ * 5. Nodes with an explicit position keep it. A subtree that would collide with one moves
+ *    down as a block until it is clear, so parents stay centred.
+ */
+function treeLayout(nodes: LayoutNode[], edges: LayoutEdge[]): Map<string, Position> {
+  const ids = nodes.map((n) => n.id);
+  const known = new Set(ids);
+  const outgoing = new Map<string, string[]>(ids.map((id) => [id, []]));
+  const indegree = new Map<string, number>(ids.map((id) => [id, 0]));
+  const linked = new Set<string>();
+  for (const e of edges) {
+    if (!known.has(e.source) || !known.has(e.target) || e.source === e.target) continue;
+    const out = outgoing.get(e.source)!;
+    if (out.includes(e.target)) continue;
+    out.push(e.target);
+    indegree.set(e.target, indegree.get(e.target)! + 1);
+    linked.add(e.source).add(e.target);
+  }
+
+  // Spanning forest: BFS claims each node once.
+  const claimed = new Set<string>();
+  const children = new Map<string, string[]>(ids.map((id) => [id, []]));
+  const trees: string[] = [];
+  const grow = (root: string) => {
+    claimed.add(root);
+    trees.push(root);
+    const queue = [root];
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      for (const next of outgoing.get(id)!) {
+        if (claimed.has(next)) continue;
+        claimed.add(next);
+        children.get(id)!.push(next);
+        queue.push(next);
+      }
+    }
+  };
+  for (const id of ids) if (linked.has(id) && indegree.get(id) === 0) grow(id);
+  for (const id of ids) if (linked.has(id) && !claimed.has(id)) grow(id);
+
+  // Manually positioned cards are fixed obstacles for everything auto-placed.
+  const result = new Map<string, Position>();
+  const obstacles: Position[] = [];
+  for (const n of nodes) {
+    if (!n.position) continue;
+    result.set(n.id, { x: n.position.x, y: n.position.y });
+    obstacles.push(n.position);
+  }
+  const hits = (p: Position) => obstacles.some((o) => overlaps(o, p, TREE_X_STEP, TREE_Y_LEAF_STEP));
+
+  // Depth-first: each leaf takes the next free band, each parent is centred on its first
+  // and last direct child. If any card of a finished subtree hits an obstacle, the whole
+  // subtree moves down together, so centring survives and bands stay disjoint.
+  const computed = new Map<string, Position>();
+  let cursor = 0;
+  const place = (id: string, depth: number): string[] => {
+    const x = depth * TREE_X_STEP;
+    const kids = children.get(id)!;
+    if (kids.length === 0) {
+      let y = cursor;
+      while (hits({ x, y })) y += TREE_Y_LEAF_STEP;
+      computed.set(id, { x, y });
+      cursor = y + TREE_Y_LEAF_STEP;
+      return [id];
+    }
+    const members = kids.flatMap((k) => place(k, depth + 1));
+    const first = computed.get(kids[0])!.y;
+    const last = computed.get(kids[kids.length - 1])!.y;
+    computed.set(id, { x, y: (first + last) / 2 });
+    members.push(id);
+    let shift = 0;
+    while (members.some((m) => hits({ x: computed.get(m)!.x, y: computed.get(m)!.y + shift }))) {
+      shift += TREE_Y_LEAF_STEP;
+    }
+    if (shift > 0) {
+      for (const m of members) computed.get(m)!.y += shift;
+      cursor += shift;
+    }
+    return members;
+  };
+  for (const root of trees) place(root, 0);
+
+  // Nodes without edges: one row under everything else.
+  ids
+    .filter((id) => !linked.has(id))
+    .forEach((id, i) => {
+      const pos = { x: i * TREE_X_STEP, y: cursor };
+      while (hits(pos)) pos.y += TREE_Y_LEAF_STEP;
+      computed.set(id, pos);
+    });
+
+  for (const n of nodes) {
+    if (!n.position) result.set(n.id, computed.get(n.id)!);
+  }
+  return result;
 }
 
 function layerColumns(nodes: LayoutNode[]): Map<string, number> {
