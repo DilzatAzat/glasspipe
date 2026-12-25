@@ -94,7 +94,7 @@ export interface BoardsStore {
 
 - When `view_mode === 'tree'` and nodes omit `position`:
   - Compute a clean **left-to-right hierarchical tree layout** from root(s) (in-degree 0) following directed edges:
-    - Depth along X axis (`xStep = 350`), non-overlapping vertical subtree bands along Y axis (`yLeafStep = 175`), parent vertically centered across its direct children!
+    - Depth along X axis (`xStep = 360`), non-overlapping vertical subtree bands along Y axis (`yLeafStep = 185`), parent vertically centered across its direct children!
     - Disconnected or cyclic leftovers are placed cleanly below without overlapping any placed node.
     - Explicit manual `position` coordinates are always preserved.
 - When `view_mode === 'architecture'` (or omitted):
