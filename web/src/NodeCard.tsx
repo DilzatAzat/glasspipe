@@ -1,11 +1,11 @@
 import { useEffect, useRef } from 'react'
-import { ArrowUpRight, Box, CircleCheck, GitFork, MousePointerClick, PanelsTopLeft, TriangleAlert } from 'lucide-react'
+import { ArrowUpRight, Box, CircleAlert, CircleCheck, GitFork, MousePointerClick, PanelsTopLeft, TriangleAlert } from 'lucide-react'
 import { ModulePorts } from './Architecture'
 import { Agent, agentStyle } from './Status'
-import { statuses, type NodeKind, type PipelineNode } from './pipeline'
+import { statuses, type NodeKind, type NodeLiveActivity, type PipelineNode } from './pipeline'
 import type { Rollup } from './hierarchy'
 
-const kinds = {
+export const kinds = {
   module: { label: '模块', icon: Box },
   page: { label: '页面', icon: PanelsTopLeft },
   action: { label: '交互', icon: MousePointerClick },
@@ -24,7 +24,7 @@ function preview(node: PipelineNode) {
   if (node.kind === 'error' && first) return [first.code, first.message].filter(Boolean).join(' · ')
   if (node.outcome && (node.kind === 'outcome' || !node.trigger)) return `产出：${node.outcome}`
   if (node.trigger) return `触发：${node.trigger}`
-  return ''
+  return first?.message ?? ''
 }
 
 export interface CardData extends Record<string, unknown> {
@@ -33,40 +33,55 @@ export interface CardData extends Record<string, unknown> {
   open: (id: string) => void
   navigate: (id: string) => void
   tree: boolean
+  match?: NodeLiveActivity
+  layout: ReturnType<typeof cardLayout>
 }
 
-// Keep the entire card within the tree's 175px row pitch even when both
-// direct and descendant activity are present. Full text lives in the drawer.
-export function cardLayout(node: PipelineNode, summary?: Rollup) {
-  const content = 60 + (node.module_path ? 16 : 0) + (preview(node) ? 16 : 0)
-  const own = node.assignee?.trim() ? (node.current_task ? 42 : 24) : 0
-  const child = summary ? (summary.active.length ? 48 : 26) : 0
-  const compact = content + own + child > 164
-  const base = content + (compact ? 24 : own) + child
-  // Approximate CJK characters as two columns when reserving a second title line.
-  const wrap = base <= 143 && node.title.replace(/[^\x00-\x7f]/g, 'xx').length > 24
-  return { width: 240, height: base + (wrap ? 21 : 0), compact, wrap }
+const measure = document.createElement('canvas').getContext('2d')!
+measure.font = `600 15px ${getComputedStyle(document.documentElement).fontFamily}`
+
+function hasActivity(summary: Rollup) {
+  return summary.active.length > 0 || summary.dirty.size > 0 || summary.recent.size > 0
+}
+
+// Match the Flow bounds to the visible rows, including multi-line titles. Only
+// compress the footers when a fully populated card approaches the 210px pitch.
+export function cardLayout(node: PipelineNode, tree: boolean, summary?: Rollup) {
+  const wrap = measure.measureText(node.title).width > 262
+  const body = 72 + (wrap ? 21 : 0) + (tree ? (preview(node) ? 42 : 0) : (node.module_path ? 22 : 0))
+  const agent = node.assignee?.trim() ? (node.current_task ? 46 : 28) : 0
+  const child = summary ? (hasActivity(summary) ? 60 : 32) : 0
+  const compact = body + agent + child > 198
+  const height = body + (compact && agent ? 28 : agent) + child
+  return { width: 296, height: Math.min(height, 198), dense: height > 198, compact }
 }
 
 function Bubble({ summary }: { summary: Rollup }) {
-  const names = [...new Set(summary.active.map(({ node }) => node.assignee?.trim()).filter(Boolean))]
+  const { dirty, recent, active, blocked } = summary
+  const names = [...new Set(active.map(({ node }) => node.assignee?.trim()).filter(Boolean))]
+  const local = dirty.size ? `实时改动 · ${dirty.size} 文件` : recent.size ? `近期变更 · ${recent.size} 文件` : ''
+  const agent = names.length > 1 ? `${names[0]} +${names.length - 1}` : names[0]
+  const label = active.length ? `内部施工${agent ? `：${agent}` : ''}` : `内部${local}`
   return (
-    <span className="bubble flex items-center gap-1.5" title={names.join('、')}>
+    <span className="bubble flex items-center gap-1.5" data-recent={!active.length && !dirty.size}
+      title={[names.join('、'), local].filter(Boolean).join(' · ')}>
       <span className="lamp shrink-0" />
-      <span className="truncate">{names.length > 1 ? `内部：${names[0]} +${names.length - 1}` : `内部施工${names.length ? `：${names[0]}` : ''}`}</span>
-      <span className="ml-auto shrink-0">{summary.active.length} 处活跃</span>
-      {summary.blocked > 0 && <strong className="shrink-0">{summary.blocked} 处卡点</strong>}
+      <span className="truncate">{label}</span>
+      {active.length > 0 && <span className="ml-auto shrink-0">{active.length} 处活跃</span>}
+      {blocked > 0 && <strong className="shrink-0">{blocked} 处卡点</strong>}
+      {active.length > 0 && local && <span className="shrink-0">{dirty.size ? `${dirty.size} 文件改动` : '近期变更'}</span>}
     </span>
   )
 }
 
 export function NodeCard({ data, selected }: { data: CardData; selected: boolean }) {
-  const { module: node, summary, open, navigate, tree } = data
+  const { module: node, summary, open, navigate, tree, match } = data
   const { id, title, layer, status, kind = 'module', module_path, current_task, detail } = node
   const agent = node.assignee?.trim()
   const errors = node.error_cases?.length ?? 0
+  const crowded = !!match?.dirty_files.length && errors > 0
   const text = preview(node)
-  const { compact, wrap } = cardLayout(node, summary)
+  const { compact, dense } = data.layout
   const timer = useRef<number>(undefined)
   useEffect(() => () => clearTimeout(timer.current), [])
 
@@ -79,7 +94,7 @@ export function NodeCard({ data, selected }: { data: CardData; selected: boolean
     <>
       <ModulePorts />
       <div className="module-card flex h-full w-full flex-col" data-kind={kind}
-        data-status={status} data-selected={selected} data-compact={compact}>
+        data-status={status} data-live={!!match?.dirty_files.length} data-selected={selected} data-compact={compact} data-dense={dense}>
         <button type="button" className="inspect flex min-h-0 w-full flex-1 flex-col text-left" aria-expanded={selected}
           onClick={event => {
             // Don't let opening the inspector move the card between clicks.
@@ -88,18 +103,25 @@ export function NodeCard({ data, selected }: { data: CardData; selected: boolean
             timer.current = window.setTimeout(() => open(id), 280)
           }} onBlur={() => clearTimeout(timer.current)} onDoubleClick={drill}>
           <span className="module-body w-full flex-1">
-            <span className="module-meta flex items-center gap-1.5">
+            <span className="module-meta flex items-center gap-1.5" data-crowded={crowded}>
               <KindBadge kind={kind} />
-              {!tree && layer && <span className="truncate" title={layer}>{layer}</span>}
+              {!tree && !crowded && layer && <span className="truncate" title={layer}>{layer}</span>}
               <span className="ml-auto" />
-              {errors > 0 && <span className="error-count"><TriangleAlert size={12} />{errors} 种报错</span>}
-              {detail.blocker && <span title={detail.blocker} className="text-red-600"><TriangleAlert size={14} aria-label="存在卡点" /></span>}
+              {match?.dirty_files.length ? (
+                <span className="passive-dirty"><span className="lamp" />实时改动 · {match.dirty_files.length} 文件</span>
+              ) : match?.recent_files.length ? <span className="passive-recent">近期变更</span> : null}
+              {errors > 0 && (
+                <span className="error-count" title={`${errors} 种报错`}>
+                  <TriangleAlert size={12} />{errors}<span className={crowded ? 'sr-only' : ''}>种报错</span>
+                </span>
+              )}
+              {detail.blocker && <span title={detail.blocker} className="text-red-600"><CircleAlert size={14} aria-label="存在卡点" /></span>}
               <span className="lamp shrink-0" style={{ background: statuses[status].color }}
                 title={statuses[status].text} aria-label={statuses[status].text} />
             </span>
-            <span className={`module-title ${wrap ? 'line-clamp-2' : 'block truncate'}`} title={title}>{title}</span>
-            {module_path && <code className="module-path block truncate" title={module_path}>{module_path}</code>}
-            {text && <span className="node-preview block truncate" title={text}>{text}</span>}
+            <span className="module-title line-clamp-2" title={title}>{title}</span>
+            {!tree && module_path && <code className="module-path block truncate" title={module_path}>{module_path}</code>}
+            {tree && text && <span className="node-preview line-clamp-2" title={text}>{text}</span>}
           </span>
           {agent && (
             <span className="agent-strip block w-full" style={agentStyle(agent)}>
@@ -107,7 +129,7 @@ export function NodeCard({ data, selected }: { data: CardData; selected: boolean
               {current_task && <span className="block truncate" title={current_task}>{current_task}</span>}
             </span>
           )}
-          {summary && summary.active.length > 0 && <Bubble summary={summary} />}
+          {summary && hasActivity(summary) && <Bubble summary={summary} />}
         </button>
         {summary && (
           <button className="drill nodrag" onClick={drill} title={`${summary.child.title}：本层 ${summary.child.nodes.length} 个节点，含下级共 ${summary.nodeCount} 个节点`}>

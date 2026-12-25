@@ -66,7 +66,45 @@ export interface BoardsStore {
   boards: Record<string, PipelineBoard>
 }
 
-export type Snapshot = Pick<BoardsStore, 'project_name' | 'boards'>
+export interface DetectedAgentProcess {
+  pid: number
+  agent: string
+  cwd: string
+  worktree?: string | null
+  branch?: string | null
+}
+
+export interface RecentCommit {
+  hash: string
+  timestamp: string
+  subject: string
+  files: string[]
+}
+
+export interface NodeLiveActivity {
+  dirty_files: string[]
+  recent_files: string[]
+  recent_commits: Omit<RecentCommit, 'files'>[]
+  agents: string[]
+  last_active_at: string | null
+}
+
+export interface LiveActivity {
+  project_dir: string
+  project_name: string
+  scanned_at: string
+  active_agents: DetectedAgentProcess[]
+  worktrees: { path: string; branch: string | null; dirty_count: number; is_main: boolean }[]
+  dirty_files: string[]
+  recent_commits: RecentCommit[]
+  recent_reports: { name: string; title?: string; updated_at: string }[]
+  node_matches: Record<string, NodeLiveActivity>
+}
+
+// The watcher overlay is transient, never part of the persisted BoardsStore.
+export type Snapshot = Pick<BoardsStore, 'project_name' | 'boards'> & {
+  live_activity?: LiveActivity | null
+}
 
 export const statuses = {
   todo: { text: '待处理', color: '#8997aa' },

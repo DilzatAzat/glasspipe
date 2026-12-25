@@ -5,19 +5,16 @@ import {
   type OnNodesChange, type XYPosition,
 } from '@xyflow/react'
 import { Maximize, Minus, Plus } from 'lucide-react'
-import { statuses, type PipelineBoard } from './pipeline'
+import { statuses, type PipelineBoard, type PipelineNode, type NodeLiveActivity } from './pipeline'
 import { NodeCard, cardLayout } from './NodeCard'
 import type { Rollup } from './hierarchy'
 import { LayerBands, ProtocolEdge, edgesFor, type ModuleNode } from './Architecture'
 
 const nodeTypes = { module: NodeCard }
 const edgeTypes = { protocol: ProtocolEdge }
-const architectureFit = { padding: { x: '5%', top: '86px', bottom: '102px' }, maxZoom: 1.2 } as const
+const fitOptions = { minZoom: 0.8, maxZoom: 1.05, padding: 0.14 }
 
-const treeFit = { padding: { left: '4%', right: '14%', top: '24px', bottom: '65px' }, maxZoom: 1.2 } as const
-
-function CanvasTools({ layout, tree }: { layout: string; tree: boolean }) {
-  const fitOptions = tree ? treeFit : architectureFit
+function CanvasTools({ layout, selected }: { layout: string; selected?: string }) {
   const { zoomIn, zoomOut, zoomTo, fitView } = useReactFlow()
   const { zoom } = useViewport()
   const width = useStore(state => state.width)
@@ -25,8 +22,10 @@ function CanvasTools({ layout, tree }: { layout: string; tree: boolean }) {
 
   // Reframe a replaced graph or resized pane, never a status update or local drag.
   useEffect(() => {
-    if (width && height) void fitView({ ...fitOptions, duration: 220 })
-  }, [layout, width, height, fitView, fitOptions])
+    if (width && height) void fitView({
+      ...fitOptions, duration: 220, nodes: selected ? [{ id: selected }] : undefined,
+    })
+  }, [layout, width, height, fitView, selected])
 
   return (
     <Panel position="bottom-left" className="canvas-tools flex items-center" aria-label="画布缩放">
@@ -48,9 +47,10 @@ interface CanvasProps {
   selected?: string
   open: (id: string) => void
   close: () => void
+  matches: Map<PipelineNode, NodeLiveActivity>
 }
 
-export function PipelineCanvas({ board, selected, open, close, summaries, navigate }: CanvasProps) {
+export function PipelineCanvas({ board, selected, open, close, summaries, navigate, matches }: CanvasProps) {
   const tree = board.view_mode === 'tree'
   // The protocol has no position mutation. Bind a local move to its server origin.
   const [moves, setMoves] = useState(new Map<string, XYPosition>())
@@ -74,13 +74,14 @@ export function PipelineCanvas({ board, selected, open, close, summaries, naviga
   }, [origins])
   const nodes: ModuleNode[] = board.nodes.map(module => {
     const summary = summaries.get(module.id)
-    const { width, height } = cardLayout(module, summary)
+    const dimensions = cardLayout(module, tree, summary)
+    const { width, height } = dimensions
     return {
       id: module.id,
       type: 'module',
       width, height, measured: { width, height },
       position: moves.get(origins.get(module.id)!) ?? module.position,
-      data: { module, open, summary, navigate, tree },
+      data: { module, open, summary, navigate, tree, layout: dimensions, match: matches.get(module) },
       selected: selected === module.id,
     }
   })
@@ -99,10 +100,10 @@ export function PipelineCanvas({ board, selected, open, close, summaries, naviga
       <ReactFlow<ModuleNode> key={board.board_id} nodes={nodes} nodeTypes={nodeTypes} edgeTypes={edgeTypes} edges={edges}
         nodesConnectable={false} elementsSelectable={false} deleteKeyCode={null}
         nodesFocusable={false} edgesFocusable={false} onNodesChange={onNodesChange}
-        onPaneClick={close} minZoom={0.05} maxZoom={2.5} fitView fitViewOptions={tree ? treeFit : architectureFit}>
+        onPaneClick={close} panOnScroll minZoom={0.35} maxZoom={2.5} fitView fitViewOptions={fitOptions}>
         <Background variant={BackgroundVariant.Dots} gap={20} size={1.15} color="#cbd5e1" />
         {!tree && <LayerBands nodes={nodes} />}
-        <CanvasTools layout={layout} tree={tree} />
+        <CanvasTools layout={layout} selected={selected} />
         <MiniMap<ModuleNode> pannable zoomable ariaLabel="画布缩略图" nodeBorderRadius={10}
           nodeColor={node => statuses[node.data.module.status].color}
           maskColor="rgba(226,232,240,0.65)" maskStrokeColor="#adc5ef" />

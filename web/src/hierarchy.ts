@@ -1,14 +1,30 @@
-import type { BoardsStore, PipelineBoard, PipelineNode } from './pipeline'
+import type { BoardsStore, LiveActivity, NodeLiveActivity, PipelineBoard, PipelineNode } from './pipeline'
 
 export interface Rollup {
   child: PipelineBoard
   nodeCount: number
   boardCount: number
   blocked: number
+  dirty: Set<string>
+  recent: Set<string>
   active: { board: PipelineBoard; node: PipelineNode }[]
 }
 
-export function hierarchy(boards: BoardsStore['boards'] = {}) {
+function blocked(node: PipelineNode) {
+  return node.status === 'blocked' || !!node.detail.blocker?.trim()
+}
+
+function active(node: PipelineNode) {
+  return blocked(node) || node.status === 'in_progress' || !!node.assignee?.trim()
+}
+
+const labels = { recent: '近期变更', active: 'Agent 活跃', dirty: '实时改动', blocked: '存在卡点' }
+const priorities = { recent: 1, active: 2, dirty: 3, blocked: 4 }
+type Signal = keyof typeof priorities
+
+export type Hierarchy = ReturnType<typeof hierarchy>
+
+export function hierarchy(boards: BoardsStore['boards'] = {}, activity?: LiveActivity | null) {
   const all = Object.values(boards)
   const byId = new Map(all.map(board => [board.board_id, board]))
   const parents = new Map<PipelineBoard, PipelineBoard>()
@@ -32,6 +48,53 @@ export function hierarchy(boards: BoardsStore['boards'] = {}) {
   }
   const roots = all.filter(board => board.board_id === 'live' || !parents.has(board))
     .sort((a, b) => Number(b.board_id === 'live') - Number(a.board_id === 'live'))
+
+  // Propagate the strongest signal along every incoming link, including shared
+  // subgraphs. Each entry can only increase four times, even in a cycle.
+  const matches = new Map<PipelineNode, NodeLiveActivity>()
+  type Entry = PipelineBoard | PipelineNode
+  const owners = new Map<Entry, Entry[]>()
+  const signals = new Map<Entry, Signal>()
+  const pending: Entry[] = []
+  function link(child: Entry, parent: Entry) {
+    if (!owners.has(child)) owners.set(child, [])
+    owners.get(child)!.push(parent)
+  }
+  function mark(entry: Entry, signal: Signal) {
+    const previous = signals.get(entry)
+    if (previous && priorities[previous] >= priorities[signal]) return
+    signals.set(entry, signal)
+    pending.push(entry)
+  }
+  const unowned = new Map<PipelineBoard, PipelineBoard[]>()
+  for (const board of all) {
+    for (const node of board.nodes) {
+      link(node, board)
+      const child = children.get(node)
+      if (child) link(child, node)
+      const match = activity?.node_matches[`${board.board_id}:${node.id}`]
+      if (match) matches.set(node, match)
+      if (blocked(node)) mark(node, 'blocked')
+      else if (match?.dirty_files.length) mark(node, 'dirty')
+      else if (active(node)) mark(node, 'active')
+      else if (match?.recent_files.length) mark(node, 'recent')
+    }
+  }
+  // A parent_board_id alone can locate a board, but not an owning card.
+  for (const [board, parent] of parents) {
+    if (parent.nodes.some(node => children.get(node) === board)) continue
+    if (!unowned.has(parent)) unowned.set(parent, [])
+    unowned.get(parent)!.push(board)
+    link(board, parent)
+  }
+  while (pending.length) {
+    const entry = pending.pop()!
+    for (const owner of owners.get(entry) ?? []) mark(owner, signals.get(entry)!)
+  }
+  function signal(entry: Entry) {
+    const type = signals.get(entry)
+    return type && { type, label: labels[type] }
+  }
 
   function trail(board: PipelineBoard | undefined) {
     const path: PipelineBoard[] = []
@@ -59,21 +122,22 @@ export function hierarchy(boards: BoardsStore['boards'] = {}) {
         results.set(owner.id, cached)
         continue
       }
-      const summary: Rollup = { child, nodeCount: 0, boardCount: 0, blocked: 0, active: [] }
+      const summary: Rollup = { child, nodeCount: 0, boardCount: 0, blocked: 0, active: [], dirty: new Set(), recent: new Set() }
       const visited = new Set(ancestors)
       const pending = [child]
       while (pending.length) {
         const board = pending.pop()!
         if (visited.has(board)) continue
         visited.add(board)
+        for (const extra of unowned.get(board) ?? []) pending.push(extra)
         summary.boardCount++
         summary.nodeCount += board.nodes.length
         for (const node of board.nodes) {
-          const blocked = node.status === 'blocked' || !!node.detail.blocker?.trim()
-          if (blocked) summary.blocked++
-          if (blocked || node.status === 'in_progress' || node.assignee?.trim()) {
-            summary.active.push({ board, node })
-          }
+          if (blocked(node)) summary.blocked++
+          if (active(node)) summary.active.push({ board, node })
+          const match = matches.get(node)
+          match?.dirty_files.forEach(file => summary.dirty.add(file))
+          match?.recent_files.forEach(file => summary.recent.add(file))
           const next = children.get(node)
           if (next) pending.push(next)
         }
@@ -84,5 +148,5 @@ export function hierarchy(boards: BoardsStore['boards'] = {}) {
     return results
   }
 
-  return { byId, roots, trail, rollups }
+  return { byId, roots, trail, rollups, children, unowned, matches, signal }
 }
