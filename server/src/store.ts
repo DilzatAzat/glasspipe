@@ -116,6 +116,11 @@ export class BoardStore {
     return structuredClone(this.state);
   }
 
+  /** Live boards for read-only use (the watcher matches against them every poll). */
+  boardsView(): Readonly<Record<string, PipelineBoard>> {
+    return this.state.boards;
+  }
+
   boardIds(): string[] {
     return Object.keys(this.state.boards);
   }

@@ -1,5 +1,10 @@
-import { autoLayout } from './layout.js';
+import { autoLayout, LAYOUT_X_GAP, LAYOUT_Y_GAP } from './layout.js';
 import type { BoardViewMode, NodeStatus, PipelineBoard, PipelineEdge, PipelineNode } from './types.js';
+
+/** Grid cell in the architecture layout, so pinned seed cards follow the spacing constants. */
+function at(col: number, row: number): { x: number; y: number } {
+  return { x: col * LAYOUT_X_GAP, y: row * LAYOUT_Y_GAP };
+}
 
 export function defaultBoardTitle(boardId: string): string {
   return boardId === 'live' ? 'Live Architecture' : boardId;
@@ -72,7 +77,7 @@ function liveBoard(now: string): PipelineBoard {
         layer: 'Client / UI',
         module_path: '.mcp.json',
         status: 'todo',
-        position: { x: 0, y: 0 },
+        position: at(0, 0),
         spec: {
           responsibility: 'Connect Claude Code, Codex and other MCP clients to the board server',
           inputs: ['MCP client config (type: http)'],
@@ -88,7 +93,7 @@ function liveBoard(now: string): PipelineBoard {
         status: 'blocked',
         assignee: 'codex',
         current_task: 'Wiring the drill-down button to open child boards',
-        position: { x: 0, y: 190 },
+        position: at(0, 1),
         spec: {
           responsibility: 'Render boards as layered module cards and apply live updates',
           inputs: ['WS snapshot', 'WS board_updated'],
@@ -106,7 +111,7 @@ function liveBoard(now: string): PipelineBoard {
         layer: 'Gateway / Protocol',
         module_path: 'server/src/mcpHttp.ts',
         status: 'done',
-        position: { x: 340, y: 0 },
+        position: at(1, 0),
         spec: {
           responsibility: 'Serve MCP Streamable HTTP with sessions and a stateless fallback',
           inputs: ['JSON-RPC / HTTP'],
@@ -122,7 +127,7 @@ function liveBoard(now: string): PipelineBoard {
         status: 'in_progress',
         assignee: 'claude',
         current_task: 'Adding layer / module_path / current_task to the MCP tool schemas',
-        position: { x: 680, y: 0 },
+        position: at(2, 0),
         spec: {
           responsibility: 'Validate tool input and apply board mutations',
           inputs: ['tools/call'],
@@ -140,7 +145,7 @@ function liveBoard(now: string): PipelineBoard {
         layer: 'Storage & Events',
         module_path: 'server/src/store.ts',
         status: 'done',
-        position: { x: 1020, y: 0 },
+        position: at(3, 0),
         spec: {
           responsibility: 'Serialize writes behind a mutex and persist boards atomically',
           inputs: ['Board mutations'],
@@ -154,7 +159,7 @@ function liveBoard(now: string): PipelineBoard {
         layer: 'Storage & Events',
         module_path: 'server/src/wsHub.ts',
         status: 'done',
-        position: { x: 1020, y: 190 },
+        position: at(3, 1),
         spec: {
           responsibility: 'Send a snapshot on connect and fan out board_updated events',
           inputs: ['Committed board mutations'],
@@ -360,7 +365,7 @@ function ragReferenceBoard(now: string): PipelineBoard {
         module_path: 'app/store/',
         status: 'done',
         // Below the main lane so retriever -> synthesizer does not cross this card.
-        position: { x: 1020, y: 380 },
+        position: at(3, 2),
         spec: {
           responsibility: 'Hold embeddings and the entity graph built at ingest time',
           inputs: ['ANN queries', 'Graph traversals'],
