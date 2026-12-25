@@ -15,6 +15,9 @@ export interface NodeDetail {
 export interface PipelineNode {
   id: string
   title: string
+  layer?: string | null
+  module_path?: string | null
+  current_task?: string | null
   assignee?: string | null
   status: NodeStatus
   position: { x: number; y: number }
@@ -33,6 +36,7 @@ export interface PipelineEdge {
 export interface PipelineBoard {
   board_id: string
   title: string
+  description?: string
   nodes: PipelineNode[]
   edges: PipelineEdge[]
   updated_at: string
@@ -40,10 +44,11 @@ export interface PipelineBoard {
 
 export interface BoardsStore {
   version: 1
+  project_name?: string
   boards: Record<string, PipelineBoard>
 }
 
-export type Boards = BoardsStore['boards']
+export type Snapshot = Pick<BoardsStore, 'project_name' | 'boards'>
 
 export const statuses = {
   todo: { text: '待处理', color: '#8997aa' },

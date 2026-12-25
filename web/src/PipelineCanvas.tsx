@@ -1,44 +1,51 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  Background, BackgroundVariant, Handle, MarkerType, MiniMap, Panel, Position,
+  Background, BackgroundVariant, MiniMap, Panel,
   ReactFlow, useReactFlow, useStore, useViewport,
-  type Edge, type Node, type NodeProps, type OnNodesChange, type XYPosition,
+  type NodeProps, type OnNodesChange, type XYPosition,
 } from '@xyflow/react'
-import { ChevronRight, Maximize, Minus, Plus, TriangleAlert } from 'lucide-react'
-import { statuses, type PipelineBoard, type PipelineNode } from './pipeline'
-import { Assignee, Status } from './Status'
+import { Maximize, Minus, Plus, TriangleAlert } from 'lucide-react'
+import { statuses, type PipelineBoard } from './pipeline'
+import { Agent, agentStyle } from './Status'
+import { LayerBands, ModulePorts, ProtocolEdge, edgesFor, type ModuleNode } from './Architecture'
 
-type Task = Node<{ task: PipelineNode; open: (id: string) => void }, 'task'>
-
-function TaskCard({ data: { task, open }, selected }: NodeProps<Task>) {
+function ModuleCard({ data: { module, open }, selected }: Pick<NodeProps<ModuleNode>, 'data' | 'selected'>) {
+  const { id, title, layer, status, module_path, current_task, detail } = module
+  const agent = module.assignee?.trim()
   return (
     <>
-      <Handle type="target" position={Position.Left} />
-      <button type="button" className="task-card flex h-full w-full flex-col text-left"
-        data-status={task.status} aria-expanded={selected} onClick={() => open(task.id)}>
-        <span className="flex w-full items-center gap-2">
-          <Status status={task.status} />
-          <span className="ml-auto truncate font-mono text-xs text-slate-500" title={task.id}>{task.id}</span>
-          {task.detail.blocker && (
-            <span title={task.detail.blocker} className="shrink-0 text-red-600">
-              <TriangleAlert size={17} aria-label="存在卡点" />
-            </span>
-          )}
+      <ModulePorts />
+      <button type="button" className="module-card flex h-full w-full flex-col text-left"
+        data-status={status} aria-expanded={selected} onClick={() => open(id)}>
+        <span className="module-body min-h-0 w-full flex-1">
+          <span className="module-meta flex items-center gap-2">
+            <span className="truncate" title={layer || id}>{layer || id}</span>
+            <span className="ml-auto" />
+            {detail.blocker && (
+              <span title={detail.blocker} className="shrink-0 text-red-600">
+                <TriangleAlert size={15} aria-label="存在卡点" />
+              </span>
+            )}
+            <span className="lamp shrink-0" style={{ background: statuses[status].color }}
+              title={statuses[status].text} aria-label={statuses[status].text} />
+          </span>
+          <span className="module-title line-clamp-2" title={title}>{title}</span>
+          {module_path && <code className="module-path block truncate" title={module_path}>{module_path}</code>}
         </span>
-        <span className="task-title line-clamp-2" title={task.title}>{task.title}</span>
-        <span className="mt-auto flex w-full items-center justify-between gap-2">
-          <Assignee name={task.assignee} />
-          <ChevronRight size={16} className="shrink-0 text-slate-400" />
-        </span>
+        {agent && (
+          <span className="agent-strip w-full shrink-0" style={agentStyle(agent)}>
+            <Agent name={agent} status={status} />
+            {current_task && <span className="block truncate" title={current_task}>{current_task}</span>}
+          </span>
+        )}
       </button>
-      <Handle type="source" position={Position.Right} />
     </>
   )
 }
 
-const cardSize = { width: 216, height: 128 }
-const nodeTypes = { task: TaskCard }
-const fitOptions = { padding: 0.16, maxZoom: 1.2 }
+const nodeTypes = { module: ModuleCard }
+const edgeTypes = { protocol: ProtocolEdge }
+const fitOptions = { padding: { x: '5%', top: '86px', bottom: '102px' }, maxZoom: 1.2 } as const
 
 function CanvasTools({ layout }: { layout: string }) {
   const { zoomIn, zoomOut, zoomTo, fitView } = useReactFlow()
@@ -64,21 +71,6 @@ function CanvasTools({ layout }: { layout: string }) {
   )
 }
 
-function edgesFor(board: PipelineBoard): Edge[] {
-  const active = new Set(board.nodes.filter(n => n.status === 'in_progress').map(n => n.id))
-  return board.edges.map(edge => {
-    const animated = active.has(edge.source) || active.has(edge.target)
-    const color = animated ? '#4685ef' : '#94a3b8'
-    return {
-      ...edge, animated,
-      markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16, color },
-      style: { stroke: color, strokeWidth: 1.8 },
-      labelStyle: { fill: '#52617a', fontSize: 12 },
-      labelBgStyle: { fill: '#f8fafc' },
-    }
-  })
-}
-
 interface CanvasProps {
   board: PipelineBoard
   selected?: string
@@ -95,7 +87,7 @@ export function PipelineCanvas({ board, selected, open, close }: CanvasProps) {
     ]))
     return { origins, layout: JSON.stringify([...origins.values()]) }
   }, [board])
-  const onNodesChange: OnNodesChange<Task> = useCallback(changes => {
+  const onNodesChange: OnNodesChange<ModuleNode> = useCallback(changes => {
     const positions = changes.filter(change => change.type === 'position')
     if (!positions.length) return
     setMoves(previous => {
@@ -107,34 +99,41 @@ export function PipelineCanvas({ board, selected, open, close }: CanvasProps) {
       return next
     })
   }, [origins])
-  const nodes: Task[] = board.nodes.map(task => ({
-    id: task.id,
-    type: 'task',
-    ...cardSize, measured: cardSize,
-    position: moves.get(origins.get(task.id)!) ?? task.position,
-    data: { task, open },
-    selected: selected === task.id,
-  }))
-  const edges = useMemo(() => edgesFor(board), [board])
+  const nodes: ModuleNode[] = board.nodes.map(module => {
+    const agent = module.assignee?.trim()
+    // Reserve the two-line module heading; the overlay only adds its visible rows.
+    const stripHeight = agent ? (module.current_task ? 56 : 36) : 0
+    const size = { width: 230, height: 106 + stripHeight }
+    return {
+      id: module.id,
+      type: 'module',
+      ...size, measured: size,
+      position: moves.get(origins.get(module.id)!) ?? module.position,
+      data: { module, open },
+      selected: selected === module.id,
+    }
+  })
+  const edges = edgesFor(board.edges, nodes)
 
   if (!nodes.length) {
     return (
       <div role="status" className="empty-state grid h-full place-items-center text-sm text-slate-600">
-        画布暂无节点，等待同步流水线。
+        画布暂无模块，等待同步架构。
       </div>
     )
   }
 
   return (
     <div className="canvas absolute inset-0">
-      <ReactFlow<Task> key={board.board_id} nodes={nodes} nodeTypes={nodeTypes} edges={edges}
+      <ReactFlow<ModuleNode> key={board.board_id} nodes={nodes} nodeTypes={nodeTypes} edgeTypes={edgeTypes} edges={edges}
         nodesConnectable={false} elementsSelectable={false} deleteKeyCode={null}
         nodesFocusable={false} edgesFocusable={false} onNodesChange={onNodesChange}
         onPaneClick={close} minZoom={0.05} maxZoom={2.5} fitView fitViewOptions={fitOptions}>
         <Background variant={BackgroundVariant.Dots} gap={20} size={1.15} color="#cbd5e1" />
+        <LayerBands nodes={nodes} />
         <CanvasTools layout={layout} />
-        <MiniMap<Task> pannable zoomable ariaLabel="画布缩略图" nodeBorderRadius={10}
-          nodeColor={node => statuses[node.data.task.status].color}
+        <MiniMap<ModuleNode> pannable zoomable ariaLabel="画布缩略图" nodeBorderRadius={10}
+          nodeColor={node => statuses[node.data.module.status].color}
           maskColor="rgba(226,232,240,0.65)" maskStrokeColor="#adc5ef" />
       </ReactFlow>
     </div>

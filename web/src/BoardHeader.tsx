@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { Layers, Radio } from 'lucide-react'
+import { Bot, Folder, Layers, Radio } from 'lucide-react'
 import { statuses, type NodeStatus, type PipelineBoard } from './pipeline'
 import { Status } from './Status'
 import type { Connection } from './useBoards'
@@ -11,19 +11,21 @@ const connectionText = {
 }
 
 interface HeaderProps {
+  projectName?: string
   boards: PipelineBoard[]
   current?: PipelineBoard
   onSwitch: (id: string) => void
   connection: Connection
 }
 
-export function BoardHeader({ boards, current, onSwitch, connection }: HeaderProps) {
+export function BoardHeader({ projectName, boards, current, onSwitch, connection }: HeaderProps) {
   const activeTab = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     activeTab.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [current?.board_id, boards.length])
 
   const counts = { todo: 0, in_progress: 0, blocked: 0, done: 0 }
+  const assigned = current?.nodes.filter(node => node.assignee?.trim()).length ?? 0
   current?.nodes.forEach(node => counts[node.status]++)
 
   return (
@@ -33,8 +35,20 @@ export function BoardHeader({ boards, current, onSwitch, connection }: HeaderPro
           <img width="32" height="32" src="/pipeline.svg" alt="" />
           Glasspipe
         </h1>
+        {projectName && (
+          <div className="project flex min-w-0 items-center gap-2" title={projectName}>
+            <Folder size={17} className="shrink-0 text-slate-500" />
+            <span className="sr-only">监听项目</span>
+            <span className="truncate">{projectName}</span>
+          </div>
+        )}
         {current && (
-          <ul aria-label="当前画布节点状态" className="counts flex items-center">
+          <div className="takeover-count flex items-center gap-1.5">
+            <Bot size={17} />Agent 接管 <strong>{assigned}</strong> 个模块
+          </div>
+        )}
+        {current && (
+          <ul aria-label="当前画布模块状态" className="counts flex items-center">
             {(Object.keys(statuses) as NodeStatus[]).map(status => (
               <li key={status} className="flex items-center gap-2">
                 <Status status={status} />
@@ -49,23 +63,28 @@ export function BoardHeader({ boards, current, onSwitch, connection }: HeaderPro
         </div>
       </div>
       {current && (
-        <nav className="board-tabs flex overflow-x-auto" aria-label="流水线画布">
-          {boards.map(({ board_id: id, title, nodes }) => {
-            const active = current.board_id === id
-            const Icon = id === 'live' ? Radio : Layers
-            return (
-              <button key={id} ref={active ? activeTab : null} type="button"
-                title={`${title} (${id}) · ${nodes.length} 个节点`}
-                className="board-tab flex shrink-0 items-center gap-2"
-                aria-current={active ? 'page' : undefined} onClick={() => onSwitch(id)}>
-                <Icon size={17} className={id === 'live' ? 'text-blue-600' : ''} />
-                <span className="truncate font-semibold">{title}</span>
-                {title !== id && <span className="board-id truncate">{id}</span>}
-                <span className="tab-count tabular-nums">{nodes.length}</span>
-              </button>
-            )
-          })}
-        </nav>
+        <div className="board-line flex items-center">
+          <nav className="board-tabs flex min-w-0 overflow-x-auto" aria-label="项目架构画布">
+            {boards.map(({ board_id: id, title, nodes }) => {
+              const active = current.board_id === id
+              const Icon = id === 'live' ? Radio : Layers
+              return (
+                <button key={id} ref={active ? activeTab : null} type="button"
+                  title={`${title} (${id}) · ${nodes.length} 个模块`}
+                  className="board-tab flex shrink-0 items-center gap-2"
+                  aria-current={active ? 'page' : undefined} onClick={() => onSwitch(id)}>
+                  <Icon size={17} className={id === 'live' ? 'text-blue-600' : ''} />
+                  <span className="truncate font-semibold">{title}</span>
+                  {title !== id && <span className="board-id truncate">{id}</span>}
+                  <span className="tab-count tabular-nums">{nodes.length}</span>
+                </button>
+              )
+            })}
+          </nav>
+          {current.description && (
+            <p className="board-description line-clamp-2" title={current.description}>{current.description}</p>
+          )}
+        </div>
       )}
     </header>
   )
