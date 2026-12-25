@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { BoardHeader } from './BoardHeader'
+import { hierarchy } from './hierarchy'
 import { NodeDrawer } from './NodeDrawer'
 import { PipelineCanvas } from './PipelineCanvas'
 import { useBoards } from './useBoards'
@@ -9,34 +10,40 @@ export function App() {
   const [activeId, setActiveId] = useState('live')
   const [selectedId, setSelectedId] = useState<string>()
   const close = useCallback(() => setSelectedId(undefined), [])
-  const tabs = Object.values(boards ?? {}).sort((a, b) =>
-    Number(b.board_id === 'live') - Number(a.board_id === 'live'))
-  const current = tabs.find(b => b.board_id === activeId) ?? tabs[0]
+  const graph = useMemo(() => hierarchy(boards), [boards])
+  const current = graph.byId.get(activeId) ?? graph.roots[0] ?? graph.byId.values().next().value
+  const path = useMemo(() => graph.trail(current), [graph, current])
+  const summaries = useMemo(() => graph.rollups(path), [graph, path])
   const selected = current?.nodes.find(n => n.id === selectedId)
 
+  // A replacement snapshot can remove the viewed board or the inspected node.
   useEffect(() => {
-    if (!selected) close()
-  }, [selected, close])
+    if (current && current.board_id !== activeId) {
+      setActiveId(current.board_id)
+      close()
+    } else if (!selected) close()
+  }, [current, activeId, selected, close])
 
-  function switchBoard(id: string) {
-    if (current?.board_id === id) return
-    close()
+  function switchBoard(id: string, nodeId?: string) {
+    setSelectedId(nodeId)
     setActiveId(id)
   }
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden">
-      <BoardHeader projectName={projectName} boards={tabs} current={current} onSwitch={switchBoard} connection={connection} />
+      <BoardHeader projectName={projectName} boards={graph.roots} path={path} onSwitch={switchBoard} connection={connection} />
       <main key={projectName} className="relative min-h-0 flex-1 overflow-clip" data-details={!!selected}>
         {current ? (
-          <PipelineCanvas board={current} open={setSelectedId} selected={selected?.id} close={close} />
+          <PipelineCanvas board={current} open={setSelectedId} selected={selected?.id} close={close}
+            summaries={summaries} navigate={switchBoard} />
         ) : (
           <div role="status" className="empty-state grid h-full place-items-center px-6 text-center text-sm text-slate-600">
             {boards ? '暂无画布，等待同步项目架构。' : failed || connection === 'disconnected'
               ? '暂时无法加载画布，请检查后端连接。恢复后将自动同步。' : '正在同步画布…'}
           </div>
         )}
-        <NodeDrawer node={selected} close={close} />
+        <NodeDrawer key={current?.board_id} node={selected} close={close} navigate={switchBoard}
+          summary={selected && summaries.get(selected.id)} />
       </main>
     </div>
   )

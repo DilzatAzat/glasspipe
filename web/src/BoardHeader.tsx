@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { Bot, Folder, Layers, Radio } from 'lucide-react'
+import { ArrowLeft, Bot, ChevronRight, Folder, Layers, Network, Radio, Workflow } from 'lucide-react'
 import { statuses, type NodeStatus, type PipelineBoard } from './pipeline'
 import { Status } from './Status'
 import type { Connection } from './useBoards'
@@ -13,16 +13,22 @@ const connectionText = {
 interface HeaderProps {
   projectName?: string
   boards: PipelineBoard[]
-  current?: PipelineBoard
+  path: PipelineBoard[]
   onSwitch: (id: string) => void
   connection: Connection
 }
 
-export function BoardHeader({ projectName, boards, current, onSwitch, connection }: HeaderProps) {
+export function BoardHeader({ projectName, boards, path, onSwitch, connection }: HeaderProps) {
+  const current = path.at(-1)
+  const parent = path.at(-2)
+  const tree = current?.view_mode === 'tree'
+  const ModeIcon = tree ? Workflow : Network
+  const crumbs = useRef<HTMLElement>(null)
   const activeTab = useRef<HTMLButtonElement>(null)
   useEffect(() => {
+    if (crumbs.current) crumbs.current.scrollLeft = crumbs.current.scrollWidth
     activeTab.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [current?.board_id, boards.length])
+  }, [current?.board_id, boards.length, path.length])
 
   const counts = { todo: 0, in_progress: 0, blocked: 0, done: 0 }
   const assigned = current?.nodes.filter(node => node.assignee?.trim()).length ?? 0
@@ -44,11 +50,11 @@ export function BoardHeader({ projectName, boards, current, onSwitch, connection
         )}
         {current && (
           <div className="takeover-count flex items-center gap-1.5">
-            <Bot size={17} />Agent 接管 <strong>{assigned}</strong> 个模块
+            <Bot size={17} />本层 Agent 接管 <strong>{assigned}</strong> 个节点
           </div>
         )}
         {current && (
-          <ul aria-label="当前画布模块状态" className="counts flex items-center">
+          <ul aria-label="当前画布节点状态" className="counts flex items-center">
             {(Object.keys(statuses) as NodeStatus[]).map(status => (
               <li key={status} className="flex items-center gap-2">
                 <Status status={status} />
@@ -66,11 +72,11 @@ export function BoardHeader({ projectName, boards, current, onSwitch, connection
         <div className="board-line flex items-center">
           <nav className="board-tabs flex min-w-0 overflow-x-auto" aria-label="项目架构画布">
             {boards.map(({ board_id: id, title, nodes }) => {
-              const active = current.board_id === id
+              const active = path[0].board_id === id
               const Icon = id === 'live' ? Radio : Layers
               return (
                 <button key={id} ref={active ? activeTab : null} type="button"
-                  title={`${title} (${id}) · ${nodes.length} 个模块`}
+                  title={`${title} (${id}) · ${nodes.length} 个节点`}
                   className="board-tab flex shrink-0 items-center gap-2"
                   aria-current={active ? 'page' : undefined} onClick={() => onSwitch(id)}>
                   <Icon size={17} className={id === 'live' ? 'text-blue-600' : ''} />
@@ -81,9 +87,27 @@ export function BoardHeader({ projectName, boards, current, onSwitch, connection
               )
             })}
           </nav>
+          {!parent && <span className="mode"><ModeIcon size={14} />{tree ? '行为树' : '架构图'}</span>}
           {current.description && (
             <p className="board-description line-clamp-2" title={current.description}>{current.description}</p>
           )}
+        </div>
+      )}
+      {parent && (
+        <div className="trail flex items-center gap-4">
+          <button className="back flex shrink-0 items-center gap-1" onClick={() => onSwitch(parent.board_id)}>
+            <ArrowLeft size={15} />返回上一层
+          </button>
+          <nav className="flex min-w-0 items-center overflow-x-auto" ref={crumbs} aria-label="画布路径">
+            {path.map((board, index) => (
+              <span key={board.board_id} className="flex shrink-0 items-center gap-2">
+                {index > 0 && <ChevronRight size={14} className="text-slate-400" />}
+                {board === current ? <strong aria-current="page">{board.title}</strong> :
+                  <button onClick={() => onSwitch(board.board_id)}>{board.title}</button>}
+              </span>
+            ))}
+          </nav>
+          <span className="mode"><ModeIcon size={14} />{tree ? '行为树' : '架构图'}</span>
         </div>
       )}
     </header>

@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react'
-import { Bot, Clock3, FileCode2, Layers, TriangleAlert, X } from 'lucide-react'
+import { ArrowUpRight, Bot, Clock3, FileCode2, Layers, MousePointerClick, TriangleAlert, X } from 'lucide-react'
 import { Status, Agent } from './Status'
+import { KindBadge } from './NodeCard'
+import type { Rollup } from './hierarchy'
 import type { PipelineNode } from './pipeline'
 
 function Items({ values }: { values?: string[] }) {
@@ -8,15 +10,74 @@ function Items({ values }: { values?: string[] }) {
   return <ul>{values.map((value, i) => <li key={i}>{value}</li>)}</ul>
 }
 
-function Details({ node }: { node: PipelineNode }) {
+interface Navigation {
+  summary?: Rollup
+  navigate: (boardId: string, nodeId?: string) => void
+}
+
+function Descendants({ summary, navigate }: Navigation) {
+  if (!summary) return null
+  return (
+    <div className="descendants">
+      <h4>内部动态 · {summary.boardCount} 个画布 / {summary.nodeCount} 个节点</h4>
+      <p>{summary.active.length} 处活跃，{summary.blocked} 处卡点</p>
+      {summary.active.map(({ board, node }) => (
+        <button key={JSON.stringify([board.board_id, node.id])} className="jump"
+          onClick={() => navigate(board.board_id, node.id)}>
+          <span className="flex items-center gap-2">
+            <strong>{node.assignee?.trim() || '未指派'}</strong>
+            <Status status={node.status} /><ArrowUpRight size={15} className="shrink-0" />
+          </span>
+          <span className="block">{board.title} › {node.title}</span>
+          {node.current_task && <span className="block">{node.current_task}</span>}
+          {node.detail.blocker && <span className="block text-rose-700">{node.detail.blocker}</span>}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function Details({ node, summary, navigate }: Navigation & { node: PipelineNode }) {
   const { spec, detail, layer, module_path, current_task } = node
   const agent = node.assignee?.trim()
   return (
     <div className="drawer-body min-h-0 overflow-y-auto">
-      <h2>{node.title}</h2>
+      <KindBadge kind={node.kind} />
+      <h2 className="mt-2">{node.title}</h2>
       <p className="mt-1 font-mono text-xs text-slate-500">ID: {node.id}</p>
-      <section aria-label="模块架构定义">
-        <h3><Layers size={17} />模块架构定义</h3>
+      {summary && (
+        <button className="drawer-drill" onClick={() => navigate(summary.child.board_id)}>
+          下钻查看内部细节 <ArrowUpRight size={16} />
+        </button>
+      )}
+      {(node.trigger || node.outcome || (node.kind && node.kind !== 'module')) && (
+        <section aria-label="触发与产出">
+          <h3><MousePointerClick size={17} />触发与产出</h3>
+          <dl className="definition">
+            <dt>如何触发</dt><dd>{node.trigger || '未说明'}</dd>
+            <dt>预期产出</dt><dd>{node.outcome || '未说明'}</dd>
+          </dl>
+        </section>
+      )}
+      {!!node.error_cases?.length && (
+        <section aria-label="报错分支明细">
+          <h3><TriangleAlert size={16} />报错分支明细（{node.error_cases.length}）</h3>
+          <ol className="grid gap-3">
+            {node.error_cases.map((error, i) => (
+              <li className="error-case" key={i}>
+                <dl>
+                  <dt>触发条件</dt><dd>{error.condition}</dd>
+                  {error.code && <><dt>错误码</dt><dd><code>{error.code}</code></dd></>}
+                  <dt>实际界面提示文案</dt><dd><blockquote>{error.message}</blockquote></dd>
+                  {error.suggestion && <><dt>处理建议</dt><dd>{error.suggestion}</dd></>}
+                </dl>
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+      <section aria-label="架构与源码定位">
+        <h3><Layers size={17} />架构与源码定位</h3>
         <dl className="definition">
           <dt>所属分层</dt><dd>{layer || '未分层'}</dd>
           <dt>源码路径</dt><dd><code>{module_path || '—'}</code></dd>
@@ -25,8 +86,8 @@ function Details({ node }: { node: PipelineNode }) {
           <dt>下游输出</dt><dd><Items values={spec.outputs} /></dd>
         </dl>
       </section>
-      <section aria-label="Agent 实时接手动态" className="activity">
-        <h3><Bot size={18} />Agent 实时接手动态<Status status={node.status} /></h3>
+      <section aria-label="Agent 接手与子树动态" className="activity">
+        <h3><Bot size={18} />Agent 接手与子树动态<Status status={node.status} /></h3>
         <div aria-live="polite">
           {agent ? <Agent name={agent} status={node.status} /> : <p>当前空闲 / 无 Agent 占坑</p>}
           {current_task && <p className="mt-2 font-medium text-slate-800">当前任务：{current_task}</p>}
@@ -37,6 +98,7 @@ function Details({ node }: { node: PipelineNode }) {
             <p>{detail.blocker}</p>
           </div>
         )}
+        <Descendants summary={summary} navigate={navigate} />
         <h4>改动总结</h4>
         <p>{detail.summary || '暂无改动总结'}</p>
         <h4>改动文件</h4>
@@ -61,7 +123,7 @@ function Details({ node }: { node: PipelineNode }) {
   )
 }
 
-export function NodeDrawer({ node, close }: { node?: PipelineNode; close: () => void }) {
+export function NodeDrawer({ node, close, summary, navigate }: Navigation & { node?: PipelineNode; close: () => void }) {
   const panel = useRef<HTMLElement>(null)
   useEffect(() => {
     if (!node) return
@@ -81,12 +143,12 @@ export function NodeDrawer({ node, close }: { node?: PipelineNode; close: () => 
 
   return (
     <aside className="drawer absolute inset-y-0 right-0 flex flex-col bg-white" tabIndex={-1}
-      aria-label="模块详情" inert={!node} ref={panel}>
+      aria-label="节点详情" inert={!node} ref={panel}>
       <div className="drawer-heading flex items-center justify-between">
-        模块详情
+        节点详情
         <button className="icon-button" onClick={close} aria-label="关闭详情"><X size={18} /></button>
       </div>
-      {node && <Details node={node} key={node.id} />}
+      {node && <Details node={node} summary={summary} navigate={navigate} key={node.id} />}
     </aside>
   )
 }
