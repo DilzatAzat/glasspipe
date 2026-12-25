@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Bot, ChevronDown, FilePenLine, Files, GitBranch, GitCommitHorizontal, ScrollText, X } from 'lucide-react'
 import type { LiveActivity, NodeLiveActivity } from './pipeline'
+import { latestLive } from './hierarchy'
+import { LiveStream, Ticker } from './LiveStream'
 import { agentStyle } from './Status'
 
 function Time({ value }: { value: string }) {
@@ -26,6 +28,7 @@ export function FileList({ files }: { files: string[] }) {
 
 export function ActivityRadar({ activity }: { activity: LiveActivity }) {
   const { active_agents: agents, dirty_files: dirty, recent_commits: commits, recent_reports: reports, worktrees } = activity
+  const latest = latestLive(activity.live_events)
   const names = [...new Set(agents.map(agent => agent.agent))].join(', ')
   const [open, setOpen] = useState(false)
   const radar = useRef<HTMLDivElement>(null)
@@ -53,14 +56,16 @@ export function ActivityRadar({ activity }: { activity: LiveActivity }) {
 
   return (
     <div className="radar" ref={radar}>
-      <button ref={toggle} className="radar-toggle flex items-center" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button ref={toggle} className="radar-toggle flex items-center" data-live={!!latest} aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="sr-only">本地活动雷达</span>
-        <span className="lamp" data-running={!!agents.length} />
-        <strong>{agents.length} 个活跃 Agent</strong>
-        {names && <span className="radar-names truncate" title={names}>{names}</span>}
-        <span title="工作树"><GitBranch size={14} />{worktrees.length}<span className="sr-only"> 个工作树</span></span>
-        <span title="实时修改文件"><FilePenLine size={14} />{dirty.length} 修改</span>
-        <span title="近期提交"><GitCommitHorizontal size={16} />{commits.length} 提交</span>
+        {latest ? <Ticker event={latest} time /> : <>
+          <span className="lamp" data-running={!!agents.length} />
+          <strong>{agents.length} 个活跃 Agent</strong>
+          {names && <span className="radar-names truncate" title={names}>{names}</span>}
+          <span title="工作树"><GitBranch size={14} />{worktrees.length}<span className="sr-only"> 个工作树</span></span>
+          <span title="实时修改文件"><FilePenLine size={14} />{dirty.length} 修改</span>
+          <span title="近期提交"><GitCommitHorizontal size={16} />{commits.length} 提交</span>
+        </>}
         <ChevronDown size={15} />
       </button>
       {open && (
@@ -69,6 +74,12 @@ export function ActivityRadar({ activity }: { activity: LiveActivity }) {
             <h2>实时本地活动</h2><Time value={activity.scanned_at} />
             <button className="icon-button" onClick={() => setOpen(false)} aria-label="关闭活动面板"><X size={17} /></button>
           </div>
+          {!!activity.live_events?.length && (
+            <>
+              <h3>实时操作流</h3>
+              <LiveStream events={activity.live_events} />
+            </>
+          )}
           <h3><Bot size={16} />运行中的 Agent · {agents.length}</h3>
           {agents.length ? agents.map(agent => (
             <div key={agent.pid} className="process" style={agentStyle(agent.agent)}>
