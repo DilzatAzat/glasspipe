@@ -1,9 +1,10 @@
 import type { BoardViewMode, Position } from './types.js';
 
-export const LAYOUT_X_GAP = 340;
-export const LAYOUT_Y_GAP = 190;
-export const TREE_X_STEP = 360;
-export const TREE_Y_LEAF_STEP = 185;
+// Spacing for 296px-wide cards (docs/CONTRACT.md §3).
+export const LAYOUT_X_GAP = 390;
+export const LAYOUT_Y_GAP = 215;
+export const TREE_X_STEP = 400;
+export const TREE_Y_LEAF_STEP = 210;
 
 interface LayoutNode {
   id: string;

@@ -3,6 +3,14 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { BoardStore, MutationResult } from './store.js';
 import type { MutatingTool } from './tools.js';
+import type { LiveActivity } from './types.js';
+
+/** Source of the runtime activity overlay; omitted when the watcher is off. */
+export interface ActivitySource {
+  current(): LiveActivity | null;
+  /** Re-match the cached scan against the given boards and return the result. */
+  rematch(boards: MutationResult<unknown>['boards']): LiveActivity | null;
+}
 
 const HEARTBEAT_MS = 30_000;
 
@@ -13,7 +21,10 @@ export class WsHub {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   private readonly heartbeat: NodeJS.Timeout;
 
-  constructor(private readonly store: BoardStore) {
+  constructor(
+    private readonly store: BoardStore,
+    private readonly activity: ActivitySource | null = null,
+  ) {
     this.wss.on('connection', (ws: TrackedSocket) => this.onConnection(ws));
     // Drop peers that stop answering protocol-level pings (sleeping laptops, dead tabs).
     this.heartbeat = setInterval(() => {
@@ -45,6 +56,16 @@ export class WsHub {
       board: result.board,
       boards: result.boards,
       event,
+      live_activity: this.activity?.rematch(result.boards) ?? null,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  broadcastActivity(activity: LiveActivity): void {
+    this.sendAll({
+      type: 'activity_updated',
+      project_name: this.store.projectName,
+      activity,
       timestamp: new Date().toISOString(),
     });
   }
@@ -76,6 +97,7 @@ export class WsHub {
       type: 'snapshot',
       project_name: this.store.projectName,
       boards: this.store.snapshot().boards,
+      live_activity: this.activity?.current() ?? null,
       timestamp: new Date().toISOString(),
     });
   }

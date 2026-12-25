@@ -1,4 +1,4 @@
-// Shared data schema. Must stay in sync with docs/CONTRACT.md §2 (V0.3).
+// Shared data schema. Must stay in sync with docs/CONTRACT.md §2 (V0.4).
 
 export type NodeStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
 
@@ -92,4 +92,48 @@ export interface BoardsStore {
   version: 1;
   project_name?: string;
   boards: Record<string, PipelineBoard>;
+}
+
+// ---------------------------------------------------------------------------
+// V0.4 live activity overlay. Runtime only: never written to boards.json.
+// ---------------------------------------------------------------------------
+
+export interface DetectedAgentProcess {
+  pid: number;
+  /** Normalized name: "claude" | "codex" | "antigravity" | "cursor" | "aider" | ... */
+  agent: string;
+  /** Working directory inside project_dir or one of its worktrees. */
+  cwd: string;
+  /** Worktree basename when running in a secondary worktree; null in the main one. */
+  worktree?: string | null;
+  branch?: string | null;
+}
+
+export interface RecentCommit {
+  hash: string;
+  timestamp: string;
+  subject: string;
+  /** Repo-relative paths touched by the commit. */
+  files: string[];
+}
+
+export interface NodeLiveActivity {
+  dirty_files: string[];
+  recent_files: string[];
+  recent_commits: Array<{ hash: string; subject: string; timestamp: string }>;
+  agents: string[];
+  last_active_at: string | null;
+}
+
+export interface LiveActivity {
+  project_dir: string;
+  project_name: string;
+  scanned_at: string;
+  active_agents: DetectedAgentProcess[];
+  worktrees: Array<{ path: string; branch: string | null; dirty_count: number; is_main: boolean }>;
+  dirty_files: string[];
+  recent_commits: RecentCommit[];
+  recent_reports: Array<{ name: string; title?: string; updated_at: string }>;
+  /** Keyed by `${board_id}:${node_id}`. */
+  node_matches: Record<string, NodeLiveActivity>;
 }

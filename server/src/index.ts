@@ -2,6 +2,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { McpHttpHandler } from './mcpHttp.js';
 import { BoardStore, resolveTarget } from './store.js';
 import { createMcpServer } from './tools.js';
+import type { LiveActivity } from './types.js';
+import { ActivityWatcher } from './watcher.js';
 import { WsHub } from './wsHub.js';
 
 const PORT = parsePort(process.env.PORT, 3100);
@@ -21,7 +23,10 @@ async function main(): Promise<void> {
   const store = new BoardStore(resolveTarget());
   await store.init();
 
-  const hub = new WsHub(store);
+  // The callback closes over `hub`, which is declared next; it only fires after
+  // watcher.start(), which runs once the server is listening.
+  const watcher = createWatcher(store, (activity) => hub.broadcastActivity(activity));
+  const hub = new WsHub(store, watcher);
   const mcp = new McpHttpHandler({
     createServer: () => createMcpServer(store, (event, result) => hub.broadcast(event, result)),
     // DNS-rebinding protection only makes sense while bound to loopback.
@@ -55,7 +60,16 @@ async function main(): Promise<void> {
     }
     if (pathname === '/api/boards' && req.method === 'GET') {
       const { version, boards } = store.snapshot();
-      return sendJson(res, 200, { version, project_name: store.projectName, project_dir: store.projectDir, boards });
+      return sendJson(res, 200, {
+        version,
+        project_name: store.projectName,
+        project_dir: store.projectDir,
+        boards,
+        live_activity: watcher?.current() ?? null,
+      });
+    }
+    if (pathname === '/api/activity' && req.method === 'GET') {
+      return sendJson(res, 200, { activity: watcher?.current() ?? null });
     }
     sendJson(res, 404, { error: `Not found: ${req.method} ${pathname}` });
   }
@@ -85,6 +99,15 @@ async function main(): Promise<void> {
     console.log(`[server] REST      : http://${shown}:${PORT}/api/boards`);
     console.log(`[server] MCP       : http://${shown}:${PORT}/mcp`);
     console.log(`[server] WebSocket : ws://${shown}:${PORT}/ws`);
+    console.log(
+      watcher
+        ? `[server] watcher   : polling ${store.projectDir} every ${watcher.intervalMs} ms`
+        : `[server] watcher   : off${process.env.PIPELINE_WATCH === '0' ? ' (PIPELINE_WATCH=0)' : ' (no project_dir)'}`,
+    );
+    if (watcher) {
+      // Start only after binding so a port clash exits before any git/ps child is spawned.
+      watcher.start();
+    }
   });
 
   let shuttingDown = false;
@@ -96,11 +119,30 @@ async function main(): Promise<void> {
     force.unref();
     server.close();
     server.closeAllConnections();
-    await Promise.allSettled([hub.close(), mcp.closeAll(), store.flush()]);
+    await Promise.allSettled([watcher?.stop(), hub.close(), mcp.closeAll(), store.flush()]);
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+/** Watcher runs when there is a project directory and PIPELINE_WATCH is not "0". */
+function createWatcher(store: BoardStore, onChange: (activity: LiveActivity) => void): ActivityWatcher | null {
+  if (!store.projectDir || process.env.PIPELINE_WATCH === '0') return null;
+  return new ActivityWatcher({
+    projectDir: store.projectDir,
+    projectName: () => store.projectName,
+    intervalMs: parseInterval(process.env.PIPELINE_WATCH_INTERVAL_MS, 3000),
+    getBoards: () => store.boardsView(),
+    onChange,
+  });
+}
+
+function parseInterval(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 250) throw new Error(`Invalid PIPELINE_WATCH_INTERVAL_MS: ${raw} (min 250)`);
+  return Math.floor(n);
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
