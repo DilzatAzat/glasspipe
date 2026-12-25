@@ -22,7 +22,30 @@ export interface NodeDetail {
   blocker?: string | null
 }
 
+export type View = 'explorer' | 'graph'
+
+export interface HumanNote {
+  id: string
+  text: string
+  created_at: string
+  resolved?: boolean
+}
+
+export type LiveActionKind = 'read' | 'edit' | 'write' | 'command' | 'search' | 'other'
+
+export interface LiveAgentEvent {
+  id: string
+  agent: string
+  action: LiveActionKind
+  tool: string
+  summary: string
+  files: string[]
+  timestamp: string
+  is_live: boolean
+}
+
 export interface PipelineNode {
+  human_notes?: HumanNote[]
   id: string
   title: string
   kind?: NodeKind
@@ -82,6 +105,8 @@ export interface RecentCommit {
 }
 
 export interface NodeLiveActivity {
+  is_actively_touched?: boolean
+  live_events?: LiveAgentEvent[]
   dirty_files: string[]
   recent_files: string[]
   recent_commits: Omit<RecentCommit, 'files'>[]
@@ -90,6 +115,7 @@ export interface NodeLiveActivity {
 }
 
 export interface LiveActivity {
+  live_events?: LiveAgentEvent[]
   project_dir: string
   project_name: string
   scanned_at: string
@@ -103,6 +129,7 @@ export interface LiveActivity {
 
 // The watcher overlay is transient, never part of the persisted BoardsStore.
 export type Snapshot = Pick<BoardsStore, 'project_name' | 'boards'> & {
+  project_dir?: string
   live_activity?: LiveActivity | null
 }
 

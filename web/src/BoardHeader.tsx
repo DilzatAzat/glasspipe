@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
-import { ArrowLeft, Bot, ChevronRight, Folder, Layers, Network, PanelLeftClose, PanelLeftOpen, Radio, Workflow } from 'lucide-react'
-import { statuses, type LiveActivity, type NodeStatus, type PipelineBoard } from './pipeline'
+import { ArrowLeft, Bot, ChevronRight, Columns3, Folder, Layers, Network, PanelLeftClose, PanelLeftOpen, Radio, Workflow } from 'lucide-react'
+import { statuses, type LiveActivity, type NodeStatus, type View, type PipelineBoard } from './pipeline'
 import { ActivityRadar } from './ActivityRadar'
 import { Status } from './Status'
 import type { Connection } from './useBoards'
@@ -12,6 +12,8 @@ const connectionText = {
 }
 
 interface HeaderProps {
+  view: View
+  onView: (view: View) => void
   projectName?: string
   activity?: LiveActivity | null
   outline: boolean
@@ -22,7 +24,7 @@ interface HeaderProps {
   connection: Connection
 }
 
-export function BoardHeader({ projectName, boards, path, onSwitch, connection, activity, outline, toggleOutline }: HeaderProps) {
+export function BoardHeader({ view, onView, projectName, boards, path, onSwitch, connection, activity, outline, toggleOutline }: HeaderProps) {
   const Toggle = outline ? PanelLeftClose : PanelLeftOpen
   const current = path.at(-1)
   const parent = path.at(-2)
@@ -42,10 +44,10 @@ export function BoardHeader({ projectName, boards, path, onSwitch, connection, a
   return (
     <header className="relative z-10 shrink-0 bg-white">
       <div className="toolbar flex flex-wrap items-center">
-        <button className="icon-button" aria-expanded={outline} onClick={toggleOutline}
+        {view === 'graph' && <button className="icon-button" aria-expanded={outline} onClick={toggleOutline}
           aria-controls={outline ? 'outline' : undefined} title={outline ? '收起项目大纲' : '展开项目大纲'}>
           <Toggle size={20} />
-        </button>
+        </button>}
         <h1 className="flex items-center gap-2.5">
           <img width="32" height="32" src="/pipeline.svg" alt="" />
           Glasspipe
@@ -57,6 +59,10 @@ export function BoardHeader({ projectName, boards, path, onSwitch, connection, a
             <span className="truncate">{projectName}</span>
           </div>
         )}
+        <div className="view-switch" role="group" aria-label="视图切换">
+          <button aria-pressed={view === 'explorer'} onClick={() => onView('explorer')}><Columns3 size={15} />结构穿透</button>
+          <button aria-pressed={view === 'graph'} onClick={() => onView('graph')}><Network size={15} />拓扑连线</button>
+        </div>
         <div className="ml-auto" />
         {activity && <ActivityRadar activity={activity} />}
         <div role="status" className="connection flex items-center gap-2" data-connection={connection}>
@@ -102,7 +108,7 @@ export function BoardHeader({ projectName, boards, path, onSwitch, connection, a
           </div>
         </div>
       )}
-      {parent && (
+      {parent && view === 'graph' && (
         <div className="trail flex items-center gap-4">
           <button className="back flex shrink-0 items-center gap-1" onClick={() => onSwitch(parent.board_id)}>
             <ArrowLeft size={15} />返回上一层

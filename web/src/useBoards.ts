@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import type { BoardsStore, LiveActivity, Snapshot } from './pipeline'
+import type { BoardsStore, LiveActivity, PipelineBoard, Snapshot } from './pipeline'
 
-const api = (import.meta.env.VITE_API_URL || 'http://localhost:3100').replace(/\/+$/, '')
-const snapshotUrl = api.endsWith('/api/boards') ? api : `${api}/api/boards`
+export const api = (import.meta.env.VITE_API_URL || 'http://localhost:3100').replace(/\/+$/, '').replace(/\/api\/boards$/, '')
+const snapshotUrl = `${api}/api/boards`
 const socketUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:3100/ws'
 
 type SocketMessage =
@@ -131,7 +131,23 @@ export function useBoards() {
     }
   }, [])
 
+  // Notes also work while WS is reconnecting. Do not replace unrelated node
+  // or watcher fields with an older REST response after a concurrent push.
+  function receiveNotes(board: PipelineBoard, nodeId: string) {
+    const changed = board.nodes.find(node => node.id === nodeId)
+    if (!changed) return
+    setSnapshot(previous => {
+      const current = previous.boards?.[board.board_id]
+      if (!current || Date.parse(current.updated_at) > Date.parse(board.updated_at)) return previous
+      const nodes = current.nodes.map(node => node.id !== nodeId ? node : {
+        ...node, human_notes: changed.human_notes, updated_at: changed.updated_at,
+      })
+      return { ...previous, boards: { ...previous.boards, [board.board_id]: { ...current, nodes, updated_at: board.updated_at } } }
+    })
+  }
+
   return {
+    receiveNotes,
     boards: snapshot.boards,
     activity: snapshot.live_activity,
     projectName: snapshot.project_name ?? snapshot.live_activity?.project_name,

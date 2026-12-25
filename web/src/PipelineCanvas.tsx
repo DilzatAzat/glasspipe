@@ -74,14 +74,15 @@ export function PipelineCanvas({ board, selected, open, close, summaries, naviga
   }, [origins])
   const nodes: ModuleNode[] = board.nodes.map(module => {
     const summary = summaries.get(module.id)
-    const dimensions = cardLayout(module, tree, summary)
+    const match = matches.get(module)
+    const dimensions = cardLayout(module, tree, summary, match)
     const { width, height } = dimensions
     return {
       id: module.id,
       type: 'module',
       width, height, measured: { width, height },
       position: moves.get(origins.get(module.id)!) ?? module.position,
-      data: { module, open, summary, navigate, tree, layout: dimensions, match: matches.get(module) },
+      data: { module, open, summary, navigate, tree, layout: dimensions, match },
       selected: selected === module.id,
     }
   })

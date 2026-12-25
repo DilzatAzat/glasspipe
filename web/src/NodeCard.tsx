@@ -1,9 +1,10 @@
 import { useEffect, useRef } from 'react'
 import { ArrowUpRight, Box, CircleAlert, CircleCheck, GitFork, MousePointerClick, PanelsTopLeft, TriangleAlert } from 'lucide-react'
 import { ModulePorts } from './Architecture'
+import { Ticker } from './LiveStream'
 import { Agent, agentStyle } from './Status'
 import { statuses, type NodeKind, type NodeLiveActivity, type PipelineNode } from './pipeline'
-import type { Rollup } from './hierarchy'
+import { latestLive, touched, unresolved, type Rollup } from './hierarchy'
 
 export const kinds = {
   module: { label: '模块', icon: Box },
@@ -19,7 +20,7 @@ export function KindBadge({ kind = 'module' }: { kind?: NodeKind }) {
   return <span className="kind-badge" data-kind={kind}><Icon size={13} />{label}</span>
 }
 
-function preview(node: PipelineNode) {
+export function preview(node: PipelineNode) {
   const first = node.error_cases?.[0]
   if (node.kind === 'error' && first) return [first.code, first.message].filter(Boolean).join(' · ')
   if (node.outcome && (node.kind === 'outcome' || !node.trigger)) return `产出：${node.outcome}`
@@ -46,14 +47,15 @@ function hasActivity(summary: Rollup) {
 
 // Match the Flow bounds to the visible rows, including multi-line titles. Only
 // compress the footers when a fully populated card approaches the 210px pitch.
-export function cardLayout(node: PipelineNode, tree: boolean, summary?: Rollup) {
+export function cardLayout(node: PipelineNode, tree: boolean, summary?: Rollup, match?: NodeLiveActivity) {
   const wrap = measure.measureText(node.title).width > 262
   const body = 72 + (wrap ? 21 : 0) + (tree ? (preview(node) ? 42 : 0) : (node.module_path ? 22 : 0))
   const agent = node.assignee?.trim() ? (node.current_task ? 46 : 28) : 0
   const child = summary ? (hasActivity(summary) ? 60 : 32) : 0
   const compact = body + agent + child > 198
-  const height = body + (compact && agent ? 28 : agent) + child
-  return { width: 296, height: Math.min(height, 198), dense: height > 198, compact }
+  const base = body + (compact && agent ? 28 : agent) + child
+  const tickerRow = !!latestLive(match?.live_events, summary?.latest) && base + 24 <= 198
+  return { width: 296, height: Math.min(base, 198) + (tickerRow ? 24 : 0), dense: base > 198, compact, tickerRow }
 }
 
 function Bubble({ summary }: { summary: Rollup }) {
@@ -79,9 +81,11 @@ export function NodeCard({ data, selected }: { data: CardData; selected: boolean
   const { id, title, layer, status, kind = 'module', module_path, current_task, detail } = node
   const agent = node.assignee?.trim()
   const errors = node.error_cases?.length ?? 0
-  const crowded = !!match?.dirty_files.length && errors > 0
+  const notes = unresolved(node) + (summary?.notes ?? 0)
+  const event = latestLive(match?.live_events, summary?.latest)
+  const crowded = !!(notes || event || (match?.dirty_files.length && errors))
   const text = preview(node)
-  const { compact, dense } = data.layout
+  const { compact, dense, tickerRow } = data.layout
   const timer = useRef<number>(undefined)
   useEffect(() => () => clearTimeout(timer.current), [])
 
@@ -94,7 +98,7 @@ export function NodeCard({ data, selected }: { data: CardData; selected: boolean
     <>
       <ModulePorts />
       <div className="module-card flex h-full w-full flex-col" data-kind={kind}
-        data-status={status} data-live={!!match?.dirty_files.length} data-selected={selected} data-compact={compact} data-dense={dense}>
+        data-status={status} data-live={touched(match) || !!summary?.touched} data-selected={selected} data-compact={compact} data-dense={dense}>
         <button type="button" className="inspect flex min-h-0 w-full flex-1 flex-col text-left" aria-expanded={selected}
           onClick={event => {
             // Don't let opening the inspector move the card between clicks.
@@ -107,7 +111,8 @@ export function NodeCard({ data, selected }: { data: CardData; selected: boolean
               <KindBadge kind={kind} />
               {!tree && !crowded && layer && <span className="truncate" title={layer}>{layer}</span>}
               <span className="ml-auto" />
-              {match?.dirty_files.length ? (
+              {notes > 0 && <span className="note-count" title="含下级未解决批注">✎ {notes}</span>}
+              {event && !tickerRow ? <Ticker event={event} /> : match?.dirty_files.length ? (
                 <span className="passive-dirty"><span className="lamp" />实时改动 · {match.dirty_files.length} 文件</span>
               ) : match?.recent_files.length ? <span className="passive-recent">近期变更</span> : null}
               {errors > 0 && (
@@ -123,6 +128,7 @@ export function NodeCard({ data, selected }: { data: CardData; selected: boolean
             {!tree && module_path && <code className="module-path block truncate" title={module_path}>{module_path}</code>}
             {tree && text && <span className="node-preview line-clamp-2" title={text}>{text}</span>}
           </span>
+          {tickerRow && <Ticker event={event} />}
           {agent && (
             <span className="agent-strip block w-full" style={agentStyle(agent)}>
               <Agent name={agent} status={status} />

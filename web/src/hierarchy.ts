@@ -1,4 +1,4 @@
-import type { BoardsStore, LiveActivity, NodeLiveActivity, PipelineBoard, PipelineNode } from './pipeline'
+import type { BoardsStore, LiveActivity, LiveAgentEvent, NodeLiveActivity, PipelineBoard, PipelineNode } from './pipeline'
 
 export interface Rollup {
   child: PipelineBoard
@@ -7,7 +7,25 @@ export interface Rollup {
   blocked: number
   dirty: Set<string>
   recent: Set<string>
-  active: { board: PipelineBoard; node: PipelineNode }[]
+  notes: number
+  touched: number
+  latest?: LiveAgentEvent
+  active: { board: PipelineBoard; node: PipelineNode; match?: NodeLiveActivity }[]
+}
+
+export function unresolved(node: PipelineNode) {
+  return node.human_notes?.filter(note => !note.resolved).length ?? 0
+}
+
+export function latestLive(events?: LiveAgentEvent[], latest?: LiveAgentEvent) {
+  for (const event of events ?? []) {
+    if (event.is_live && (!latest || Date.parse(event.timestamp) > Date.parse(latest.timestamp))) latest = event
+  }
+  return latest
+}
+
+export function touched(match?: NodeLiveActivity) {
+  return !!(match?.is_actively_touched || match?.dirty_files.length || latestLive(match?.live_events))
 }
 
 function blocked(node: PipelineNode) {
@@ -75,7 +93,7 @@ export function hierarchy(boards: BoardsStore['boards'] = {}, activity?: LiveAct
       const match = activity?.node_matches[`${board.board_id}:${node.id}`]
       if (match) matches.set(node, match)
       if (blocked(node)) mark(node, 'blocked')
-      else if (match?.dirty_files.length) mark(node, 'dirty')
+      else if (touched(match)) mark(node, 'dirty')
       else if (active(node)) mark(node, 'active')
       else if (match?.recent_files.length) mark(node, 'recent')
     }
@@ -122,7 +140,9 @@ export function hierarchy(boards: BoardsStore['boards'] = {}, activity?: LiveAct
         results.set(owner.id, cached)
         continue
       }
-      const summary: Rollup = { child, nodeCount: 0, boardCount: 0, blocked: 0, active: [], dirty: new Set(), recent: new Set() }
+      const summary: Rollup = {
+        child, nodeCount: 0, boardCount: 0, blocked: 0, active: [], dirty: new Set(), recent: new Set(), notes: 0, touched: 0,
+      }
       const visited = new Set(ancestors)
       const pending = [child]
       while (pending.length) {
@@ -134,8 +154,14 @@ export function hierarchy(boards: BoardsStore['boards'] = {}, activity?: LiveAct
         summary.nodeCount += board.nodes.length
         for (const node of board.nodes) {
           if (blocked(node)) summary.blocked++
-          if (active(node)) summary.active.push({ board, node })
+          summary.notes += unresolved(node)
           const match = matches.get(node)
+          const live = touched(match)
+          if (live) {
+            summary.touched++
+            summary.latest = latestLive(match?.live_events, summary.latest)
+          }
+          if (active(node) || live) summary.active.push({ board, node, match })
           match?.dirty_files.forEach(file => summary.dirty.add(file))
           match?.recent_files.forEach(file => summary.recent.add(file))
           const next = children.get(node)
