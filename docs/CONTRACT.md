@@ -1,8 +1,9 @@
-# agent-pipeline-board Interface Contract (MVP)
+# agent-pipeline-board Interface Contract (V0.2 — Project Architecture + Live Agent Overlay)
 
 This document is the single source of truth shared between `server/` and `web/`.
+Glasspipe is a companion architecture radar that serves **other projects**: each canvas represents a project's **system modules & data-flow architecture**, with **live AI agent takeover activity** overlaid onto whichever module an agent is actively working on.
 
-## 1. Ports & URLs
+## 1. Ports, URLs & External Project Targeting
 
 - Backend HTTP + MCP + WebSocket server: `http://localhost:3100` (env `PORT`, default `3100`)
   - Health: `GET /health`
@@ -11,15 +12,20 @@ This document is the single source of truth shared between `server/` and `web/`.
   - WebSocket endpoint: `ws://localhost:3100/ws`
 - Frontend Vite dev server: `http://localhost:5173`
   - Env overrides (optional): `VITE_API_URL` (default `http://localhost:3100`), `VITE_WS_URL` (default `ws://localhost:3100/ws`)
-- Backend MUST enable CORS (`Access-Control-Allow-Origin: *`, methods `GET, POST, DELETE, OPTIONS`, headers `Content-Type, mcp-session-id, Accept`) for local browser & MCP access.
+- Serving another project:
+  - `./start.sh [target_project_dir]` (or `PIPELINE_PROJECT_DIR=/path/to/project` / `PIPELINE_DATA_FILE=/path/to/boards.json`)
+  - When `target_project_dir` or `PIPELINE_PROJECT_DIR` is provided, data persists to `<target_project_dir>/.pipeline/boards.json` and `/health` + `/api/boards` expose `project_name` / `project_dir` metadata so the UI shows which project is currently being observed.
+- Backend MUST enable CORS (`Access-Control-Allow-Origin: *`, methods `GET, POST, DELETE, OPTIONS`, headers `Content-Type, mcp-session-id, mcp-protocol-version, Last-Event-ID, Accept`, expose `mcp-session-id`).
 
 ## 2. Persistence
 
-- File path: `<repo_root>/.pipeline/boards.json` (env `PIPELINE_DATA_FILE` overrides this).
+- File path: `<project_dir>/.pipeline/boards.json` (env `PIPELINE_DATA_FILE` takes highest precedence, then `PIPELINE_PROJECT_DIR`, else repo root).
 - Concurrency: in-memory async mutex/queue serializing all read-modify-write operations, with atomic writes (write `.tmp` then `rename`).
-- Initial state (if `.pipeline/boards.json` does not exist): auto-seed a default `"live"` board with a 4-node starter pipeline so the UI immediately displays an illustrative workflow (`done`, `in_progress`, `todo`, `blocked` or clean starter nodes) until overwritten by `sync_pipeline`.
+- Initial state (if `boards.json` does not exist): auto-seed **two architecture-first boards**:
+  1. `"live"` (`"Live Architecture"`): a realistic 6-module layered system architecture (e.g., `Client / UI` → `Gateway / Protocol` → `Core Engine` → `Storage & Events`) where 1–2 specific modules are actively taken over by agents (`claude` / `codex` with `current_task`, `in_progress` / `blocked`) while other modules sit calmly as `done` or `todo`.
+  2. `"ref-rag-agent"` (`"Ref: RAG Agent System"`): a realistic 6-module open-source reference architecture (e.g., `Query Ingress`, `Intent Router`, `Hybrid Retriever`, `Vector & Graph Store`, `Tool Sandbox`, `Response Synthesizer`) demonstrating how Glasspipe compares reference architectures alongside the live project.
 
-## 3. Shared Data Schema
+## 3. Shared Data Schema (Backward-Compatible V0.2 Extension)
 
 ```ts
 export type NodeStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
@@ -38,8 +44,11 @@ export interface NodeDetail {
 
 export interface PipelineNode {
   id: string;
-  title: string;
-  assignee?: string | null;
+  title: string;                 // Architecture module name (e.g. "MCP Protocol Router")
+  layer?: string | null;         // Architectural layer/group (e.g. "Client", "Gateway", "Core", "Storage")
+  module_path?: string | null;   // Source path owned by module (e.g. "server/src/mcpHttp.ts")
+  assignee?: string | null;      // Active/owning agent currently working on this module (e.g. "claude", "codex")
+  current_task?: string | null;  // Brief live description of what the agent is currently doing in this module
   status: NodeStatus;
   position: { x: number; y: number };
   spec: NodeSpec;
@@ -51,12 +60,13 @@ export interface PipelineEdge {
   id: string;
   source: string;
   target: string;
-  label?: string;
+  label?: string; // Data/protocol flow label (e.g. "JSON-RPC / HTTP", "WS push", "SQL query")
 }
 
 export interface PipelineBoard {
   board_id: string;
   title: string;
+  description?: string; // Optional short summary of the system/architecture
   nodes: PipelineNode[];
   edges: PipelineEdge[];
   updated_at: string; // ISO 8601
@@ -64,6 +74,7 @@ export interface PipelineBoard {
 
 export interface BoardsStore {
   version: 1;
+  project_name?: string;
   boards: Record<string, PipelineBoard>;
 }
 ```
@@ -73,26 +84,31 @@ export interface BoardsStore {
 1. `sync_pipeline`
    - Inputs:
      - `board_id?: string` (default `"live"`)
-     - `title?: string` (optional display title; defaults to `board_id === "live" ? "Live Pipeline" : board_id`)
-     - `nodes`: array of `{ id: string, title: string, assignee?: string | null, status?: NodeStatus, position?: { x: number, y: number }, spec?: NodeSpec, detail?: NodeDetail }`
-     - `edges`: array of `{ id?: string, source: string, target: string, label?: string }`
-   - Behavior: Creates or replaces the board's `nodes` and `edges`. Defaults `status` to `"todo"`, `spec` to `{}`, `detail` to `{}`. Auto-assigns layered left-to-right `position` coordinates when `position` is omitted. Persists and broadcasts `board_updated`.
+     - `title?: string`
+     - `description?: string`
+     - `nodes`: array of `{ id, title, layer?, module_path?, assignee?, current_task?, status?, position?, spec?, detail? }`
+     - `edges`: array of `{ id?, source, target, label? }`
+   - Behavior: Creates or replaces the board's module architecture and data-flow edges. When `position` is omitted, auto-layouts left-to-right **grouped by `layer` column** (preserving first-seen layer order when `layer` is used, falling back to topological depth otherwise; generous spacing e.g. x=340, y=180 so architecture cards never collide). Persists and broadcasts `board_updated`.
 
 2. `assign_task`
    - Inputs:
      - `board_id?: string` (default `"live"`)
      - `node_id: string`
      - `assignee: string`
-     - `spec: { responsibility?: string, inputs?: string[], outputs?: string[] }`
-   - Behavior: Updates `assignee` and merges `spec` on the target node. Errors clearly if board or node does not exist. Persists and broadcasts `board_updated`.
+     - `current_task?: string` (optional live task description of what this agent is doing inside the module)
+     - `spec?: { responsibility?: string, inputs?: string[], outputs?: string[] }` (optional so an agent can take over an existing documented module without rewriting its spec)
+   - Behavior: Assigns an agent to take over the architecture module, sets `assignee`, optionally sets `current_task`, merges `spec` if provided. Persists and broadcasts `board_updated`.
 
 3. `update_node`
    - Inputs:
      - `board_id?: string` (default `"live"`)
      - `node_id: string`
      - `status?: NodeStatus`
-     - `assignee?: string | null`
-   - Behavior: Updates `status` and/or `assignee` on the target node. Persists and broadcasts `board_updated`.
+     - `assignee?: string | null` (`null` releases the agent from the module!)
+     - `current_task?: string | null` (`null` or `""` clears current_task)
+     - `layer?: string | null`
+     - `module_path?: string | null`
+   - Behavior: Updates live takeover / status / architecture metadata on the target module. Persists and broadcasts `board_updated`.
 
 4. `log_detail`
    - Inputs:
@@ -114,8 +130,8 @@ export interface BoardsStore {
 ## 5. HTTP & WebSocket Protocol
 
 ### HTTP
-- `GET /health` -> `200 OK`: `{ "ok": true, "boards": ["live", ...] }`
-- `GET /api/boards` -> `200 OK`: `{ "version": 1, "boards": { ... } }`
+- `GET /health` -> `200 OK`: `{ "ok": true, "project_name": "...", "boards": ["live", ...] }`
+- `GET /api/boards` -> `200 OK`: `{ "version": 1, "project_name": "...", "boards": { ... } }`
 
 ### WebSocket (`ws://localhost:3100/ws`)
 Server -> Client messages:
@@ -123,20 +139,21 @@ Server -> Client messages:
 ```json
 {
   "type": "snapshot",
+  "project_name": "glasspipe",
   "boards": { "live": { "...": "..." } },
-  "timestamp": "2026-12-24T11:00:00.000Z"
+  "timestamp": "2026-12-25T03:30:00.000Z"
 }
 ```
-2. Real-time mutation broadcast (fired immediately after any mutating MCP tool completes):
+2. Real-time mutation broadcast:
 ```json
 {
   "type": "board_updated",
+  "project_name": "glasspipe",
   "board_id": "live",
   "board": { "...": "..." },
   "boards": { "live": { "...": "..." } },
   "event": "update_node",
-  "timestamp": "2026-12-24T11:00:01.000Z"
+  "timestamp": "2026-12-25T03:30:01.000Z"
 }
 ```
-3. Heartbeat response:
-Client may send `{ "type": "ping" }`, server replies `{ "type": "pong", "timestamp": "..." }`.
+3. Heartbeat: `{ "type": "ping" }` -> `{ "type": "pong", "timestamp": "..." }`.
