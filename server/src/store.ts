@@ -1,23 +1,66 @@
 import { randomBytes } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Mutex } from './mutex.js';
-import { createSeedBoard } from './seed.js';
+import { createSeedBoards } from './seed.js';
 import type { BoardsStore, PipelineBoard } from './types.js';
 
 // server/src/store.ts and server/dist/store.js both sit two levels below the repo root.
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-export function resolveDataFile(): string {
-  const override = process.env.PIPELINE_DATA_FILE;
-  return override ? path.resolve(override) : path.join(REPO_ROOT, '.pipeline', 'boards.json');
+export interface StoreTarget {
+  dataFile: string;
+  /** Project being observed, when it can be determined from the configuration. */
+  projectDir: string | null;
+  /** Name derived from projectDir; null lets the stored name or file location decide. */
+  projectName: string | null;
+}
+
+/**
+ * Where to keep boards, in order of precedence:
+ * 1. PIPELINE_DATA_FILE: that exact file.
+ * 2. PIPELINE_PROJECT_DIR: <dir>/.pipeline/boards.json (the directory must exist).
+ * 3. <repo_root>/.pipeline/boards.json.
+ *
+ * Relative paths resolve against the directory npm was invoked from (INIT_CWD), so
+ * `npm run dev --prefix server` behaves like running from the caller's shell.
+ */
+export function resolveTarget(env: NodeJS.ProcessEnv = process.env): StoreTarget {
+  const base = env.INIT_CWD || process.cwd();
+  const projectDirEnv = env.PIPELINE_PROJECT_DIR ? path.resolve(base, env.PIPELINE_PROJECT_DIR) : null;
+  if (projectDirEnv) assertDirectory(projectDirEnv);
+
+  if (env.PIPELINE_DATA_FILE) {
+    const dataFile = path.resolve(base, env.PIPELINE_DATA_FILE);
+    const parent = path.dirname(dataFile);
+    const projectDir = projectDirEnv ?? (path.basename(parent) === '.pipeline' ? path.dirname(parent) : null);
+    return { dataFile, projectDir, projectName: projectDir ? path.basename(projectDir) : null };
+  }
+  const projectDir = projectDirEnv ?? REPO_ROOT;
+  return {
+    dataFile: path.join(projectDir, '.pipeline', 'boards.json'),
+    projectDir,
+    projectName: path.basename(projectDir),
+  };
+}
+
+function assertDirectory(dir: string): void {
+  let isDir = false;
+  try {
+    isDir = statSync(dir).isDirectory();
+  } catch {
+    // reported below
+  }
+  if (!isDir) throw new Error(`PIPELINE_PROJECT_DIR is not an existing directory: ${dir}`);
 }
 
 /** Error whose message is safe to show to the MCP caller. */
 export class StoreError extends Error {}
 
 export interface MutationResult<T> {
+  project_name: string;
   board_id: string;
   board: PipelineBoard;
   boards: Record<string, PipelineBoard>;
@@ -33,20 +76,39 @@ export interface MutationResult<T> {
 export class BoardStore {
   private state: BoardsStore = { version: 1, boards: {} };
   private readonly lock = new Mutex();
+  readonly filePath: string;
+  readonly projectDir: string | null;
 
-  constructor(readonly filePath: string) {}
+  constructor(private readonly target: StoreTarget) {
+    this.filePath = target.dataFile;
+    this.projectDir = target.projectDir;
+  }
 
+  /**
+   * Loads the file, or seeds it on first boot. project_name comes from the target
+   * directory when known, else from the file, else from the file's folder name.
+   */
   async init(): Promise<void> {
     await this.lock.run(async () => {
       const loaded = await this.readFromDisk();
+      const projectName =
+        this.target.projectName ?? loaded?.project_name ?? path.basename(path.dirname(this.filePath));
       if (loaded) {
-        this.state = loaded;
+        this.state = { version: 1, project_name: projectName, boards: loaded.boards };
         return;
       }
-      const seeded: BoardsStore = { version: 1, boards: { live: createSeedBoard(new Date().toISOString()) } };
+      const seeded: BoardsStore = {
+        version: 1,
+        project_name: projectName,
+        boards: createSeedBoards(new Date().toISOString()),
+      };
       await this.writeToDisk(seeded);
       this.state = seeded;
     });
+  }
+
+  get projectName(): string {
+    return this.state.project_name ?? '';
   }
 
   /** Deep copy of the current state; callers may not mutate the live object. */
@@ -77,6 +139,7 @@ export class BoardStore {
       await this.writeToDisk(draft);
       this.state = draft;
       return {
+        project_name: this.projectName,
         board_id: boardId,
         board: structuredClone(board),
         boards: structuredClone(draft.boards),
@@ -103,7 +166,8 @@ export class BoardStore {
       if (parsed.version !== 1 || typeof parsed.boards !== 'object' || parsed.boards === null) {
         throw new Error('unexpected shape (need { version: 1, boards: {...} })');
       }
-      return { version: 1, boards: parsed.boards };
+      const projectName = typeof parsed.project_name === 'string' ? parsed.project_name : undefined;
+      return { version: 1, ...(projectName ? { project_name: projectName } : {}), boards: parsed.boards };
     } catch (err) {
       // Keep the unreadable file for manual recovery instead of overwriting it.
       const backup = `${this.filePath}.corrupt-${Date.now()}`;

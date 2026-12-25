@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { McpHttpHandler } from './mcpHttp.js';
-import { BoardStore, resolveDataFile } from './store.js';
+import { BoardStore, resolveTarget } from './store.js';
 import { createMcpServer } from './tools.js';
 import { WsHub } from './wsHub.js';
 
@@ -18,7 +18,7 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 async function main(): Promise<void> {
-  const store = new BoardStore(resolveDataFile());
+  const store = new BoardStore(resolveTarget());
   await store.init();
 
   const hub = new WsHub(store);
@@ -46,10 +46,16 @@ async function main(): Promise<void> {
     }
     if (pathname === '/mcp') return mcp.handle(req, res);
     if (pathname === '/health' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, boards: store.boardIds() });
+      return sendJson(res, 200, {
+        ok: true,
+        project_name: store.projectName,
+        project_dir: store.projectDir,
+        boards: store.boardIds(),
+      });
     }
     if (pathname === '/api/boards' && req.method === 'GET') {
-      return sendJson(res, 200, store.snapshot());
+      const { version, boards } = store.snapshot();
+      return sendJson(res, 200, { version, project_name: store.projectName, project_dir: store.projectDir, boards });
     }
     sendJson(res, 404, { error: `Not found: ${req.method} ${pathname}` });
   }
@@ -74,6 +80,7 @@ async function main(): Promise<void> {
 
   server.listen(PORT, HOST, () => {
     const shown = LOOPBACK.has(HOST) ? 'localhost' : HOST;
+    console.log(`[server] project   : ${store.projectName}${store.projectDir ? ` (${store.projectDir})` : ''}`);
     console.log(`[server] data file : ${store.filePath}`);
     console.log(`[server] REST      : http://${shown}:${PORT}/api/boards`);
     console.log(`[server] MCP       : http://${shown}:${PORT}/mcp`);

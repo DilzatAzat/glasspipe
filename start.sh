@@ -1,9 +1,47 @@
 #!/usr/bin/env bash
 # One-command dev launcher: installs missing deps, starts server/ and web/ together,
 # prints the URLs, and stops both on Ctrl+C.
+#
+# Usage: ./start.sh [target_project_dir]
+#   target_project_dir  Project to observe. Boards are stored in
+#                       <target_project_dir>/.pipeline/boards.json.
+#                       Defaults to $PIPELINE_PROJECT_DIR, else this repo.
+# Env: PORT (3100), WEB_PORT (5173), PIPELINE_DATA_FILE (overrides the data file path).
 set -euo pipefail
 
+usage() { sed -n '5,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+
+case "${1:-}" in
+  -h | --help) usage; exit 0 ;;
+esac
+if [ "$#" -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Resolve user-supplied paths against the caller's directory before changing into ROOT.
+TARGET_ARG="${1:-${PIPELINE_PROJECT_DIR:-}}"
+if [ -n "$TARGET_ARG" ]; then
+  if [ ! -d "$TARGET_ARG" ]; then
+    printf '\033[1;33m[start]\033[0m Target project directory does not exist: %s\n' "$TARGET_ARG" >&2
+    exit 1
+  fi
+  PIPELINE_PROJECT_DIR="$(cd "$TARGET_ARG" && pwd -P)"
+  export PIPELINE_PROJECT_DIR
+fi
+if [ -n "${PIPELINE_DATA_FILE:-}" ]; then
+  case "$PIPELINE_DATA_FILE" in
+    /*) ;;
+    *) PIPELINE_DATA_FILE="$PWD/$PIPELINE_DATA_FILE" ;;
+  esac
+  export PIPELINE_DATA_FILE
+fi
+
+TARGET_DIR="${PIPELINE_PROJECT_DIR:-$ROOT}"
+DATA_FILE="${PIPELINE_DATA_FILE:-$TARGET_DIR/.pipeline/boards.json}"
+
 cd "$ROOT"
 
 PORT="${PORT:-3100}"
@@ -103,6 +141,8 @@ fi
 
 echo
 log "Ready. Press Ctrl+C to stop."
+log "Project  : ${TARGET_DIR}"
+log "Data file: ${DATA_FILE}"
 [ "$HAS_WEB" -eq 1 ] && log "Frontend : http://localhost:${WEB_PORT}"
 log "MCP      : http://localhost:${PORT}/mcp"
 log "WebSocket: ws://localhost:${PORT}/ws"

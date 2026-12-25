@@ -1,10 +1,11 @@
 import type { Position } from './types.js';
 
-export const LAYOUT_X_GAP = 300;
-export const LAYOUT_Y_GAP = 150;
+export const LAYOUT_X_GAP = 340;
+export const LAYOUT_Y_GAP = 190;
 
 interface LayoutNode {
   id: string;
+  layer?: string | null;
   position?: Position;
 }
 
@@ -14,14 +15,63 @@ interface LayoutEdge {
 }
 
 /**
- * Assigns layered left-to-right coordinates to nodes that have no explicit position.
+ * Computes left-to-right coordinates for nodes that have no explicit position.
  *
- * Layer = longest path from any source node (Kahn's algorithm). Nodes caught in a
- * cycle are placed one layer after the deepest resolved layer. Within a layer, nodes
- * keep their input order and are stacked vertically. Explicitly positioned nodes are
- * left untouched; auto-placed nodes skip any slot already occupied by one of them.
+ * Columns:
+ * - If any node has a `layer`, each distinct layer becomes one column, in the order the
+ *   layers first appear in `nodes`. Nodes without a layer share one extra column at the end.
+ * - Otherwise the column is the node's topological depth (longest path from a source).
+ *
+ * Within a column nodes keep their input order, are spaced LAYOUT_Y_GAP apart, and the
+ * column is centred against the tallest one. Explicitly positioned nodes are kept as is;
+ * an auto-placed node moves down until it no longer overlaps any already-placed node.
  */
 export function autoLayout(nodes: LayoutNode[], edges: LayoutEdge[]): Map<string, Position> {
+  const column = nodes.some((n) => n.layer) ? layerColumns(nodes) : depthColumns(nodes, edges);
+
+  const auto = nodes.filter((n) => !n.position);
+  const columnSize = new Map<number, number>();
+  for (const n of auto) {
+    const c = column.get(n.id)!;
+    columnSize.set(c, (columnSize.get(c) ?? 0) + 1);
+  }
+  const tallest = Math.max(0, ...columnSize.values());
+
+  const placed: Position[] = nodes.filter((n) => n.position).map((n) => n.position!);
+  const result = new Map<string, Position>();
+  for (const n of nodes) {
+    if (n.position) result.set(n.id, { x: n.position.x, y: n.position.y });
+  }
+
+  const rowInColumn = new Map<number, number>();
+  for (const n of auto) {
+    const c = column.get(n.id)!;
+    const row = rowInColumn.get(c) ?? 0;
+    rowInColumn.set(c, row + 1);
+    const offset = ((tallest - columnSize.get(c)!) * LAYOUT_Y_GAP) / 2;
+    const pos: Position = { x: c * LAYOUT_X_GAP, y: offset + row * LAYOUT_Y_GAP };
+    while (placed.some((p) => overlaps(p, pos))) pos.y += LAYOUT_Y_GAP;
+    placed.push(pos);
+    result.set(n.id, pos);
+  }
+  return result;
+}
+
+function overlaps(a: Position, b: Position): boolean {
+  return Math.abs(a.x - b.x) < LAYOUT_X_GAP && Math.abs(a.y - b.y) < LAYOUT_Y_GAP;
+}
+
+function layerColumns(nodes: LayoutNode[]): Map<string, number> {
+  const order = new Map<string, number>();
+  for (const n of nodes) {
+    if (n.layer && !order.has(n.layer)) order.set(n.layer, order.size);
+  }
+  const unlayered = order.size;
+  return new Map(nodes.map((n) => [n.id, n.layer ? order.get(n.layer)! : unlayered]));
+}
+
+/** Longest-path depth via Kahn's algorithm; nodes on a cycle go one column past the deepest. */
+function depthColumns(nodes: LayoutNode[], edges: LayoutEdge[]): Map<string, number> {
   const ids = nodes.map((n) => n.id);
   const known = new Set(ids);
   const indegree = new Map<string, number>(ids.map((id) => [id, 0]));
@@ -33,51 +83,23 @@ export function autoLayout(nodes: LayoutNode[], edges: LayoutEdge[]): Map<string
     indegree.set(e.target, indegree.get(e.target)! + 1);
   }
 
-  const layer = new Map<string, number>();
+  const depth = new Map<string, number>();
   const queue = ids.filter((id) => indegree.get(id) === 0);
-  for (const id of queue) layer.set(id, 0);
+  for (const id of queue) depth.set(id, 0);
 
   while (queue.length > 0) {
     const id = queue.shift()!;
     for (const next of outgoing.get(id)!) {
-      layer.set(next, Math.max(layer.get(next) ?? 0, layer.get(id)! + 1));
+      depth.set(next, Math.max(depth.get(next) ?? 0, depth.get(id)! + 1));
       const remaining = indegree.get(next)! - 1;
       indegree.set(next, remaining);
       if (remaining === 0) queue.push(next);
     }
   }
 
-  const maxLayer = Math.max(-1, ...layer.values());
+  const deepest = Math.max(-1, ...depth.values());
   for (const id of ids) {
-    if (!layer.has(id) || (indegree.get(id) ?? 0) > 0) layer.set(id, maxLayer + 1);
+    if (!depth.has(id) || indegree.get(id)! > 0) depth.set(id, deepest + 1);
   }
-
-  const occupied = new Set<string>();
-  for (const n of nodes) {
-    if (n.position) occupied.add(slotKey(n.position));
-  }
-
-  const nextRow = new Map<number, number>();
-  const result = new Map<string, Position>();
-  for (const n of nodes) {
-    if (n.position) {
-      result.set(n.id, { x: n.position.x, y: n.position.y });
-      continue;
-    }
-    const col = layer.get(n.id)!;
-    let row = nextRow.get(col) ?? 0;
-    let pos: Position = { x: col * LAYOUT_X_GAP, y: row * LAYOUT_Y_GAP };
-    while (occupied.has(slotKey(pos))) {
-      row += 1;
-      pos = { x: col * LAYOUT_X_GAP, y: row * LAYOUT_Y_GAP };
-    }
-    nextRow.set(col, row + 1);
-    occupied.add(slotKey(pos));
-    result.set(n.id, pos);
-  }
-  return result;
-}
-
-function slotKey(p: Position): string {
-  return `${p.x},${p.y}`;
+  return depth;
 }
