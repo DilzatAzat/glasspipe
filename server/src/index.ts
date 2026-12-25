@@ -1,5 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { McpHttpHandler } from './mcpHttp.js';
+import { FileAccessError, ProjectFiles } from './files.js';
+import { McpHttpHandler, readJsonBody } from './mcpHttp.js';
+import { NoteError, NotesService, validateNotePatch, validateNoteText } from './notes.js';
 import { BoardStore, resolveTarget } from './store.js';
 import { createMcpServer } from './tools.js';
 import type { LiveActivity } from './types.js';
@@ -13,7 +15,7 @@ const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, mcp-session-id, Accept, mcp-protocol-version, Last-Event-ID',
   'Access-Control-Expose-Headers': 'mcp-session-id, mcp-protocol-version',
   'Access-Control-Max-Age': '86400',
@@ -27,6 +29,8 @@ async function main(): Promise<void> {
   // watcher.start(), which runs once the server is listening.
   const watcher = createWatcher(store, (activity) => hub.broadcastActivity(activity));
   const hub = new WsHub(store, watcher);
+  const notes = new NotesService(store, (event, result) => hub.broadcast(event, result));
+  const files = store.projectDir ? new ProjectFiles(store.projectDir) : null;
   const mcp = new McpHttpHandler({
     createServer: () => createMcpServer(store, (event, result) => hub.broadcast(event, result)),
     // DNS-rebinding protection only makes sense while bound to loopback.
@@ -71,7 +75,43 @@ async function main(): Promise<void> {
     if (pathname === '/api/activity' && req.method === 'GET') {
       return sendJson(res, 200, { activity: watcher?.current() ?? null });
     }
+    if (pathname === '/api/file' && req.method === 'GET') {
+      if (!files) return sendJson(res, 404, { error: 'No project directory configured' });
+      const requested = new URL(req.url ?? '/', 'http://localhost').searchParams.get('path') ?? '';
+      try {
+        return sendJson(res, 200, await files.read(requested));
+      } catch (err) {
+        if (err instanceof FileAccessError) return sendJson(res, err.status, { error: err.message });
+        throw err;
+      }
+    }
+    const noteRoute = matchNoteRoute(pathname);
+    if (noteRoute) return handleNotes(req, res, noteRoute);
     sendJson(res, 404, { error: `Not found: ${req.method} ${pathname}` });
+  }
+
+  async function handleNotes(req: IncomingMessage, res: ServerResponse, r: NoteRoute): Promise<void> {
+    try {
+      if (r.noteId === undefined && req.method === 'POST') {
+        const body = await readBody(req);
+        const { value: note, board } = await notes.add(r.boardId, r.nodeId, validateNoteText(body.text));
+        return sendJson(res, 201, { note, board });
+      }
+      if (r.noteId !== undefined && req.method === 'PATCH') {
+        const patch = validateNotePatch(await readBody(req));
+        const { value: note, board } = await notes.update(r.boardId, r.nodeId, r.noteId, patch);
+        return sendJson(res, 200, { note, board });
+      }
+      if (r.noteId !== undefined && req.method === 'DELETE') {
+        const { board } = await notes.remove(r.boardId, r.nodeId, r.noteId);
+        return sendJson(res, 200, { deleted: true, board });
+      }
+      res.setHeader('Allow', r.noteId === undefined ? 'POST, OPTIONS' : 'PATCH, DELETE, OPTIONS');
+      return sendJson(res, 405, { error: `Method ${req.method} not allowed` });
+    } catch (err) {
+      if (err instanceof NoteError) return sendJson(res, err.status, { error: err.message });
+      throw err;
+    }
   }
 
   server.on('upgrade', (req, socket, head) => {
@@ -143,6 +183,35 @@ function parseInterval(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 250) throw new Error(`Invalid PIPELINE_WATCH_INTERVAL_MS: ${raw} (min 250)`);
   return Math.floor(n);
+}
+
+interface NoteRoute {
+  boardId: string;
+  nodeId: string;
+  noteId?: string;
+}
+
+/** /api/boards/:boardId/nodes/:nodeId/notes[/:noteId], with URL-decoded ids. */
+function matchNoteRoute(pathname: string): NoteRoute | null {
+  const m = /^\/api\/boards\/([^/]+)\/nodes\/([^/]+)\/notes(?:\/([^/]+))?\/?$/.exec(pathname);
+  if (!m) return null;
+  try {
+    const [boardId, nodeId, noteId] = [m[1], m[2], m[3]].map((s) => (s === undefined ? undefined : decodeURIComponent(s)));
+    return { boardId: boardId!, nodeId: nodeId!, ...(noteId !== undefined ? { noteId } : {}) };
+  } catch {
+    return null; // malformed percent-encoding
+  }
+}
+
+async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  let body: unknown;
+  try {
+    body = await readJsonBody(req);
+  } catch {
+    throw new NoteError(400, 'Body must be valid JSON');
+  }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new NoteError(400, 'Body must be a JSON object');
+  return body as Record<string, unknown>;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

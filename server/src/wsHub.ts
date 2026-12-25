@@ -2,6 +2,7 @@ import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { BoardStore, MutationResult } from './store.js';
+import type { NoteEvent } from './notes.js';
 import type { MutatingTool } from './tools.js';
 import type { LiveActivity } from './types.js';
 
@@ -48,7 +49,7 @@ export class WsHub {
     this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit('connection', ws, req));
   }
 
-  broadcast(event: MutatingTool, result: MutationResult<unknown>): void {
+  broadcast(event: MutatingTool | NoteEvent, result: MutationResult<unknown>): void {
     this.sendAll({
       type: 'board_updated',
       project_name: result.project_name,

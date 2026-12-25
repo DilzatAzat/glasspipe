@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { open, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { LIVE_WINDOW_MS, SessionReader, type SessionEvent } from './sessions.js';
 import type {
   DetectedAgentProcess,
   LiveActivity,
+  LiveAgentEvent,
   NodeLiveActivity,
   PipelineBoard,
   RecentCommit,
@@ -12,8 +14,8 @@ import type {
 /**
  * Passive activity watcher (docs/CONTRACT.md §2, V0.4).
  *
- * Polls git, the process table and the optional agent report folder to show what is
- * happening in the target project, without any agent having to call MCP. Every signal is
+ * Polls git, the process table, Claude Code / Codex session logs and the optional agent
+ * report folder to show what is happening in the target project, without any agent having to call MCP. Every signal is
  * fail-soft: a missing tool, a timeout or a non-git directory just yields an empty signal.
  * Results are runtime-only and never written to boards.json.
  */
@@ -29,6 +31,8 @@ const MAX_REPORTS = 20;
 const REPORTS_ROOT = '/tmp/agent-reports';
 /** Glasspipe's own data folder; never report it as project activity. */
 const IGNORED_PREFIXES = ['.pipeline/'];
+const MAX_GLOBAL_EVENTS = 25;
+const MAX_NODE_EVENTS = 8;
 
 // ---------------------------------------------------------------------------
 // Raw scan
@@ -52,6 +56,8 @@ export interface ActivityScan {
   agent_roots: Map<number, string>;
   recent_commits: RecentCommit[];
   recent_reports: LiveActivity['recent_reports'];
+  /** Tool calls from Claude Code / Codex sessions in this project, newest first. */
+  session_events: SessionEvent[];
 }
 
 interface RunResult {
@@ -375,6 +381,7 @@ export async function scanProject(
   projectDir: string,
   projectName: string,
   children: Set<ChildProcess> = new Set(),
+  sessions: SessionReader = new SessionReader(),
 ): Promise<ActivityScan> {
   const now = Date.now();
   const projectReal = await realOrSelf(projectDir);
@@ -385,6 +392,12 @@ export async function scanProject(
     recentCommits(projectDir, children),
     recentReports(projectName, now),
   ]);
+  // Sessions are keyed by the directory the agent started in: match raw and real paths
+  // of the project and every worktree.
+  const sessionRoots = [
+    ...new Set([projectDir, projectReal, ...worktrees.flatMap((w) => [w.path, w.real])].map((p) => path.resolve(p))),
+  ];
+  const sessionEvents = await sessions.collect(sessionRoots, now);
 
   const statuses = await Promise.all(worktrees.map((w) => dirtyFiles(w.path, children)));
   const dirtyLocations = new Map<string, Set<string>>();
@@ -445,6 +458,7 @@ export async function scanProject(
     agent_roots: agentRoots,
     recent_commits: commits,
     recent_reports: reports,
+    session_events: sessionEvents,
   };
 }
 
@@ -508,13 +522,19 @@ function recentWindow(scan: ActivityScan): RecentCommit[] {
   );
 }
 
+/** Session events with is_live computed against `now`. */
+function liveEvents(scan: ActivityScan, now: number): LiveAgentEvent[] {
+  return scan.session_events.map((e) => ({ ...e, is_live: now - Date.parse(e.timestamp) < LIVE_WINDOW_MS }));
+}
+
 /**
- * Matches dirty and recently committed files to every node on every board.
- * Pure and cheap (no I/O), so it can run after each MCP write.
+ * Matches dirty files, recently committed files and live tool-call files to every node on
+ * every board. Pure and cheap (no I/O), so it can run after each MCP write.
  */
 export function matchActivityToBoards(
   scan: ActivityScan,
   boards: Readonly<Record<string, PipelineBoard>>,
+  events: LiveAgentEvent[] = liveEvents(scan, Date.now()),
 ): Record<string, NodeLiveActivity> {
   const window = recentWindow(scan);
   const recentFiles = [...new Set(window.flatMap((c) => c.files))].filter((f) => !ignored(f));
@@ -536,12 +556,14 @@ export function matchActivityToBoards(
       const hit = (f: string) => matchers.some((m) => m(f));
       const dirty = scan.dirty_files.filter(hit);
       const recent = recentFiles.filter(hit);
-      if (dirty.length === 0 && recent.length === 0) continue;
+      const nodeEvents = events.filter((e) => e.files.some(hit)).slice(0, MAX_NODE_EVENTS);
+      if (dirty.length === 0 && recent.length === 0 && nodeEvents.length === 0) continue;
 
       const commits = window.filter((c) => c.files.some(hit));
       // Agents in the worktrees where this node's files are dirty; otherwise every agent
       // working in the project, since the change cannot be pinned to one worktree.
-      const agents = new Set<string>();
+      // Agents whose own tool calls touched the node are the strongest signal.
+      const agents = new Set<string>(nodeEvents.map((e) => e.agent));
       for (const f of dirty) {
         for (const root of scan.dirty_locations.get(f) ?? []) {
           for (const name of agentsByRoot.get(root) ?? []) agents.add(name);
@@ -550,6 +572,7 @@ export function matchActivityToBoards(
       const times = [
         ...dirty.map((f) => scan.dirty_times.get(f)).filter((t): t is string => !!t),
         ...commits.map((c) => c.timestamp),
+        ...nodeEvents.map((e) => e.timestamp),
       ].sort();
 
       matches[`${boardId}:${node.id}`] = {
@@ -558,6 +581,8 @@ export function matchActivityToBoards(
         recent_commits: commits.map(({ hash, subject, timestamp }) => ({ hash, subject, timestamp })),
         agents: agents.size > 0 ? [...agents].sort() : allAgentNames,
         last_active_at: times.length > 0 ? times[times.length - 1] : null,
+        live_events: nodeEvents,
+        is_actively_touched: dirty.length > 0 || nodeEvents.some((e) => e.is_live),
       };
     }
   }
@@ -567,7 +592,9 @@ export function matchActivityToBoards(
 export function buildLiveActivity(
   scan: ActivityScan,
   boards: Readonly<Record<string, PipelineBoard>>,
+  now = Date.now(),
 ): LiveActivity {
+  const events = liveEvents(scan, now);
   return {
     project_dir: scan.project_dir,
     project_name: scan.project_name,
@@ -577,11 +604,15 @@ export function buildLiveActivity(
     dirty_files: scan.dirty_files,
     recent_commits: scan.recent_commits,
     recent_reports: scan.recent_reports,
-    node_matches: matchActivityToBoards(scan, boards),
+    live_events: events.slice(0, MAX_GLOBAL_EVENTS),
+    node_matches: matchActivityToBoards(scan, boards, events),
   };
 }
 
-/** Everything except scanned_at, so unchanged polls do not trigger a broadcast. */
+/**
+ * Everything except scanned_at, so unchanged polls do not trigger a broadcast. live_events
+ * carry is_live, so a new tool call and an event ageing past 90 s both change it.
+ */
 function signature(activity: LiveActivity): string {
   const { scanned_at: _scannedAt, ...rest } = activity;
   return JSON.stringify(rest);
@@ -609,6 +640,7 @@ export class ActivityWatcher {
   private inFlight: Promise<void> | null = null;
   private stopped = false;
   private readonly children = new Set<ChildProcess>();
+  private readonly sessions = new SessionReader();
 
   constructor(private readonly opts: WatcherOptions) {}
 
@@ -653,7 +685,7 @@ export class ActivityWatcher {
     const startedAt = Date.now();
     this.inFlight = (async () => {
       try {
-        const scan = await scanProject(this.opts.projectDir, this.opts.projectName(), this.children);
+        const scan = await scanProject(this.opts.projectDir, this.opts.projectName(), this.children, this.sessions);
         if (this.stopped) return;
         this.scan = scan;
         const activity = buildLiveActivity(scan, this.opts.getBoards());

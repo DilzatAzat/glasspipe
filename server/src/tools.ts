@@ -9,6 +9,7 @@ import {
   BOARD_VIEW_MODES,
   NODE_KINDS,
   NODE_STATUSES,
+  type HumanNote,
   type PipelineBoard,
   type PipelineEdge,
   type PipelineNode,
@@ -48,6 +49,16 @@ const errorCases = z
   )
   .describe('Error conditions with codes, exact messages and suggestions. [] clears them.');
 const parentRef = z.string().nullable();
+const humanNotes = z
+  .array(
+    z.object({
+      id: z.string().min(1),
+      text: z.string().min(1).max(2000),
+      created_at: z.string().min(1),
+      resolved: z.boolean().optional(),
+    }),
+  )
+  .describe('Replaces the node\'s human notes. Omit to keep the existing notes for this node id.');
 const detail = z.object({
   summary: z.string().optional(),
   files_changed: z.array(z.string()).optional(),
@@ -102,6 +113,15 @@ function clearable(value: string | null): string | null {
   return value === '' ? null : value;
 }
 
+function notesFor(
+  provided: HumanNote[] | undefined,
+  existing: PipelineBoard | undefined,
+  nodeId: string,
+): { human_notes?: HumanNote[] } {
+  const notes = provided ?? existing?.nodes.find((n) => n.id === nodeId)?.human_notes;
+  return notes && notes.length > 0 ? { human_notes: notes } : provided ? { human_notes: [] } : {};
+}
+
 /** Provided value wins (null clears, "" also clears); undefined keeps the existing value. */
 function pick(value: string | null | undefined, existing: string | null | undefined): string | null | undefined {
   return value === undefined ? existing : clearable(value);
@@ -134,7 +154,8 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
         'columns) or a behavior tree (view_mode "tree": page -> action -> branch -> outcome / error). ' +
         'Link a node to a deeper board with child_board_id to build drill-down hierarchies of any depth. ' +
         'Missing status defaults to "todo", missing spec/detail to {}. Nodes without a position are auto-laid out. ' +
-        'title, description, view_mode and parent_* keep their existing values when omitted.',
+        'title, description, view_mode and parent_* keep their existing values when omitted, and each node keeps ' +
+        'its human_notes unless the call passes them.',
       inputSchema: {
         board_id: boardId,
         title: z.string().min(1).optional().describe('Display title. Keeps the existing title if omitted.'),
@@ -154,6 +175,7 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
               trigger: trigger.optional(),
               outcome: outcome.optional(),
               error_cases: errorCases.optional(),
+              human_notes: humanNotes.optional(),
               assignee: z.string().nullable().optional(),
               current_task: currentTask.optional(),
               status: status.optional(),
@@ -214,6 +236,8 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
             ...(parent_board_id !== undefined ? { parent_board_id } : {}),
             ...(parent_node_id !== undefined ? { parent_node_id } : {}),
             nodes: args.nodes.map((n) => ({
+              // Notes are written by people; a re-sync that omits them must not erase them.
+              ...notesFor(n.human_notes, existing, n.id),
               id: n.id,
               title: n.title,
               kind: n.kind ?? 'module',
@@ -365,7 +389,8 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
       description:
         'Read a board. Without node_id returns the whole board and the list of boards; ' +
         'with node_id returns that node plus its incoming and outgoing edges, and, when the node links to an ' +
-        'existing child board, child_board_summary with the active agents found anywhere below it.',
+        'existing child board, child_board_summary with the active agents found anywhere below it. ' +
+        'Nodes include human_notes: optimization requests people left; act on the unresolved ones.',
       inputSchema: {
         board_id: boardId,
         node_id: z.string().min(1).optional().describe('Optional node to focus on.'),
