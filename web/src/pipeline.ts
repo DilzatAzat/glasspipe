@@ -1,5 +1,15 @@
 export type NodeStatus = 'todo' | 'in_progress' | 'blocked' | 'done'
 
+export type NodeKind = 'module' | 'page' | 'action' | 'branch' | 'outcome' | 'error'
+export type BoardViewMode = 'architecture' | 'tree'
+
+export interface ErrorCase {
+  condition: string
+  code?: string
+  message: string
+  suggestion?: string
+}
+
 export interface NodeSpec {
   responsibility?: string
   inputs?: string[]
@@ -15,6 +25,11 @@ export interface NodeDetail {
 export interface PipelineNode {
   id: string
   title: string
+  kind?: NodeKind
+  child_board_id?: string | null
+  trigger?: string | null
+  outcome?: string | null
+  error_cases?: ErrorCase[]
   layer?: string | null
   module_path?: string | null
   current_task?: string | null
@@ -37,6 +52,9 @@ export interface PipelineBoard {
   board_id: string
   title: string
   description?: string
+  view_mode?: BoardViewMode
+  parent_board_id?: string | null
+  parent_node_id?: string | null
   nodes: PipelineNode[]
   edges: PipelineEdge[]
   updated_at: string

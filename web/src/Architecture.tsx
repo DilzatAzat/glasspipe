@@ -3,9 +3,10 @@ import {
   type Edge, type EdgeProps, type Node,
 } from '@xyflow/react'
 import { Layers } from 'lucide-react'
-import type { PipelineEdge, PipelineNode } from './pipeline'
+import type { CardData } from './NodeCard'
+import type { PipelineEdge } from './pipeline'
 
-export type ModuleNode = Node<{ module: PipelineNode; open: (id: string) => void }, 'module'> & {
+export type ModuleNode = Node<CardData, 'module'> & {
   width: number
   height: number
 }
