@@ -168,7 +168,7 @@ function normalizeAccept(req: IncomingMessage): void {
   raw.push('Accept', value);
 }
 
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
+export function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;

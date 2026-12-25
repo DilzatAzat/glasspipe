@@ -1,4 +1,4 @@
-// Shared data schema. Must stay in sync with docs/CONTRACT.md §2 (V0.4).
+// Shared data schema. Must stay in sync with docs/CONTRACT.md §2 (V0.5).
 
 export type NodeStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
 
@@ -21,6 +21,14 @@ export interface ErrorCase {
   message: string;
   /** Recovery guidance shown to the user or agent. */
   suggestion?: string;
+}
+
+/** Optimization request a person left on a node; agents read these over MCP. */
+export interface HumanNote {
+  id: string;
+  text: string;
+  created_at: string;
+  resolved?: boolean;
 }
 
 export interface NodeSpec {
@@ -57,6 +65,7 @@ export interface PipelineNode {
   /** Success output, UI state or side effect this node produces. */
   outcome?: string | null;
   error_cases?: ErrorCase[];
+  human_notes?: HumanNote[];
   /** Agent currently working on the module; null when nobody holds it. */
   assignee?: string | null;
   /** Short live description of what the assignee is doing right now. */
@@ -117,12 +126,36 @@ export interface RecentCommit {
   files: string[];
 }
 
+export type LiveActionKind = 'read' | 'edit' | 'write' | 'command' | 'search' | 'other';
+
+export const LIVE_ACTION_KINDS = ['read', 'edit', 'write', 'command', 'search', 'other'] as const;
+
+/** One tool call read from a Claude Code or Codex session log. */
+export interface LiveAgentEvent {
+  id: string;
+  agent: string;
+  action: LiveActionKind;
+  /** Raw tool name, e.g. "Edit", "Bash", "exec_command". */
+  tool: string;
+  /** Secret-redacted description, at most 140 characters. */
+  summary: string;
+  /** Repo-relative paths the call touched or referenced. */
+  files: string[];
+  timestamp: string;
+  /** Timestamp within the last 90 seconds. */
+  is_live: boolean;
+}
+
 export interface NodeLiveActivity {
   dirty_files: string[];
   recent_files: string[];
   recent_commits: Array<{ hash: string; subject: string; timestamp: string }>;
   agents: string[];
   last_active_at: string | null;
+  /** Tool calls touching this node, newest first, at most 8. */
+  live_events?: LiveAgentEvent[];
+  /** Dirty files, or a tool call in the last 90 seconds. */
+  is_actively_touched?: boolean;
 }
 
 export interface LiveActivity {
@@ -134,6 +167,8 @@ export interface LiveActivity {
   dirty_files: string[];
   recent_commits: RecentCommit[];
   recent_reports: Array<{ name: string; title?: string; updated_at: string }>;
+  /** Newest tool calls across this project's sessions, at most 25. */
+  live_events?: LiveAgentEvent[];
   /** Keyed by `${board_id}:${node_id}`. */
   node_matches: Record<string, NodeLiveActivity>;
 }
