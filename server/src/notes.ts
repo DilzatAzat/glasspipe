@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { StoreError, type BoardStore, type MutationResult } from './store.js';
+import { StoreError, type MutationResult } from './store.js';
+import type { ProjectContext, ProjectManager } from './projects.js';
 import type { HumanNote, PipelineBoard, PipelineNode } from './types.js';
 
 /**
@@ -9,7 +10,7 @@ import type { HumanNote, PipelineBoard, PipelineNode } from './types.js';
 
 export const NOTE_MAX_CHARS = 2000;
 
-export type NoteEvent = 'add_note' | 'update_note' | 'delete_note';
+export type NoteEvent = 'add_note' | 'update_note' | 'delete_note' | 'verify_node';
 
 /** StoreError with the HTTP status the REST layer should return. */
 export class NoteError extends StoreError {
@@ -67,13 +68,23 @@ export function validateNotePatch(body: unknown): NotePatch {
 }
 
 export class NotesService {
-  constructor(
-    private readonly store: BoardStore,
-    private readonly broadcast: (event: NoteEvent, result: MutationResult<unknown>) => void,
-  ) {}
+  constructor(private readonly manager: ProjectManager) {}
 
-  async add(boardId: string, nodeId: string, text: string): Promise<MutationResult<HumanNote>> {
-    return this.write('add_note', boardId, (boards, now) => {
+  /**
+   * Stamps verified_at_commit = HEAD on a node (docs/CONTRACT.md §3.1) and returns the
+   * node with its recomputed freshness.
+   */
+  async verify(ctx: ProjectContext, boardId: string, nodeId: string, head: string | null): Promise<MutationResult<PipelineNode>> {
+    return this.write(ctx, 'verify_node', boardId, (boards, now) => {
+      const node = findNode(boards, boardId, nodeId);
+      node.verified_at_commit = head;
+      node.updated_at = now;
+      return node;
+    });
+  }
+
+  async add(ctx: ProjectContext, boardId: string, nodeId: string, text: string): Promise<MutationResult<HumanNote>> {
+    return this.write(ctx, 'add_note', boardId, (boards, now) => {
       const node = findNode(boards, boardId, nodeId);
       const note: HumanNote = { id: `note_${randomUUID()}`, text, created_at: now, resolved: false };
       node.human_notes = [...(node.human_notes ?? []), note];
@@ -82,8 +93,8 @@ export class NotesService {
     });
   }
 
-  async update(boardId: string, nodeId: string, noteId: string, patch: NotePatch): Promise<MutationResult<HumanNote>> {
-    return this.write('update_note', boardId, (boards, now) => {
+  async update(ctx: ProjectContext, boardId: string, nodeId: string, noteId: string, patch: NotePatch): Promise<MutationResult<HumanNote>> {
+    return this.write(ctx, 'update_note', boardId, (boards, now) => {
       const node = findNode(boards, boardId, nodeId);
       const note = findNote(node, noteId);
       if (patch.text !== undefined) note.text = patch.text;
@@ -93,8 +104,8 @@ export class NotesService {
     });
   }
 
-  async remove(boardId: string, nodeId: string, noteId: string): Promise<MutationResult<HumanNote>> {
-    return this.write('delete_note', boardId, (boards, now) => {
+  async remove(ctx: ProjectContext, boardId: string, nodeId: string, noteId: string): Promise<MutationResult<HumanNote>> {
+    return this.write(ctx, 'delete_note', boardId, (boards, now) => {
       const node = findNode(boards, boardId, nodeId);
       const note = findNote(node, noteId);
       node.human_notes = node.human_notes!.filter((n) => n.id !== noteId);
@@ -103,13 +114,19 @@ export class NotesService {
     });
   }
 
+  /**
+   * `ctx` is the project pinned when the request arrived; it is never re-read from the
+   * manager, so a project switch during the request cannot redirect the write.
+   */
   private async write<T>(
+    ctx: ProjectContext,
     event: NoteEvent,
     boardId: string,
     mutator: (boards: Record<string, PipelineBoard>, now: string) => T,
   ): Promise<MutationResult<T>> {
-    const result = await this.store.mutate(boardId, mutator);
-    this.broadcast(event, result);
+    const writable = this.manager.writableContext(ctx);
+    const result = await writable.store.mutate(boardId, mutator);
+    await this.manager.commit(event, writable, result);
     return result;
   }
 }

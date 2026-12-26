@@ -4,19 +4,23 @@ import { z } from 'zod';
 import { autoLayout } from './layout.js';
 import { defaultBoardTitle } from './seed.js';
 import { summarizeChildBoard } from './rollup.js';
-import { BoardStore, StoreError, type MutationResult } from './store.js';
+import { anchorsFromModulePath, cleanAnchors, modulePathFromAnchors } from './anchors.js';
+import { readGitState } from './freshness.js';
+import type { ProjectContext, ProjectManager } from './projects.js';
+import { StoreError, type MutationResult } from './store.js';
 import {
   BOARD_VIEW_MODES,
+  EDGE_KINDS,
   NODE_KINDS,
   NODE_STATUSES,
+  type CodeAnchor,
   type HumanNote,
   type PipelineBoard,
   type PipelineEdge,
   type PipelineNode,
 } from './types.js';
 
-export type MutatingTool = 'sync_pipeline' | 'assign_task' | 'update_node' | 'log_detail';
-export type BroadcastFn = (event: MutatingTool, result: MutationResult<unknown>) => void;
+export type MutatingTool = 'sync_pipeline' | 'upsert_nodes' | 'assign_task' | 'update_node' | 'log_detail';
 
 const DEFAULT_BOARD = 'live';
 
@@ -45,10 +49,30 @@ const errorCases = z
       code: z.string().optional().describe('HTTP status or internal code.'),
       message: z.string().min(1).describe('Exact user-facing message.'),
       suggestion: z.string().optional().describe('Recovery guidance.'),
+      anchor_id: z.string().optional().describe('Id of the node anchor where this error is raised.'),
     }),
   )
   .describe('Error conditions with codes, exact messages and suggestions. [] clears them.');
 const parentRef = z.string().nullable();
+const anchorsSchema = z
+  .array(
+    z.object({
+      id: z.string().min(1).optional(),
+      path: z.string().min(1).describe('One repo-relative file or directory. Never "a + b".'),
+      symbol: z.string().min(1).optional().describe('Function, class, constant, component or route name in the file.'),
+      text: z.string().min(1).optional().describe('Exact literal in the file, e.g. an error message or event key.'),
+      note: z.string().optional(),
+    }),
+  )
+  .describe('Code anchors. Authoritative over module_path; every anchor is checked against the repository.');
+const edgeKind = z.enum(EDGE_KINDS).describe('flow / branch / merge (tree boards), call / contains / deploy (architecture).');
+const edgeSchema = z.object({
+  id: z.string().min(1).optional(),
+  source: z.string().min(1),
+  target: z.string().min(1),
+  label: z.string().optional().describe('Condition or protocol, e.g. "404 私有或不存在" or "JSON-RPC".'),
+  kind: edgeKind.optional(),
+});
 const humanNotes = z
   .array(
     z.object({
@@ -132,16 +156,60 @@ function defined<T extends object>(obj: T): Partial<T> {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
 }
 
-export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpServer {
-  const server = new McpServer({ name: 'agent-pipeline-board', version: '0.1.0' });
+/**
+ * Anchors plus the module_path display string derived from them.
+ * - anchors given (non-empty): they win, module_path is rebuilt from them.
+ * - anchors: [] : explicit clear of both anchors and module_path.
+ * - only module_path: anchors are rebuilt from the new path ("" / null clears both).
+ * - neither: no anchors, module_path null (new nodes).
+ */
+function anchorFields(
+  anchors: CodeAnchor[] | undefined,
+  modulePath: string | null | undefined,
+): { anchors: CodeAnchor[]; module_path: string | null } {
+  if (anchors !== undefined) {
+    const clean = cleanAnchors(anchors);
+    return { anchors: clean, module_path: modulePathFromAnchors(clean) };
+  }
+  const derived = anchorsFromModulePath(clearable(modulePath ?? null));
+  return { anchors: derived, module_path: modulePathFromAnchors(derived) };
+}
 
+async function headOf(ctx: ProjectContext): Promise<string | null> {
+  if (!ctx.dir) return null;
+  return (await readGitState(ctx.dir, []).catch(() => null))?.head ?? null;
+}
+
+/** Human-readable problems with the anchors of the given nodes, after the write. */
+async function anchorWarnings(ctx: ProjectContext, nodes: PipelineNode[]): Promise<string[]> {
+  const ids = new Set(nodes.map((n) => n.id));
+  const out: string[] = [];
+  for (const [key, f] of Object.entries(ctx.freshness.node_freshness)) {
+    const nodeId = key.slice(key.indexOf(':') + 1);
+    if (!ids.has(nodeId)) continue;
+    for (const a of f.resolved_anchors) {
+      if (a.issue) out.push(`${key}: ${a.path}${a.symbol ? ` #${a.symbol}` : ''}${a.text ? ` "${a.text}"` : ''} — ${a.issue}`);
+    }
+    if (f.resolved_anchors.length === 0) out.push(`${key}: 没有源码锚点`);
+  }
+  return out;
+}
+
+export function createMcpServer(manager: ProjectManager): McpServer {
+  const server = new McpServer({ name: 'glasspipe', version: '0.6.0' });
+
+  /** Context of the active project, pinned once at the start of a tool call. */
+  const pinWritable = (): ProjectContext => manager.writableContext(manager.active());
+
+  /** Writes to the pinned ctx, then derives freshness and broadcasts in the project's queue. */
   async function write<T>(
+    ctx: ProjectContext,
     event: MutatingTool,
     id: string,
     mutator: (boards: Record<string, PipelineBoard>, now: string) => T,
   ): Promise<MutationResult<T>> {
-    const result = await store.mutate(id, mutator);
-    broadcast(event, result);
+    const result = await ctx.store.mutate(id, mutator);
+    await manager.commit(event, ctx, result);
     return result;
   }
 
@@ -170,6 +238,7 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
               title: z.string().min(1),
               kind: kind.optional(),
               layer: layer.optional(),
+              anchors: anchorsSchema.optional(),
               module_path: modulePath.optional(),
               child_board_id: childBoardId.optional(),
               trigger: trigger.optional(),
@@ -186,20 +255,14 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
           )
           .describe('Full node list. Replaces all existing nodes.'),
         edges: z
-          .array(
-            z.object({
-              id: z.string().min(1).optional(),
-              source: z.string().min(1),
-              target: z.string().min(1),
-              label: z.string().optional(),
-            }),
-          )
+          .array(edgeSchema)
           .default([])
           .describe('Full edge list. Replaces all existing edges. Ids default to "<source>-><target>".'),
       },
     },
     (args) =>
       guarded(async () => {
+        const ctx = pinWritable();
         const seen = new Set<string>();
         for (const n of args.nodes) {
           if (seen.has(n.id)) throw new StoreError(`Duplicate node id "${n.id}".`);
@@ -218,10 +281,11 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
             id = `${id}#${i}`;
           }
           edgeIds.add(id);
-          return defined({ id, source: e.source, target: e.target, label: e.label }) as PipelineEdge;
+          return defined({ id, source: e.source, target: e.target, label: e.label, kind: e.kind }) as PipelineEdge;
         });
+        const head = await headOf(ctx);
 
-        const result = await write('sync_pipeline', args.board_id, (boards, now) => {
+        const result = await write(ctx, 'sync_pipeline', args.board_id, (boards, now) => {
           const existing = boards[args.board_id];
           const description = args.description ?? existing?.description;
           const view_mode = args.view_mode ?? existing?.view_mode;
@@ -235,6 +299,7 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
             ...(view_mode !== undefined ? { view_mode } : {}),
             ...(parent_board_id !== undefined ? { parent_board_id } : {}),
             ...(parent_node_id !== undefined ? { parent_node_id } : {}),
+            synced_at_commit: head,
             nodes: args.nodes.map((n) => ({
               // Notes are written by people; a re-sync that omits them must not erase them.
               ...notesFor(n.human_notes, existing, n.id),
@@ -242,14 +307,14 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
               title: n.title,
               kind: n.kind ?? 'module',
               layer: clearable(n.layer ?? null),
-              module_path: clearable(n.module_path ?? null),
+              ...anchorFields(n.anchors, n.module_path),
               child_board_id: clearable(n.child_board_id ?? null),
               trigger: clearable(n.trigger ?? null),
               outcome: clearable(n.outcome ?? null),
               error_cases: n.error_cases ?? [],
               assignee: clearable(n.assignee ?? null),
               current_task: clearable(n.current_task ?? null),
-              status: n.status ?? 'todo',
+              status: n.status ?? 'done',
               position: positions.get(n.id)!,
               spec: n.spec ?? {},
               detail: n.detail ?? {},
@@ -259,7 +324,7 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
             updated_at: now,
           };
         });
-        return ok({ board_id: result.board_id, board: result.board });
+        return ok({ project_id: ctx.id, board_id: result.board_id, board: result.board, warnings: await anchorWarnings(ctx, result.board.nodes) });
       }),
   );
 
@@ -280,7 +345,7 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
     },
     (args) =>
       guarded(async () => {
-        const result = await write('assign_task', args.board_id, (boards, now) => {
+        const result = await write(pinWritable(), 'assign_task', args.board_id, (boards, now) => {
           const node = requireNode(requireBoard(boards, args.board_id), args.node_id);
           node.assignee = args.assignee;
           if (args.current_task !== undefined) node.current_task = clearable(args.current_task);
@@ -332,13 +397,15 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
         if (fields.every((f) => args[f] === undefined)) {
           return fail(`Nothing to update: pass at least one of ${fields.join(', ')}.`);
         }
-        const result = await write('update_node', args.board_id, (boards, now) => {
+        const result = await write(pinWritable(), 'update_node', args.board_id, (boards, now) => {
           const node = requireNode(requireBoard(boards, args.board_id), args.node_id);
           if (args.status !== undefined) node.status = args.status;
           if (args.assignee !== undefined) node.assignee = clearable(args.assignee);
           if (args.current_task !== undefined) node.current_task = clearable(args.current_task);
           if (args.layer !== undefined) node.layer = clearable(args.layer);
-          if (args.module_path !== undefined) node.module_path = clearable(args.module_path);
+          // A new module_path replaces the anchors it is derived from; otherwise the old
+          // anchors would win on normalization and the change would be silently dropped.
+          if (args.module_path !== undefined) Object.assign(node, anchorFields(undefined, args.module_path));
           if (args.kind !== undefined) node.kind = args.kind;
           if (args.child_board_id !== undefined) node.child_board_id = clearable(args.child_board_id);
           if (args.trigger !== undefined) node.trigger = clearable(args.trigger);
@@ -367,7 +434,7 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
     },
     (args) =>
       guarded(async () => {
-        const result = await write('log_detail', args.board_id, (boards, now) => {
+        const result = await write(pinWritable(), 'log_detail', args.board_id, (boards, now) => {
           const node = requireNode(requireBoard(boards, args.board_id), args.node_id);
           const patch = defined({
             summary: args.summary,
@@ -399,23 +466,273 @@ export function createMcpServer(store: BoardStore, broadcast: BroadcastFn): McpS
     },
     (args) =>
       guarded(() => {
-        const { boards } = store.snapshot();
+        const ctx = manager.active();
+        const { boards } = ctx.store.snapshot();
         const board = requireBoard(boards, args.board_id);
+        const project = { project_id: ctx.id, project_name: ctx.name, project_dir: ctx.dir, is_demo: ctx.isDemo, head_commit: ctx.freshness.head_commit };
         if (args.node_id === undefined) {
-          return ok({ board_id: args.board_id, available_boards: Object.keys(boards), board });
+          const freshness = Object.fromEntries(
+            board.nodes.map((n) => [n.id, ctx.freshness.node_freshness[`${board.board_id}:${n.id}`]?.state ?? 'unverified']),
+          );
+          return ok({ ...project, board_id: args.board_id, available_boards: Object.keys(boards), board, freshness });
         }
         const node = requireNode(board, args.node_id);
         const childSummary = node.child_board_id
           ? summarizeChildBoard(boards, board.board_id, node.child_board_id)
           : null;
         return ok({
+          ...project,
           board_id: args.board_id,
           node,
+          anchors: node.anchors ?? [],
+          freshness: ctx.freshness.node_freshness[`${board.board_id}:${node.id}`] ?? { state: 'unverified', resolved_anchors: [] },
+          human_notes: node.human_notes ?? [],
           incoming_edges: board.edges.filter((e) => e.target === node.id),
           outgoing_edges: board.edges.filter((e) => e.source === node.id),
           ...(childSummary ? { child_board_summary: childSummary } : {}),
         });
       }),
+  );
+
+  server.registerTool(
+    'upsert_nodes',
+    {
+      title: 'Upsert nodes',
+      description:
+        'Patch a board without rewriting it: nodes and edges are merged by id, untouched nodes, edges and ' +
+        'human_notes are kept, and remove_* deletes by id. Creates the board when missing. Every upserted node is ' +
+        'stamped verified_at_commit = HEAD. Prefer this over sync_pipeline for mapping one entry or fixing stale nodes. ' +
+        'The result lists anchors that do not resolve; fix them before relying on the node.',
+      inputSchema: {
+        board_id: boardId,
+        title: z.string().min(1).optional(),
+        description: z.string().optional(),
+        view_mode: viewMode.optional(),
+        parent_board_id: parentRef.optional(),
+        parent_node_id: parentRef.optional(),
+        nodes: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              title: z.string().min(1),
+              kind: kind.optional(),
+              layer: layer.optional(),
+              anchors: anchorsSchema.optional(),
+              module_path: modulePath.optional(),
+              child_board_id: childBoardId.optional(),
+              trigger: trigger.optional(),
+              outcome: outcome.optional(),
+              error_cases: errorCases.optional(),
+              position: position.optional(),
+              spec: spec.optional(),
+            }),
+          )
+          .default([])
+          .describe('Nodes to create or update. Omitted fields keep their existing values.'),
+        edges: z.array(edgeSchema).default([]).describe('Edges to create or update (id defaults to "<source>-><target>").'),
+        remove_node_ids: z.array(z.string().min(1)).default([]).describe('Nodes to delete, with their edges.'),
+        remove_edge_ids: z.array(z.string().min(1)).default([]),
+      },
+    },
+    (args) =>
+      guarded(async () => {
+        const ctx = pinWritable();
+        const head = await headOf(ctx);
+        const ids = new Set<string>();
+        for (const n of args.nodes) {
+          if (ids.has(n.id)) throw new StoreError(`Duplicate node id "${n.id}".`);
+          ids.add(n.id);
+        }
+        const result = await write(ctx, 'upsert_nodes', args.board_id, (boards, now) => {
+          const existing = boards[args.board_id];
+          const board: PipelineBoard = existing ?? {
+            board_id: args.board_id,
+            title: args.title ?? defaultBoardTitle(args.board_id),
+            nodes: [],
+            edges: [],
+            updated_at: now,
+          };
+          if (args.title !== undefined) board.title = args.title;
+          if (args.description !== undefined) board.description = args.description;
+          if (args.view_mode !== undefined) board.view_mode = args.view_mode;
+          if (args.parent_board_id !== undefined) board.parent_board_id = clearable(args.parent_board_id);
+          if (args.parent_node_id !== undefined) board.parent_node_id = clearable(args.parent_node_id);
+
+          const removeNodes = new Set(args.remove_node_ids);
+          const removeEdges = new Set(args.remove_edge_ids);
+          board.nodes = board.nodes.filter((n) => !removeNodes.has(n.id));
+          board.edges = board.edges.filter(
+            (e) => !removeEdges.has(e.id) && !removeNodes.has(e.source) && !removeNodes.has(e.target),
+          );
+
+          const created: PipelineNode[] = [];
+          for (const input of args.nodes) {
+            const prev = board.nodes.find((n) => n.id === input.id);
+            const anchorPatch = input.anchors !== undefined || input.module_path !== undefined
+              ? anchorFields(input.anchors, input.module_path)
+              : {};
+            if (prev) {
+              Object.assign(prev, defined({
+                title: input.title,
+                kind: input.kind,
+                layer: input.layer === undefined ? undefined : clearable(input.layer),
+                child_board_id: input.child_board_id === undefined ? undefined : clearable(input.child_board_id),
+                trigger: input.trigger === undefined ? undefined : clearable(input.trigger),
+                outcome: input.outcome === undefined ? undefined : clearable(input.outcome),
+                error_cases: input.error_cases,
+                position: input.position,
+              }), anchorPatch);
+              if (input.spec) prev.spec = { ...prev.spec, ...defined(input.spec) };
+              prev.verified_at_commit = head;
+              prev.updated_at = now;
+            } else {
+              const node: PipelineNode = {
+                id: input.id,
+                title: input.title,
+                kind: input.kind ?? 'module',
+                layer: clearable(input.layer ?? null),
+                ...anchorFields(input.anchors, input.module_path),
+                child_board_id: clearable(input.child_board_id ?? null),
+                trigger: clearable(input.trigger ?? null),
+                outcome: clearable(input.outcome ?? null),
+                error_cases: input.error_cases ?? [],
+                status: 'done',
+                position: input.position ?? { x: 0, y: 0 },
+                spec: input.spec ?? {},
+                detail: {},
+                verified_at_commit: head,
+                updated_at: now,
+              };
+              board.nodes.push(node);
+              if (!input.position) created.push(node);
+            }
+          }
+
+          const nodeIds = new Set(board.nodes.map((n) => n.id));
+          for (const e of args.edges) {
+            for (const end of [e.source, e.target]) {
+              if (!nodeIds.has(end)) throw new StoreError(`Edge ${e.source} -> ${e.target} references unknown node "${end}".`);
+            }
+            const id = e.id ?? `${e.source}->${e.target}`;
+            const edge = defined({ id, source: e.source, target: e.target, label: e.label, kind: e.kind }) as PipelineEdge;
+            const i = board.edges.findIndex((x) => x.id === id);
+            if (i >= 0) board.edges[i] = { ...board.edges[i], ...edge };
+            else board.edges.push(edge);
+          }
+
+          // Lay out only the new nodes that came without a position; existing cards stay put.
+          if (created.length > 0) {
+            const pinned = board.nodes.filter((n) => !created.includes(n)).map((n) => ({ id: n.id, layer: n.layer, position: n.position }));
+            const layout = autoLayout([...pinned, ...created.map((n) => ({ id: n.id, layer: n.layer }))], board.edges, board.view_mode);
+            for (const n of created) n.position = layout.get(n.id) ?? n.position;
+          }
+          board.updated_at = now;
+          boards[args.board_id] = board;
+          return board.nodes.filter((n) => ids.has(n.id)).map((n) => n.id);
+        });
+        const touched = result.board.nodes.filter((n) => ids.has(n.id));
+        return ok({
+          project_id: ctx.id,
+          board_id: result.board_id,
+          head_commit: head,
+          upserted: result.value,
+          removed_node_ids: args.remove_node_ids,
+          removed_edge_ids: args.remove_edge_ids,
+          warnings: await anchorWarnings(ctx, touched),
+          freshness: Object.fromEntries(touched.map((n) => [n.id, ctx.freshness.node_freshness[`${result.board_id}:${n.id}`]])),
+        });
+      }),
+  );
+
+  server.registerTool(
+    'check_drift',
+    {
+      title: 'Check drift',
+      description:
+        'Zero-LLM drift report for the active project: which mapped nodes no longer match the code. ' +
+        'stale = anchor files changed (uncommitted, or committed after the node was verified); ' +
+        'missing = an anchor path, symbol or text no longer exists. Re-read those files and patch the nodes with upsert_nodes.',
+      inputSchema: {
+        board_id: z.string().min(1).optional().describe('Limit the report to one board.'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    (args) =>
+      guarded(async () => {
+        const ctx = manager.active();
+        const f = await manager.refresh(ctx, true);
+        const boards = ctx.store.boardsView();
+        if (args.board_id) requireBoard(boards as Record<string, PipelineBoard>, args.board_id);
+        const stale: unknown[] = [];
+        const missing: unknown[] = [];
+        let okCount = 0;
+        for (const [key, fresh] of Object.entries(f.node_freshness)) {
+          const sep = key.indexOf(':');
+          const boardId = key.slice(0, sep);
+          const nodeId = key.slice(sep + 1);
+          if (args.board_id && boardId !== args.board_id) continue;
+          const node = boards[boardId]?.nodes.find((n) => n.id === nodeId);
+          const item = {
+            board_id: boardId,
+            node_id: nodeId,
+            title: node?.title ?? nodeId,
+            reason: fresh.reason,
+            baseline_commit: fresh.baseline_commit ?? null,
+            anchors: fresh.resolved_anchors.map((a) => ({ path: a.path, ...(a.symbol ? { symbol: a.symbol } : {}), ...(a.text ? { text: a.text } : {}), exists: a.exists, ...(a.issue ? { issue: a.issue } : {}) })),
+          };
+          if (fresh.state === 'stale') stale.push(item);
+          else if (fresh.state === 'missing') missing.push(item);
+          else if (fresh.state === 'ok') okCount += 1;
+        }
+        return ok({
+          project_name: ctx.name,
+          project_dir: ctx.dir,
+          head_commit: f.head_commit,
+          stale_nodes: stale,
+          missing_nodes: missing,
+          ok_count: okCount,
+        });
+      }),
+  );
+
+  server.registerPrompt(
+    'map_entry_flow',
+    {
+      title: 'Map an entry into a behavior tree',
+      description: 'Trace one real entry (route, event, command, page) through the code and record it as a verified tree board.',
+      argsSchema: {
+        entry_path: z.string().describe('Repo-relative file of the entry, e.g. "apps/server/src/routes/skills.ts".'),
+        entry_label: z.string().describe('Entry label, e.g. "POST /skills/import-github/preview".'),
+        board_id: z.string().optional().describe('Board id to write; defaults to a slug of the label.'),
+      },
+    },
+    ({ entry_path, entry_label, board_id }) => {
+      const ctx = manager.active();
+      const target = board_id || `flow-${entry_label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'entry'}`;
+      return {
+        messages: [
+          {
+            role: 'user' as const,
+            content: {
+              type: 'text' as const,
+              text: [
+                `Map the entry "${entry_label}" (${entry_path}) in project "${ctx.name}" (${ctx.dir ?? 'no local repository'}) into a Glasspipe behavior tree.`,
+                '',
+                'Steps:',
+                `1. Read ${entry_path} and follow the code the entry calls. Read only what this flow needs.`,
+                '2. One node per user-visible step or decision: kind "page" / "action" for what the user does, "branch" for a decision, "outcome" for a success result, "error" for each distinct failure.',
+                '3. Every node needs anchors: [{ path, symbol? , text? }]. Use the exact function/constant name as symbol and the exact user-facing message as text. Never join paths with "+".',
+                '4. For error nodes fill error_cases with the exact condition, code and message from the source, and set anchor_id to the anchor that raises it.',
+                '5. Edges: kind "branch" for each outcome of a decision (label = the condition, e.g. "404 私有或不存在"), "flow" for the next step, "merge" where paths join. Do not chain parallel options as a sequence.',
+                `6. Write it with upsert_nodes({ board_id: "${target}", view_mode: "tree", title: "${entry_label}", nodes, edges }).`,
+                '7. If the result lists anchor warnings, fix those anchors and call upsert_nodes again for those nodes only.',
+                '8. Finish with check_drift to confirm the new nodes are "ok".',
+              ].join('\n'),
+            },
+          },
+        ],
+      };
+    },
   );
 
   return server;

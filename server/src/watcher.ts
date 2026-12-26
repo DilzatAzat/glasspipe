@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { open, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { effectiveAnchors } from './anchors.js';
 import { LIVE_WINDOW_MS, SessionReader, type SessionEvent } from './sessions.js';
 import type {
   DetectedAgentProcess,
@@ -33,6 +34,8 @@ const REPORTS_ROOT = '/tmp/agent-reports';
 const IGNORED_PREFIXES = ['.pipeline/'];
 const MAX_GLOBAL_EVENTS = 25;
 const MAX_NODE_EVENTS = 8;
+/** An edit/write tool call names its agent on a node for this long. */
+const AGENT_EVIDENCE_MS = 15 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Raw scan
@@ -54,6 +57,8 @@ export interface ActivityScan {
   dirty_times: Map<string, string>;
   /** Agent pid -> real path of the worktree (or project dir) it runs in. */
   agent_roots: Map<number, string>;
+  /** Real paths of secondary (non-main) worktrees. */
+  secondary_roots: Set<string>;
   recent_commits: RecentCommit[];
   recent_reports: LiveActivity['recent_reports'];
   /** Tool calls from Claude Code / Codex sessions in this project, newest first. */
@@ -275,14 +280,15 @@ function parseStatusZ(out: string): string[] {
   return files;
 }
 
-async function dirtyFiles(worktree: string, children: Set<ChildProcess>): Promise<{ files: string[]; count: number }> {
+async function dirtyFiles(worktree: string, children: Set<ChildProcess>, prefix = ''): Promise<{ files: string[]; count: number }> {
   const res = await run(
     'git',
     ['-C', worktree, '-c', 'core.quotePath=false', 'status', '--porcelain', '-z', '-uall'],
     children,
   );
   if (!res || (res.code !== 0 && !res.truncated)) return { files: [], count: 0 };
-  const files = parseStatusZ(res.stdout).filter((f) => !ignored(f));
+  // Porcelain paths are always relative to the repo top, whatever the -C directory.
+  const files = scopeToPrefix(parseStatusZ(res.stdout), prefix).filter((f) => !ignored(f));
   return { files: files.slice(0, MAX_DIRTY_FILES), count: files.length };
 }
 
@@ -376,6 +382,21 @@ async function recentReports(projectName: string, now: number): Promise<LiveActi
     .map(({ mtime: _mtime, ...rest }) => rest);
 }
 
+/** `git rev-parse --show-prefix` of projectDir: "" at the repo top, else "sub/dir/". */
+async function gitPrefix(projectDir: string, children: Set<ChildProcess>): Promise<string> {
+  const res = await run('git', ['-C', projectDir, 'rev-parse', '--show-prefix'], children);
+  return res && res.code === 0 ? res.stdout.trim() : '';
+}
+
+/**
+ * Repo-top-relative paths narrowed to the project subdirectory and made relative to it,
+ * the same convention freshness.ts uses, so anchors match in both.
+ */
+function scopeToPrefix(files: string[], prefix: string): string[] {
+  if (!prefix) return files;
+  return files.filter((f) => f.startsWith(prefix)).map((f) => f.slice(prefix.length));
+}
+
 /** Collects all four signals once. Never throws. */
 export async function scanProject(
   projectDir: string,
@@ -386,12 +407,22 @@ export async function scanProject(
   const now = Date.now();
   const projectReal = await realOrSelf(projectDir);
 
-  const [worktrees, procs, commits, reports] = await Promise.all([
+  const [listed, procs, allCommits, reports, prefix] = await Promise.all([
     listWorktrees(projectDir, children),
     findAgentProcesses(children),
     recentCommits(projectDir, children),
     recentReports(projectName, now),
+    gitPrefix(projectDir, children),
   ]);
+  // When the project is a subdirectory of the repo, every worktree contributes the same
+  // subdirectory: its paths, processes and sessions are all scoped there.
+  const sub = prefix.replace(/\/+$/, '');
+  const worktrees: Worktree[] = sub
+    ? listed.map((w) => ({ ...w, path: path.join(w.path, sub), real: path.join(w.real, sub) }))
+    : listed;
+  const commits = sub
+    ? allCommits.map((c) => ({ ...c, files: scopeToPrefix(c.files, prefix) })).filter((c) => c.files.length > 0)
+    : allCommits;
   // Sessions are keyed by the directory the agent started in: match raw and real paths
   // of the project and every worktree.
   const sessionRoots = [
@@ -399,7 +430,7 @@ export async function scanProject(
   ];
   const sessionEvents = await sessions.collect(sessionRoots, now);
 
-  const statuses = await Promise.all(worktrees.map((w) => dirtyFiles(w.path, children)));
+  const statuses = await Promise.all(worktrees.map((w) => dirtyFiles(w.path, children, prefix)));
   const dirtyLocations = new Map<string, Set<string>>();
   const dirtyTimes = new Map<string, string>();
   await Promise.all(
@@ -433,7 +464,7 @@ export async function scanProject(
       pid: p.pid,
       agent: p.agent,
       cwd,
-      worktree: wt && !wt.is_main ? path.basename(wt.path) : null,
+      worktree: wt && !wt.is_main ? path.basename(listed[worktrees.indexOf(wt)].path) : null,
       branch: wt?.branch ?? null,
     });
     agentRoots.set(p.pid, root);
@@ -447,7 +478,8 @@ export async function scanProject(
     scanned_at: new Date(now).toISOString(),
     active_agents: activeAgents,
     worktrees: worktrees.map((w, i) => ({
-      path: w.path,
+      // The source worktree, even when only its project subdirectory is scanned.
+      path: listed[i].path,
       branch: w.branch,
       dirty_count: statuses[i].count,
       is_main: w.is_main,
@@ -456,6 +488,7 @@ export async function scanProject(
     dirty_locations: dirtyLocations,
     dirty_times: dirtyTimes,
     agent_roots: agentRoots,
+    secondary_roots: new Set(worktrees.filter((w) => !w.is_main).map((w) => w.real)),
     recent_commits: commits,
     recent_reports: reports,
     session_events: sessionEvents,
@@ -496,12 +529,12 @@ function compilePattern(p: string): Matcher {
   return (f) => f === p || f.startsWith(`${p}/`);
 }
 
-/** Matchers for a node: module_path split on "+" or ",", plus detail.files_changed. */
-function nodeMatchers(
-  node: { module_path?: string | null; detail?: { files_changed?: string[] } },
-  projectRoots: string[],
-): Matcher[] {
-  const raw = [...(node.module_path ? node.module_path.split(/[+,]/) : []), ...(node.detail?.files_changed ?? [])];
+/**
+ * Matchers for a node, from its anchors only (or module_path normalized into anchors).
+ * Historical detail.files_changed is deliberately not used (docs/CONTRACT.md §5.1).
+ */
+function nodeMatchers(node: PipelineBoard['nodes'][number], projectRoots: string[]): Matcher[] {
+  const raw = effectiveAnchors(node).map((a) => a.path);
   const seen = new Set<string>();
   const out: Matcher[] = [];
   for (const r of raw) {
@@ -538,14 +571,17 @@ export function matchActivityToBoards(
 ): Record<string, NodeLiveActivity> {
   const window = recentWindow(scan);
   const recentFiles = [...new Set(window.flatMap((c) => c.files))].filter((f) => !ignored(f));
-  const allAgentNames = [...new Set(scan.active_agents.map((a) => a.agent))].sort();
-  const agentsByRoot = new Map<string, Set<string>>();
+  const now = Date.parse(scan.scanned_at);
+  // Only agents whose cwd is a secondary worktree can be tied to that worktree's dirty files;
+  // the main checkout is shared by every session, so it proves nothing about authorship.
+  const agentsBySecondaryRoot = new Map<string, Set<string>>();
   for (const a of scan.active_agents) {
     const root = scan.agent_roots.get(a.pid);
-    if (!root) continue;
-    if (!agentsByRoot.has(root)) agentsByRoot.set(root, new Set());
-    agentsByRoot.get(root)!.add(a.agent);
+    if (!root || !scan.secondary_roots.has(root)) continue;
+    if (!agentsBySecondaryRoot.has(root)) agentsBySecondaryRoot.set(root, new Set());
+    agentsBySecondaryRoot.get(root)!.add(a.agent);
   }
+  const isWrite = (e: LiveAgentEvent) => e.action === 'edit' || e.action === 'write';
 
   const projectRoots = [...new Set([scan.project_dir, scan.project_real])];
   const matches: Record<string, NodeLiveActivity> = {};
@@ -560,13 +596,14 @@ export function matchActivityToBoards(
       if (dirty.length === 0 && recent.length === 0 && nodeEvents.length === 0) continue;
 
       const commits = window.filter((c) => c.files.some(hit));
-      // Agents in the worktrees where this node's files are dirty; otherwise every agent
-      // working in the project, since the change cannot be pinned to one worktree.
-      // Agents whose own tool calls touched the node are the strongest signal.
-      const agents = new Set<string>(nodeEvents.map((e) => e.agent));
+      // Direct evidence only (docs/CONTRACT.md §5.1): an edit/write call on these paths in the
+      // last 15 minutes, or dirty files in a secondary worktree an agent is running in.
+      const agents = new Set<string>(
+        nodeEvents.filter((e) => isWrite(e) && now - Date.parse(e.timestamp) <= AGENT_EVIDENCE_MS).map((e) => e.agent),
+      );
       for (const f of dirty) {
         for (const root of scan.dirty_locations.get(f) ?? []) {
-          for (const name of agentsByRoot.get(root) ?? []) agents.add(name);
+          for (const name of agentsBySecondaryRoot.get(root) ?? []) agents.add(name);
         }
       }
       const times = [
@@ -579,10 +616,11 @@ export function matchActivityToBoards(
         dirty_files: dirty,
         recent_files: recent,
         recent_commits: commits.map(({ hash, subject, timestamp }) => ({ hash, subject, timestamp })),
-        agents: agents.size > 0 ? [...agents].sort() : allAgentNames,
+        agents: [...agents].sort(),
         last_active_at: times.length > 0 ? times[times.length - 1] : null,
         live_events: nodeEvents,
-        is_actively_touched: dirty.length > 0 || nodeEvents.some((e) => e.is_live),
+        // Reads, searches and commands never light up a module.
+        is_actively_touched: dirty.length > 0 || nodeEvents.some((e) => e.is_live && isWrite(e)),
       };
     }
   }

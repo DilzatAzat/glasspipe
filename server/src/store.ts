@@ -4,11 +4,11 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Mutex } from './mutex.js';
-import { createSeedBoards } from './seed.js';
+import { normalizeBoards } from './anchors.js';
 import type { BoardsStore, PipelineBoard } from './types.js';
 
 // server/src/store.ts and server/dist/store.js both sit two levels below the repo root.
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export interface StoreTarget {
   dataFile: string;
@@ -59,11 +59,25 @@ function assertDirectory(dir: string): void {
 /** Error whose message is safe to show to the MCP caller. */
 export class StoreError extends Error {}
 
+/** Write attempted on the read-only demo project. */
+export class ReadOnlyError extends StoreError {
+  constructor() {
+    super('Demo project is read-only');
+  }
+}
+
+export interface StoreOptions {
+  /** Boards to start from instead of the file (demo project); also makes the store read-only. */
+  memoryBoards?: Record<string, PipelineBoard>;
+}
+
 export interface MutationResult<T> {
   project_name: string;
   board_id: string;
   board: PipelineBoard;
   boards: Record<string, PipelineBoard>;
+  /** Store revision this result represents; a later write or reload has a higher one. */
+  revision: number;
   value: T;
 }
 
@@ -76,35 +90,59 @@ export interface MutationResult<T> {
 export class BoardStore {
   private state: BoardsStore = { version: 1, boards: {} };
   private readonly lock = new Mutex();
+  private rev = 0;
   readonly filePath: string;
   readonly projectDir: string | null;
+  readonly readOnly: boolean;
 
-  constructor(private readonly target: StoreTarget) {
+  constructor(
+    private readonly target: StoreTarget,
+    private readonly options: StoreOptions = {},
+  ) {
     this.filePath = target.dataFile;
     this.projectDir = target.projectDir;
+    this.readOnly = !!options.memoryBoards;
   }
 
   /**
-   * Loads the file, or seeds it on first boot. project_name comes from the target
-   * directory when known, else from the file, else from the file's folder name.
+   * Loads boards from the file. A missing file means an empty project (no seed data is
+   * ever written into a real project); the file is created on the first write.
    */
   async init(): Promise<void> {
+    await this.lock.run(async () => {
+      if (this.options.memoryBoards) {
+        this.state = {
+          version: 1,
+          project_name: this.target.projectName ?? '',
+          boards: normalizeBoards(structuredClone(this.options.memoryBoards)),
+        };
+        return;
+      }
+      const loaded = await this.readFromDisk();
+      const projectName =
+        this.target.projectName ?? loaded?.project_name ?? path.basename(path.dirname(this.filePath));
+      this.state = { version: 1, project_name: projectName, boards: normalizeBoards(loaded?.boards ?? {}) };
+    });
+  }
+
+  /**
+   * Re-reads the file (used when a project is activated again), serialized with writes so
+   * an in-flight mutation never interleaves with the reload.
+   */
+  async reload(): Promise<void> {
+    if (this.options.memoryBoards) return;
     await this.lock.run(async () => {
       const loaded = await this.readFromDisk();
       const projectName =
         this.target.projectName ?? loaded?.project_name ?? path.basename(path.dirname(this.filePath));
-      if (loaded) {
-        this.state = { version: 1, project_name: projectName, boards: loaded.boards };
-        return;
-      }
-      const seeded: BoardsStore = {
-        version: 1,
-        project_name: projectName,
-        boards: createSeedBoards(new Date().toISOString()),
-      };
-      await this.writeToDisk(seeded);
-      this.state = seeded;
+      this.state = { version: 1, project_name: projectName, boards: normalizeBoards(loaded?.boards ?? {}) };
+      this.rev += 1;
     });
+  }
+
+  /** Monotonic counter, bumped by every successful mutation and reload. */
+  get revision(): number {
+    return this.rev;
   }
 
   get projectName(): string {
@@ -134,20 +172,25 @@ export class BoardStore {
     boardId: string,
     mutator: (boards: Record<string, PipelineBoard>, now: string) => T,
   ): Promise<MutationResult<T>> {
+    if (this.readOnly) throw new ReadOnlyError();
     return this.lock.run(async () => {
       const draft = structuredClone(this.state);
       const now = new Date().toISOString();
       const value = mutator(draft.boards, now);
+      const touched = draft.boards[boardId];
+      if (touched) normalizeBoards({ [boardId]: touched });
       const board = draft.boards[boardId];
       if (!board) throw new StoreError(`Board "${boardId}" does not exist after mutation`);
       board.updated_at = now;
       await this.writeToDisk(draft);
       this.state = draft;
+      this.rev += 1;
       return {
         project_name: this.projectName,
         board_id: boardId,
         board: structuredClone(board),
         boards: structuredClone(draft.boards),
+        revision: this.rev,
         value,
       };
     });
@@ -156,6 +199,20 @@ export class BoardStore {
   /** Waits for pending writes; used during shutdown. */
   flush(): Promise<void> {
     return this.lock.idle();
+  }
+
+  /**
+   * Side-effect-free read of a boards file for project summaries: never renames, never
+   * creates anything. Returns null when the file is missing or invalid.
+   */
+  static async peek(file: string): Promise<Record<string, PipelineBoard> | null> {
+    try {
+      const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<BoardsStore>;
+      if (parsed.version !== 1 || typeof parsed.boards !== 'object' || parsed.boards === null) return null;
+      return normalizeBoards(parsed.boards as Record<string, PipelineBoard>);
+    } catch {
+      return null;
+    }
   }
 
   private async readFromDisk(): Promise<BoardsStore | null> {
@@ -177,7 +234,7 @@ export class BoardStore {
       // Keep the unreadable file for manual recovery instead of overwriting it.
       const backup = `${this.filePath}.corrupt-${Date.now()}`;
       await rename(this.filePath, backup);
-      console.warn(`[store] ${this.filePath} is invalid (${(err as Error).message}); moved to ${backup} and reseeding`);
+      console.warn(`[store] ${this.filePath} is invalid (${(err as Error).message}); moved to ${backup}, starting empty`);
       return null;
     }
   }

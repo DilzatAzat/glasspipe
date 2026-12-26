@@ -1,4 +1,4 @@
-// Shared data schema. Must stay in sync with docs/CONTRACT.md §2 (V0.5).
+// Shared data schema. Must stay in sync with docs/CONTRACT.md §2 (V0.6).
 
 export type NodeStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
 
@@ -12,6 +12,22 @@ export type BoardViewMode = 'architecture' | 'tree';
 
 export const BOARD_VIEW_MODES = ['architecture', 'tree'] as const;
 
+/** Code location a node is about (docs/CONTRACT.md §2.1). */
+export interface CodeAnchor {
+  id?: string;
+  /** One repo-relative file or directory; never "a + b". */
+  path: string;
+  /** Function, class, constant, component or route symbol. */
+  symbol?: string;
+  /** Exact literal in the source, e.g. an error message or event key. */
+  text?: string;
+  note?: string;
+}
+
+export type EdgeKind = 'flow' | 'branch' | 'merge' | 'call' | 'contains' | 'deploy';
+
+export const EDGE_KINDS = ['flow', 'branch', 'merge', 'call', 'contains', 'deploy'] as const;
+
 export interface ErrorCase {
   /** Exact condition that triggers the error, e.g. "File exceeds 20 MB". */
   condition: string;
@@ -21,6 +37,8 @@ export interface ErrorCase {
   message: string;
   /** Recovery guidance shown to the user or agent. */
   suggestion?: string;
+  /** Links the error to one of node.anchors. */
+  anchor_id?: string;
 }
 
 /** Optimization request a person left on a node; agents read these over MCP. */
@@ -56,8 +74,11 @@ export interface PipelineNode {
   kind?: NodeKind;
   /** Architectural layer / column, e.g. "Client", "Gateway", "Core", "Storage". */
   layer?: string | null;
-  /** Source path owned by the module, e.g. "server/src/mcpHttp.ts". */
+  /** Display form of anchors ("a + b"); anchors are authoritative. */
   module_path?: string | null;
+  anchors?: CodeAnchor[];
+  /** HEAD when this node's anchors were last verified or updated. */
+  verified_at_commit?: string | null;
   /** Board to drill down into from this node. */
   child_board_id?: string | null;
   /** User action, event or API call that triggers this node. */
@@ -82,6 +103,7 @@ export interface PipelineEdge {
   source: string;
   target: string;
   label?: string;
+  kind?: EdgeKind;
 }
 
 export interface PipelineBoard {
@@ -92,6 +114,8 @@ export interface PipelineBoard {
   view_mode?: BoardViewMode;
   parent_board_id?: string | null;
   parent_node_id?: string | null;
+  /** HEAD when the board was last synced. */
+  synced_at_commit?: string | null;
   nodes: PipelineNode[];
   edges: PipelineEdge[];
   updated_at: string;
@@ -171,4 +195,110 @@ export interface LiveActivity {
   live_events?: LiveAgentEvent[];
   /** Keyed by `${board_id}:${node_id}`. */
   node_matches: Record<string, NodeLiveActivity>;
+}
+
+// ---------------------------------------------------------------------------
+// V0.6: projects, anchor freshness, cold start, search (docs/CONTRACT.md §1, §3-5)
+// ---------------------------------------------------------------------------
+
+export interface ProjectSummary {
+  project_id: string;
+  project_name: string;
+  project_dir: string | null;
+  data_file: string | null;
+  is_demo: boolean;
+  is_active: boolean;
+  board_count: number;
+  node_count: number;
+  stale_count: number;
+  missing_count: number;
+}
+
+export type FreshnessState = 'ok' | 'stale' | 'missing' | 'unverified';
+
+export interface ResolvedAnchor {
+  anchor_id?: string;
+  path: string;
+  symbol?: string;
+  text?: string;
+  note?: string;
+  kind: 'file' | 'directory' | 'missing';
+  exists: boolean;
+  focus_line?: number;
+  match_lines?: number[];
+  shared_nodes?: Array<{ board_id: string; node_id: string; title: string }>;
+  issue?: string;
+}
+
+export interface NodeFreshness {
+  state: FreshnessState;
+  reason?: string;
+  baseline_commit?: string | null;
+  resolved_anchors: ResolvedAnchor[];
+}
+
+export type DiscoveredEntryKind = 'http' | 'event' | 'cli' | 'page' | 'script';
+
+export interface DiscoveredEntry {
+  id: string;
+  kind: DiscoveredEntryKind;
+  label: string;
+  package_name?: string;
+  anchor: { path: string; line: number; symbol?: string; text?: string };
+}
+
+export interface DiscoveredLiteral {
+  id: string;
+  message: string;
+  code?: string;
+  occurrences: Array<{ path: string; line: number }>;
+}
+
+export interface ColdStartDiscovery {
+  scanned_at: string;
+  file_count: number;
+  packages: Array<{ name: string; path: string }>;
+  entries: DiscoveredEntry[];
+  error_literals: DiscoveredLiteral[];
+}
+
+export interface SearchHit {
+  kind: 'node' | 'error_case' | 'discovered_entry' | 'discovered_literal';
+  board_id?: string;
+  board_title?: string;
+  breadcrumb?: string[];
+  node_id?: string;
+  node_title?: string;
+  node_kind?: NodeKind;
+  matched_field: string;
+  snippet: string;
+  anchor?: { path: string; line?: number; text?: string; symbol?: string };
+}
+
+export interface SnapshotPayload {
+  version: 1;
+  project_id: string;
+  project_name: string;
+  project_dir: string | null;
+  is_demo: boolean;
+  head_commit: string | null;
+  projects: ProjectSummary[];
+  boards: Record<string, PipelineBoard>;
+  node_freshness: Record<string, NodeFreshness>;
+  cold_start: ColdStartDiscovery | null;
+  live_activity: LiveActivity | null;
+}
+
+export interface FileReadResponse {
+  kind: 'file';
+  path: string;
+  abs_path: string;
+  language: string;
+  line_count: number;
+  start_line: number;
+  end_line: number;
+  focus_line?: number;
+  truncated: boolean;
+  content: string;
+  matches?: Array<{ line: number; preview: string; match_kind: 'text' | 'symbol' }>;
 }
