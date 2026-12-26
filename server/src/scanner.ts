@@ -106,18 +106,48 @@ async function readSource(abs: string): Promise<string | null> {
 // Packages
 // ---------------------------------------------------------------------------
 
-async function findPackages(root: string, files: SourceFile[]): Promise<Array<{ name: string; path: string; scripts?: Record<string, string> }>> {
+/**
+ * 1-based line of `"name":` inside the top-level "scripts" object of a package.json source,
+ * or null when it cannot be found (JSON escapes in the key, unusual formatting).
+ */
+export function scriptLine(source: string, name: string): number | null {
+  const scripts = /"scripts"\s*:\s*\{/.exec(source);
+  if (!scripts) return null;
+  const from = scripts.index + scripts[0].length;
+  let depth = 1;
+  let end = from;
+  let inString = false;
+  for (; end < source.length && depth > 0; end++) {
+    const c = source[end];
+    if (inString) {
+      if (c === '\\') end++;
+      else if (c === '"') inString = false;
+    } else if (c === '"') inString = true;
+    else if (c === '{') depth++;
+    else if (c === '}') depth--;
+  }
+  const key = new RegExp(`"${JSON.stringify(name).slice(1, -1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s*:`, 'g');
+  key.lastIndex = from;
+  const m = key.exec(source);
+  if (!m || m.index >= end) return null;
+  let line = 1;
+  for (let i = 0; i < m.index; i++) if (source.charCodeAt(i) === 10) line++;
+  return line;
+}
+
+async function findPackages(root: string, files: SourceFile[]): Promise<Array<{ name: string; path: string; scripts?: Record<string, string>; source?: string }>> {
   const dirs = new Set<string>(['']);
   for (const f of files) {
     const parts = f.rel.split('/');
     for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'));
   }
-  const found: Array<{ name: string; path: string; scripts?: Record<string, string> }> = [];
+  const found: Array<{ name: string; path: string; scripts?: Record<string, string>; source?: string }> = [];
   for (const dir of [...dirs].sort()) {
     const abs = path.join(root, dir);
     try {
-      const pkg = JSON.parse(await readFile(path.join(abs, 'package.json'), 'utf8')) as { name?: string; scripts?: Record<string, string> };
-      found.push({ name: pkg.name || path.basename(abs), path: dir || '.', ...(pkg.scripts ? { scripts: pkg.scripts } : {}) });
+      const source = await readFile(path.join(abs, 'package.json'), 'utf8');
+      const pkg = JSON.parse(source) as { name?: string; scripts?: Record<string, string> };
+      found.push({ name: pkg.name || path.basename(abs), path: dir || '.', ...(pkg.scripts ? { scripts: pkg.scripts, source } : {}) });
       continue;
     } catch {
       // not a node package
@@ -413,6 +443,9 @@ export async function scanColdStart(projectDir: string): Promise<ColdStartDiscov
     for (const [name, cmd] of Object.entries(p.scripts ?? {})) {
       if (scripts >= MAX_SCRIPT_ENTRIES) break;
       if (!/^(start|dev|serve|bot|cli|worker|run|main)(:|$)/.test(name)) continue;
+      // Only entries whose line is known; a guessed line would override the real match.
+      const line = p.source ? scriptLine(p.source, name) : null;
+      if (line === null) continue;
       scripts += 1;
       const rel = p.path === '.' ? 'package.json' : `${p.path}/package.json`;
       entries.push({
@@ -420,7 +453,7 @@ export async function scanColdStart(projectDir: string): Promise<ColdStartDiscov
         kind: 'script',
         label: `npm run ${name}`,
         package_name: p.name,
-        anchor: { path: rel, line: 1, text: cmd.slice(0, 160) },
+        anchor: { path: rel, line, text: cmd.slice(0, 160) },
         weight: name === 'start' || name === 'dev' ? 4 : 2,
       });
     }

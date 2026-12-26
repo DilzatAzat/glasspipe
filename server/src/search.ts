@@ -1,5 +1,5 @@
 import { effectiveAnchors } from './anchors.js';
-import type { ColdStartDiscovery, PipelineBoard, SearchHit } from './types.js';
+import type { CodeAnchor, ColdStartDiscovery, NodeFreshness, PipelineBoard, SearchHit } from './types.js';
 
 /**
  * Global search over the active project (docs/CONTRACT.md §4.2): mapped board nodes plus the
@@ -49,6 +49,7 @@ export function search(
   boards: Readonly<Record<string, PipelineBoard>>,
   coldStart: ColdStartDiscovery | null,
   limit = DEFAULT_LIMIT,
+  freshness: Readonly<Record<string, NodeFreshness>> = {},
 ): SearchHit[] {
   const q = query.trim().toLowerCase();
   if (!q) return [];
@@ -72,6 +73,16 @@ export function search(
         node_kind: node.kind ?? 'module',
       };
       const firstAnchor = anchors[0];
+      // Focus line of the same anchor from the cached freshness, when it resolved.
+      const resolved = freshness[`${board.board_id}:${node.id}`]?.resolved_anchors ?? [];
+      const lineOf = (a: CodeAnchor, text = a.text): { line?: number } => {
+        const r = resolved.find(
+          (x) => x.path === a.path && (x.symbol ?? '') === (a.symbol ?? '') && (x.text ?? '') === (a.text ?? '') && (x.anchor_id ?? '') === (a.id ?? ''),
+        );
+        // The anchor's focus line only locates the anchor's own text; an error message that
+        // differs from it is left for the client to search.
+        return r?.focus_line && text === a.text ? { line: r.focus_line } : {};
+      };
 
       for (const ec of node.error_cases ?? []) {
         const field = has(ec.message) ? ec.message : has(ec.code) ? ec.code! : has(ec.condition) ? ec.condition : null;
@@ -84,7 +95,7 @@ export function search(
             ...base,
             matched_field: 'error_case',
             snippet: clip([ec.code, ec.message].filter(Boolean).join(' · ')),
-            ...(anchor ? { anchor: { path: anchor.path, text: ec.message, ...(anchor.symbol ? { symbol: anchor.symbol } : {}) } } : {}),
+            ...(anchor ? { anchor: { path: anchor.path, text: ec.message, ...(anchor.symbol ? { symbol: anchor.symbol } : {}), ...lineOf(anchor, ec.message) } } : {}),
           },
         });
       }
@@ -114,7 +125,7 @@ export function search(
             ...base,
             matched_field: matched[0],
             snippet: clip(matched[1]),
-            ...(a ? { anchor: { path: a.path, ...(a.symbol ? { symbol: a.symbol } : {}), ...(a.text ? { text: a.text } : {}) } } : {}),
+            ...(a ? { anchor: { path: a.path, ...(a.symbol ? { symbol: a.symbol } : {}), ...(a.text ? { text: a.text } : {}), ...lineOf(a) } } : {}),
           },
         });
       }

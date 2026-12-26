@@ -76,6 +76,8 @@ export interface MutationResult<T> {
   board_id: string;
   board: PipelineBoard;
   boards: Record<string, PipelineBoard>;
+  /** Store revision this result represents; a later write or reload has a higher one. */
+  revision: number;
   value: T;
 }
 
@@ -88,6 +90,7 @@ export interface MutationResult<T> {
 export class BoardStore {
   private state: BoardsStore = { version: 1, boards: {} };
   private readonly lock = new Mutex();
+  private rev = 0;
   readonly filePath: string;
   readonly projectDir: string | null;
   readonly readOnly: boolean;
@@ -120,6 +123,26 @@ export class BoardStore {
         this.target.projectName ?? loaded?.project_name ?? path.basename(path.dirname(this.filePath));
       this.state = { version: 1, project_name: projectName, boards: normalizeBoards(loaded?.boards ?? {}) };
     });
+  }
+
+  /**
+   * Re-reads the file (used when a project is activated again), serialized with writes so
+   * an in-flight mutation never interleaves with the reload.
+   */
+  async reload(): Promise<void> {
+    if (this.options.memoryBoards) return;
+    await this.lock.run(async () => {
+      const loaded = await this.readFromDisk();
+      const projectName =
+        this.target.projectName ?? loaded?.project_name ?? path.basename(path.dirname(this.filePath));
+      this.state = { version: 1, project_name: projectName, boards: normalizeBoards(loaded?.boards ?? {}) };
+      this.rev += 1;
+    });
+  }
+
+  /** Monotonic counter, bumped by every successful mutation and reload. */
+  get revision(): number {
+    return this.rev;
   }
 
   get projectName(): string {
@@ -161,11 +184,13 @@ export class BoardStore {
       board.updated_at = now;
       await this.writeToDisk(draft);
       this.state = draft;
+      this.rev += 1;
       return {
         project_name: this.projectName,
         board_id: boardId,
         board: structuredClone(board),
         boards: structuredClone(draft.boards),
+        revision: this.rev,
         value,
       };
     });
@@ -174,6 +199,20 @@ export class BoardStore {
   /** Waits for pending writes; used during shutdown. */
   flush(): Promise<void> {
     return this.lock.idle();
+  }
+
+  /**
+   * Side-effect-free read of a boards file for project summaries: never renames, never
+   * creates anything. Returns null when the file is missing or invalid.
+   */
+  static async peek(file: string): Promise<Record<string, PipelineBoard> | null> {
+    try {
+      const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<BoardsStore>;
+      if (parsed.version !== 1 || typeof parsed.boards !== 'object' || parsed.boards === null) return null;
+      return normalizeBoards(parsed.boards as Record<string, PipelineBoard>);
+    } catch {
+      return null;
+    }
   }
 
   private async readFromDisk(): Promise<BoardsStore | null> {

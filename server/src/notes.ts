@@ -68,17 +68,14 @@ export function validateNotePatch(body: unknown): NotePatch {
 }
 
 export class NotesService {
-  constructor(
-    private readonly manager: ProjectManager,
-    private readonly broadcast: (event: NoteEvent, ctx: ProjectContext, result: MutationResult<unknown>) => void,
-  ) {}
+  constructor(private readonly manager: ProjectManager) {}
 
   /**
    * Stamps verified_at_commit = HEAD on a node (docs/CONTRACT.md §3.1) and returns the
    * node with its recomputed freshness.
    */
-  async verify(boardId: string, nodeId: string, head: string | null): Promise<MutationResult<PipelineNode>> {
-    return this.write('verify_node', boardId, (boards, now) => {
+  async verify(ctx: ProjectContext, boardId: string, nodeId: string, head: string | null): Promise<MutationResult<PipelineNode>> {
+    return this.write(ctx, 'verify_node', boardId, (boards, now) => {
       const node = findNode(boards, boardId, nodeId);
       node.verified_at_commit = head;
       node.updated_at = now;
@@ -86,8 +83,8 @@ export class NotesService {
     });
   }
 
-  async add(boardId: string, nodeId: string, text: string): Promise<MutationResult<HumanNote>> {
-    return this.write('add_note', boardId, (boards, now) => {
+  async add(ctx: ProjectContext, boardId: string, nodeId: string, text: string): Promise<MutationResult<HumanNote>> {
+    return this.write(ctx, 'add_note', boardId, (boards, now) => {
       const node = findNode(boards, boardId, nodeId);
       const note: HumanNote = { id: `note_${randomUUID()}`, text, created_at: now, resolved: false };
       node.human_notes = [...(node.human_notes ?? []), note];
@@ -96,8 +93,8 @@ export class NotesService {
     });
   }
 
-  async update(boardId: string, nodeId: string, noteId: string, patch: NotePatch): Promise<MutationResult<HumanNote>> {
-    return this.write('update_note', boardId, (boards, now) => {
+  async update(ctx: ProjectContext, boardId: string, nodeId: string, noteId: string, patch: NotePatch): Promise<MutationResult<HumanNote>> {
+    return this.write(ctx, 'update_note', boardId, (boards, now) => {
       const node = findNode(boards, boardId, nodeId);
       const note = findNote(node, noteId);
       if (patch.text !== undefined) note.text = patch.text;
@@ -107,8 +104,8 @@ export class NotesService {
     });
   }
 
-  async remove(boardId: string, nodeId: string, noteId: string): Promise<MutationResult<HumanNote>> {
-    return this.write('delete_note', boardId, (boards, now) => {
+  async remove(ctx: ProjectContext, boardId: string, nodeId: string, noteId: string): Promise<MutationResult<HumanNote>> {
+    return this.write(ctx, 'delete_note', boardId, (boards, now) => {
       const node = findNode(boards, boardId, nodeId);
       const note = findNote(node, noteId);
       node.human_notes = node.human_notes!.filter((n) => n.id !== noteId);
@@ -117,15 +114,19 @@ export class NotesService {
     });
   }
 
+  /**
+   * `ctx` is the project pinned when the request arrived; it is never re-read from the
+   * manager, so a project switch during the request cannot redirect the write.
+   */
   private async write<T>(
+    ctx: ProjectContext,
     event: NoteEvent,
     boardId: string,
     mutator: (boards: Record<string, PipelineBoard>, now: string) => T,
   ): Promise<MutationResult<T>> {
-    const ctx = this.manager.writableActive();
-    const result = await ctx.store.mutate(boardId, mutator);
-    await this.manager.refreshFreshness(ctx);
-    this.broadcast(event, ctx, result);
+    const writable = this.manager.writableContext(ctx);
+    const result = await writable.store.mutate(boardId, mutator);
+    await this.manager.commit(event, writable, result);
     return result;
   }
 }

@@ -102,45 +102,66 @@ function touches(paths: Set<string>, anchorPath: string, isDir: boolean): boolea
   return false;
 }
 
+const ISSUE_NO_FILE = '文件不存在';
+const ISSUE_TEXT_MISSING = '未找到目标文本';
+const ISSUE_SYMBOL_MISSING = '未找到目标符号';
+const ISSUE_TEXT_MISSING_SYMBOL_FOUND = '未找到目标文本（符号仍存在，不能代替文本证据）';
+const ISSUE_UNCHECKED = '文件过大或不是文本，未校验目标文本';
+const MISSING_ISSUES = new Set([ISSUE_TEXT_MISSING, ISSUE_SYMBOL_MISSING, ISSUE_TEXT_MISSING_SYMBOL_FOUND]);
+
+/**
+ * What the repository says about one path/symbol/text target. Holds facts only, never a
+ * node's anchor id or note, because several nodes share one cached resolution.
+ */
 interface Resolution {
-  resolved: ResolvedAnchor;
-  /** Lines of the file, kept for shared-node matching (files only). */
-  lines?: string[];
+  kind: ResolvedAnchor['kind'];
+  exists: boolean;
+  focus_line?: number;
+  match_lines?: number[];
+  issue?: string;
 }
 
-async function resolveAnchor(files: ProjectFiles, anchor: CodeAnchor): Promise<Resolution> {
-  const base: ResolvedAnchor = {
+async function resolveTarget(files: ProjectFiles, anchor: CodeAnchor): Promise<Resolution> {
+  let info;
+  try {
+    info = await files.resolve(anchor.path);
+  } catch {
+    return { kind: 'missing', exists: false, issue: ISSUE_NO_FILE };
+  }
+  if (info.isDir) return { kind: 'directory', exists: true };
+  if (!anchor.text && !anchor.symbol) return { kind: 'file', exists: true };
+
+  const text = await files.readText(anchor.path);
+  // The file is there but its content was not checked: neither ok nor missing.
+  if (!text) return { kind: 'file', exists: true, issue: ISSUE_UNCHECKED };
+
+  // Text and symbol are checked separately: a symbol hit never stands in for a deleted text.
+  const textHits = anchor.text ? findMatches(text.lines, anchor.text, undefined, MAX_MATCH_LINES) : [];
+  const symbolHits = anchor.symbol ? findMatches(text.lines, undefined, anchor.symbol, MAX_MATCH_LINES) : [];
+  if (anchor.text && textHits.length === 0) {
+    return { kind: 'file', exists: true, issue: symbolHits.length > 0 ? ISSUE_TEXT_MISSING_SYMBOL_FOUND : ISSUE_TEXT_MISSING };
+  }
+  if (anchor.symbol && symbolHits.length === 0) return { kind: 'file', exists: true, issue: ISSUE_SYMBOL_MISSING };
+  const lines = [...new Set([...textHits, ...symbolHits].map((m) => m.line))].sort((a, b) => a - b).slice(0, MAX_MATCH_LINES);
+  // Focus on the text evidence when there is some (an error message), else the symbol.
+  const focus = (textHits[0] ?? symbolHits[0]).line;
+  return { kind: 'file', exists: true, match_lines: lines, focus_line: focus };
+}
+
+/** The node's own anchor fields (id, note) on top of the shared facts. */
+function toResolved(anchor: CodeAnchor, r: Resolution): ResolvedAnchor {
+  return {
     ...(anchor.id ? { anchor_id: anchor.id } : {}),
     path: anchor.path,
     ...(anchor.symbol ? { symbol: anchor.symbol } : {}),
     ...(anchor.text ? { text: anchor.text } : {}),
     ...(anchor.note ? { note: anchor.note } : {}),
-    kind: 'missing',
-    exists: false,
+    kind: r.kind,
+    exists: r.exists,
+    ...(r.focus_line !== undefined ? { focus_line: r.focus_line } : {}),
+    ...(r.match_lines ? { match_lines: [...r.match_lines] } : {}),
+    ...(r.issue ? { issue: r.issue } : {}),
   };
-  let info;
-  try {
-    info = await files.resolve(anchor.path);
-  } catch {
-    return { resolved: { ...base, issue: '文件不存在' } };
-  }
-  if (info.isDir) return { resolved: { ...base, kind: 'directory', exists: true } };
-
-  const resolved: ResolvedAnchor = { ...base, kind: 'file', exists: true };
-  const text = await files.readText(anchor.path);
-  if (!text) {
-    if (anchor.text || anchor.symbol) resolved.issue = '文件过大或不是文本，未校验目标文本';
-    return { resolved };
-  }
-  if (anchor.text || anchor.symbol) {
-    const matches = findMatches(text.lines, anchor.text, anchor.symbol, MAX_MATCH_LINES);
-    if (matches.length === 0) {
-      return { resolved: { ...resolved, issue: '未找到目标文本或符号' }, lines: text.lines };
-    }
-    resolved.match_lines = matches.map((m) => m.line);
-    resolved.focus_line = matches[0].line;
-  }
-  return { resolved, lines: text.lines };
 }
 
 export interface FreshnessResult {
@@ -177,12 +198,12 @@ export async function computeFreshness(
   );
   result.head_commit = gitState.head;
 
-  // Resolve each distinct anchor once.
+  // Resolve each distinct target once; every node then gets its own copy with its own id/note.
   const cache = new Map<string, Promise<Resolution>>();
-  const resolutionOf = (a: CodeAnchor) => {
+  const resolutionOf = async (a: CodeAnchor): Promise<ResolvedAnchor> => {
     const k = `${a.path}\0${a.symbol ?? ''}\0${a.text ?? ''}`;
-    if (!cache.has(k)) cache.set(k, resolveAnchor(files, a));
-    return cache.get(k)!;
+    if (!cache.has(k)) cache.set(k, resolveTarget(files, a));
+    return toResolved(a, await cache.get(k)!);
   };
   const perNode = await Promise.all(entries.map(async (e) => Promise.all(e.anchors.map(resolutionOf))));
 
@@ -190,8 +211,8 @@ export async function computeFreshness(
   const byTarget = new Map<string, Array<{ board_id: string; node_id: string; title: string }>>();
   entries.forEach((e, i) => {
     for (const r of perNode[i]) {
-      if (r.resolved.kind !== 'file') continue;
-      const key = `${r.resolved.path}\0${r.resolved.symbol ?? ''}\0${r.resolved.text ?? ''}`;
+      if (r.kind !== 'file') continue;
+      const key = `${r.path}\0${r.symbol ?? ''}\0${r.text ?? ''}`;
       const list = byTarget.get(key) ?? [];
       if (!list.some((x) => x.board_id === e.board.board_id && x.node_id === e.node.id)) {
         list.push({ board_id: e.board.board_id, node_id: e.node.id, title: e.node.title });
@@ -202,7 +223,7 @@ export async function computeFreshness(
 
   entries.forEach((e, i) => {
     const resolvedAnchors = perNode[i].map((r) => {
-      const ra: ResolvedAnchor = { ...r.resolved };
+      const ra: ResolvedAnchor = { ...r };
       if (ra.kind === 'file') {
         const key = `${ra.path}\0${ra.symbol ?? ''}\0${ra.text ?? ''}`;
         const others = (byTarget.get(key) ?? []).filter((x) => !(x.board_id === e.board.board_id && x.node_id === e.node.id));
@@ -224,9 +245,9 @@ function classify(anchors: ResolvedAnchor[], baseline: string | null, g: GitStat
   const base = { baseline_commit: baseline, resolved_anchors: anchors };
   if (anchors.length === 0) return { ...base, state: 'unverified', reason: '未设置源码锚点' };
 
-  const missing = anchors.find((a) => !a.exists || a.issue === '未找到目标文本或符号');
+  const missing = anchors.find((a) => !a.exists || (a.issue && MISSING_ISSUES.has(a.issue)));
   if (missing) {
-    return { ...base, state: 'missing', reason: !missing.exists ? `源码路径不存在：${missing.path}` : `未找到目标文本或符号：${missing.path}` };
+    return { ...base, state: 'missing', reason: !missing.exists ? `源码路径不存在：${missing.path}` : `${missing.issue}：${missing.path}` };
   }
 
   const dirty = anchors.filter((a) => touches(g.dirty, a.path, a.kind === 'directory'));
@@ -240,6 +261,9 @@ function classify(anchors: ResolvedAnchor[], baseline: string | null, g: GitStat
     const hit = anchors.filter((a) => touches(changed, a.path, a.kind === 'directory'));
     if (hit.length > 0) return { ...base, state: 'stale', reason: `基线 ${baseline.slice(0, 7)} 之后源码已改动` };
   }
+
+  const unchecked = anchors.find((a) => a.issue === ISSUE_UNCHECKED);
+  if (unchecked) return { ...base, state: 'unverified', reason: `${ISSUE_UNCHECKED}：${unchecked.path}` };
 
   const files = anchors.filter((a) => a.kind === 'file');
   if (files.length === 0 && !baseline) return { ...base, state: 'unverified', reason: '只有目录锚点且未记录基线' };

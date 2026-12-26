@@ -1,10 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { NoteEvent } from './notes.js';
-import type { ProjectContext, ProjectManager } from './projects.js';
-import type { MutationResult } from './store.js';
-import type { MutatingTool } from './tools.js';
+import type { BoardUpdate, ProjectContext, ProjectManager } from './projects.js';
 import type { LiveActivity } from './types.js';
 
 const HEARTBEAT_MS = 30_000;
@@ -45,20 +42,25 @@ export class WsHub {
     this.sendAll({ type: 'snapshot', ...this.manager.snapshot(), timestamp: new Date().toISOString() });
   }
 
-  broadcast(event: MutatingTool | NoteEvent, ctx: ProjectContext, result: MutationResult<unknown>): void {
+  /**
+   * Called by ProjectManager.commit inside the project's derive queue, so `update` and
+   * ctx.freshness describe the same, latest store revision.
+   */
+  broadcast(event: string, ctx: ProjectContext, update: BoardUpdate): void {
     // A write that lands after the user switched projects must not reach the new project's view.
     if (ctx !== this.manager.active()) return;
     this.sendAll({
       type: 'board_updated',
       project_id: ctx.id,
       project_name: ctx.name,
-      board_id: result.board_id,
-      board: result.board,
-      boards: result.boards,
+      board_id: update.board_id,
+      board: update.board ?? null,
+      boards: update.boards,
       event,
       head_commit: ctx.freshness.head_commit,
       node_freshness: ctx.freshness.node_freshness,
-      live_activity: ctx.watcher?.rematch(result.boards) ?? null,
+      live_activity: ctx.watcher?.rematch(update.boards) ?? null,
+      projects: this.manager.projects(),
       timestamp: new Date().toISOString(),
     });
   }
@@ -72,6 +74,7 @@ export class WsHub {
       activity,
       head_commit: ctx.freshness.head_commit,
       node_freshness: ctx.freshness.node_freshness,
+      projects: this.manager.projects(),
       timestamp: new Date().toISOString(),
     });
   }

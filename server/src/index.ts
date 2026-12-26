@@ -3,7 +3,7 @@ import { FileAccessError, type ReadOptions } from './files.js';
 import { McpHttpHandler, readJsonBody } from './mcpHttp.js';
 import { NoteError, NotesService, validateNotePatch, validateNoteText } from './notes.js';
 import { readGitState } from './freshness.js';
-import { optionsFromEnv, ProjectError, ProjectManager } from './projects.js';
+import { optionsFromEnv, ProjectError, ProjectManager, type ProjectContext } from './projects.js';
 import { DEFAULT_LIMIT, search } from './search.js';
 import { ReadOnlyError, StoreError } from './store.js';
 import { createMcpServer } from './tools.js';
@@ -38,15 +38,16 @@ async function main(): Promise<void> {
   const manager = new ProjectManager(optionsFromEnv(), {
     onSnapshot: () => hub.broadcastSnapshot(),
     onActivity: (ctx, activity) => hub.broadcastActivity(ctx, activity),
+    onBoardUpdated: (event, ctx, update) => hub.broadcast(event, ctx, update),
   });
   const hub = new WsHub(manager);
   await manager.init();
   await manager.loadSummaries();
 
-  const notes = new NotesService(manager, (event, ctx, result) => hub.broadcast(event, ctx, result));
+  const notes = new NotesService(manager);
   let port = PORT;
   const mcp = new McpHttpHandler({
-    createServer: () => createMcpServer(manager, (event, ctx, result) => hub.broadcast(event, ctx, result)),
+    createServer: () => createMcpServer(manager),
     // DNS-rebinding protection only makes sense while bound to loopback. PORT=0 resolves after listen.
     allowedHosts: LOOPBACK.has(HOST) ? ['localhost', '127.0.0.1', '[::1]'].map((h) => `${h}:${port}`) : [],
     allowedHostsFn: LOOPBACK.has(HOST) ? () => ['localhost', '127.0.0.1', '[::1]'].map((h) => `${h}:${port}`) : undefined,
@@ -73,6 +74,8 @@ async function main(): Promise<void> {
     }
     if (pathname === '/mcp') return mcp.handle(req, res);
 
+    // Pinned once per request: every read, write and response below uses this context, even
+    // after awaits during which another client may switch the active project.
     const ctx = manager.active();
     if (pathname === '/health' && req.method === 'GET') {
       return sendJson(res, 200, {
@@ -102,11 +105,13 @@ async function main(): Promise<void> {
       return sendJson(res, 200, await manager.rescan());
     }
     if (pathname === '/api/search' && req.method === 'GET') {
+      manager.assertProject(ctx, searchParams.get('project_id'));
       const q = searchParams.get('q') ?? '';
       const limit = Number(searchParams.get('limit') ?? DEFAULT_LIMIT);
-      return sendJson(res, 200, { query: q, hits: search(q, ctx.store.boardsView(), ctx.coldStart, limit) });
+      return sendJson(res, 200, { query: q, hits: search(q, ctx.store.boardsView(), ctx.coldStart, limit, ctx.freshness.node_freshness) });
     }
     if (pathname === '/api/file' && req.method === 'GET') {
+      manager.assertProject(ctx, searchParams.get('project_id'));
       if (ctx.isDemo) throw new HttpError(404, 'Demo project has no local repository');
       if (!ctx.files) throw new HttpError(404, 'No project directory configured');
       return sendJson(res, 200, await ctx.files.read(searchParams.get('path') ?? '', readOptions(searchParams)));
@@ -117,31 +122,38 @@ async function main(): Promise<void> {
         res.setHeader('Allow', 'POST, OPTIONS');
         throw new HttpError(405, `Method ${req.method} not allowed`);
       }
+      manager.assertProject(ctx, searchParams.get('project_id'));
       const [boardId, nodeId] = [decode(verify[1]), decode(verify[2])];
-      const writable = manager.writableActive();
+      const writable = manager.writableContext(ctx);
       const head = writable.dir ? (await readGitState(writable.dir, [])).head : null;
-      const { value: node, board } = await notes.verify(boardId, nodeId, head);
+      const { value: node, board } = await notes.verify(writable, boardId, nodeId, head);
       const freshness = writable.freshness.node_freshness[`${boardId}:${nodeId}`] ?? null;
       return sendJson(res, 200, { node, board, freshness });
     }
     const noteRoute = matchNoteRoute(pathname);
-    if (noteRoute) return handleNotes(req, res, noteRoute);
+    if (noteRoute) {
+      manager.assertProject(ctx, searchParams.get('project_id'));
+      return handleNotes(req, res, noteRoute, ctx);
+    }
     sendJson(res, 404, { error: `Not found: ${req.method} ${pathname}` });
   }
 
-  async function handleNotes(req: IncomingMessage, res: ServerResponse, r: NoteRoute): Promise<void> {
+  async function handleNotes(req: IncomingMessage, res: ServerResponse, r: NoteRoute, ctx: ProjectContext): Promise<void> {
     if (r.noteId === undefined && req.method === 'POST') {
+      const writable = manager.writableContext(ctx);
       const body = await readBody(req);
-      const { value: note, board } = await notes.add(r.boardId, r.nodeId, validateNoteText(body.text));
+      const { value: note, board } = await notes.add(writable, r.boardId, r.nodeId, validateNoteText(body.text));
       return sendJson(res, 201, { note, board });
     }
     if (r.noteId !== undefined && req.method === 'PATCH') {
+      const writable = manager.writableContext(ctx);
       const patch = validateNotePatch(await readBody(req));
-      const { value: note, board } = await notes.update(r.boardId, r.nodeId, r.noteId, patch);
+      const { value: note, board } = await notes.update(writable, r.boardId, r.nodeId, r.noteId, patch);
       return sendJson(res, 200, { note, board });
     }
     if (r.noteId !== undefined && req.method === 'DELETE') {
-      const { board } = await notes.remove(r.boardId, r.nodeId, r.noteId);
+      const writable = manager.writableContext(ctx);
+      const { board } = await notes.remove(writable, r.boardId, r.nodeId, r.noteId);
       return sendJson(res, 200, { deleted: true, board });
     }
     res.setHeader('Allow', r.noteId === undefined ? 'POST, OPTIONS' : 'PATCH, DELETE, OPTIONS');

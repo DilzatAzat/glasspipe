@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +9,7 @@ import { Mutex } from './mutex.js';
 import { scanColdStart } from './scanner.js';
 import { createSeedBoards } from './seed.js';
 import { BoardStore, REPO_ROOT, StoreError, type MutationResult } from './store.js';
-import type { ColdStartDiscovery, LiveActivity, ProjectSummary, SnapshotPayload } from './types.js';
+import type { ColdStartDiscovery, LiveActivity, PipelineBoard, ProjectSummary, SnapshotPayload } from './types.js';
 import { ActivityWatcher } from './watcher.js';
 
 /**
@@ -18,14 +18,21 @@ import { ActivityWatcher } from './watcher.js';
  * Each registered repository has its own BoardStore, ProjectFiles root, freshness cache
  * and cold-start index. Only the active project runs an ActivityWatcher. Switching builds
  * the new context completely before swapping it in, so readers never see a mix.
+ *
+ * A project keeps one ProjectContext (and so one BoardStore and write queue) for the life of
+ * the process: A -> B -> A reuses A's store instead of opening a second writer on the file.
+ * Freshness and broadcasts of a project run through `ctx.derive`, one at a time, and are
+ * only published for the latest store revision, so a slow computation never overwrites
+ * the result of a newer write.
  */
 
 export const DEMO_ID = 'demo';
 const DEMO_NAME = 'Glasspipe 示例 (只读)';
+const MAX_DERIVE_ATTEMPTS = 4;
 
 export class ProjectError extends StoreError {
   constructor(
-    readonly status: 400 | 403 | 404,
+    readonly status: 400 | 403 | 404 | 409,
     message: string,
   ) {
     super(message);
@@ -42,6 +49,31 @@ export interface ProjectContext {
   watcher: ActivityWatcher | null;
   coldStart: ColdStartDiscovery | null;
   freshness: FreshnessResult;
+  /** Store revision `freshness` was computed for. */
+  freshRev: number;
+  /** Highest store revision already sent to clients (board_updated or snapshot). */
+  publishedRev: number;
+  /** Serializes freshness computation and publication for this project. */
+  derive: Mutex;
+}
+
+/** Board state that was published together with a freshness result. */
+export interface BoardUpdate {
+  board_id: string;
+  board: PipelineBoard | undefined;
+  boards: Record<string, PipelineBoard>;
+}
+
+interface CachedSummary {
+  board_count: number;
+  node_count: number;
+  stale_count: number;
+  missing_count: number;
+}
+
+/** Written next to boards.json under the state root: which directory owns that data. */
+interface StateMeta {
+  project_dir: string;
 }
 
 interface RegistryEntry {
@@ -59,6 +91,8 @@ export interface ManagerEvents {
   onSnapshot: (snapshot: SnapshotPayload) => void;
   /** Watcher reported new activity for the active project. */
   onActivity: (ctx: ProjectContext, activity: LiveActivity) => void;
+  /** A write was committed and its freshness derived; payload reflects the latest revision. */
+  onBoardUpdated: (event: string, ctx: ProjectContext, update: BoardUpdate) => void;
 }
 
 export interface ManagerOptions {
@@ -117,6 +151,8 @@ export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env): ManagerOpt
 export class ProjectManager {
   private readonly registry = new Map<string, RegistryEntry>();
   private readonly contexts = new Map<string, ProjectContext>();
+  /** Counts of registered projects that were never activated in this process (read-only). */
+  private readonly summaries = new Map<string, CachedSummary>();
   private readonly lock = new Mutex();
   private activeCtx!: ProjectContext;
   private readonly stateRoot: string;
@@ -136,8 +172,10 @@ export class ProjectManager {
 
   async init(): Promise<void> {
     const saved = await this.readRegistry();
+    // Offline entries (directory currently not visible) keep their id reserved, so another
+    // directory with the same basename can never take over their external boards.
     for (const e of saved.projects) {
-      if (e.project_id !== DEMO_ID && existsSync(e.project_dir)) this.registry.set(e.project_id, e);
+      if (e.project_id !== DEMO_ID && !this.registry.has(e.project_id)) this.registry.set(e.project_id, e);
     }
     const initialDir = this.opts.initialDir ?? REPO_ROOT;
     this.initialId = this.register(realDir(initialDir)).project_id;
@@ -150,6 +188,7 @@ export class ProjectManager {
     }
     await this.writeRegistry();
     this.activeCtx = await this.buildContext(this.initialId);
+    this.activeCtx.watcher = this.makeWatcher(this.activeCtx);
     this.contexts.set(this.activeCtx.id, this.activeCtx);
     await this.writeRegistry();
   }
@@ -170,13 +209,55 @@ export class ProjectManager {
 
   private register(real: string): RegistryEntry {
     for (const e of this.registry.values()) if (e.project_dir === real) return e;
-    let id = slug(path.basename(real));
-    if (id === DEMO_ID || this.registry.has(id)) {
-      id = `${id}-${createHash('sha1').update(real).digest('hex').slice(0, 6)}`;
-    }
+    const base = slug(path.basename(real));
+    const hashed = `${base}-${createHash('sha1').update(real).digest('hex').slice(0, 6)}`;
+    const taken = (id: string) => id === DEMO_ID || this.registry.has(id) || !this.stateDirFreeFor(id, real);
+    let id = base;
+    if (taken(id)) id = hashed;
+    for (let n = 2; taken(id); n++) id = `${hashed}-${n}`;
     const entry = { project_id: id, project_dir: real };
     this.registry.set(id, entry);
     return entry;
+  }
+
+  private stateDir(id: string): string {
+    return path.join(this.stateRoot, 'projects', id);
+  }
+
+  /** Owner recorded in <state_root>/projects/<id>/meta.json, or null when absent/unreadable. */
+  private stateOwner(id: string): string | null {
+    try {
+      const meta = JSON.parse(readFileSync(path.join(this.stateDir(id), 'meta.json'), 'utf8')) as Partial<StateMeta>;
+      return typeof meta.project_dir === 'string' ? meta.project_dir : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * True when <state_root>/projects/<id> can hold `real`'s data: it does not exist yet, or
+   * meta.json says it belongs to `real`. A directory without an owner record is never
+   * attached to a new registration, since nothing proves whose boards it holds.
+   */
+  private stateDirFreeFor(id: string, real: string): boolean {
+    if (!existsSync(this.stateDir(id))) return true;
+    return this.stateOwner(id) === real;
+  }
+
+  private async writeStateMeta(entry: RegistryEntry): Promise<void> {
+    const owner = this.stateOwner(entry.project_id);
+    if (owner === entry.project_dir) return;
+    if (owner !== null) {
+      throw new ProjectError(409, `State directory of "${entry.project_id}" belongs to ${owner}`);
+    }
+    const dir = this.stateDir(entry.project_id);
+    await mkdir(dir, { recursive: true });
+    const meta: StateMeta = { project_dir: entry.project_dir };
+    await writeFile(path.join(dir, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+  }
+
+  private isOnline(e: RegistryEntry): boolean {
+    return existsSync(e.project_dir);
   }
 
   private registryPath(): string {
@@ -218,7 +299,11 @@ export class ProjectManager {
     if (entry.project_id === this.initialId && this.opts.dataFileOverride) return this.opts.dataFileOverride;
     const inRepo = path.join(entry.project_dir, '.pipeline', 'boards.json');
     if (existsSync(inRepo)) return inRepo;
-    return path.join(this.stateRoot, 'projects', entry.project_id, 'boards.json');
+    return path.join(this.stateDir(entry.project_id), 'boards.json');
+  }
+
+  private usesStateRoot(entry: RegistryEntry, dataFile: string): boolean {
+    return dataFile === path.join(this.stateDir(entry.project_id), 'boards.json');
   }
 
   // ---------------------------------------------------------------------------
@@ -232,14 +317,18 @@ export class ProjectManager {
         { memoryBoards: createSeedBoards(new Date().toISOString()) },
       );
       await store.init();
-      const ctx: ProjectContext = { id, name: DEMO_NAME, dir: null, isDemo: true, store, files: null, watcher: null, coldStart: null, freshness: emptyFreshness() };
+      const ctx: ProjectContext = { id, name: DEMO_NAME, dir: null, isDemo: true, store, files: null, watcher: null, coldStart: null, freshness: emptyFreshness(), freshRev: 0, publishedRev: 0, derive: new Mutex() };
       ctx.freshness = await computeFreshness(store.boardsView(), null, null);
+      ctx.freshRev = store.revision;
       return ctx;
     }
     const entry = this.registry.get(id);
     if (!entry) throw new ProjectError(404, `Unknown project_id: ${id}`);
+    if (!this.isOnline(entry)) throw new ProjectError(404, `Project directory is offline: ${entry.project_dir}`);
     const name = path.basename(entry.project_dir);
-    const store = new BoardStore({ dataFile: this.dataFileFor(entry), projectDir: entry.project_dir, projectName: name });
+    const dataFile = this.dataFileFor(entry);
+    if (this.usesStateRoot(entry, dataFile)) await this.writeStateMeta(entry);
+    const store = new BoardStore({ dataFile, projectDir: entry.project_dir, projectName: name });
     await store.init();
     const files = new ProjectFiles(entry.project_dir);
     const ctx: ProjectContext = {
@@ -252,40 +341,99 @@ export class ProjectManager {
       watcher: null,
       coldStart: null,
       freshness: emptyFreshness(),
+      freshRev: -1,
+      publishedRev: 0,
+      derive: new Mutex(),
     };
-    const [coldStart, freshness] = await Promise.all([
-      scanColdStart(entry.project_dir).catch(() => null),
-      computeFreshness(store.boardsView(), files, entry.project_dir),
-    ]);
+    const [coldStart] = await Promise.all([scanColdStart(entry.project_dir).catch(() => null), this.refresh(ctx, true)]);
     ctx.coldStart = coldStart;
-    ctx.freshness = freshness;
-    if (this.opts.watch !== false) {
-      ctx.watcher = new ActivityWatcher({
-        projectDir: entry.project_dir,
-        projectName: () => ctx.name,
-        intervalMs: this.opts.watchIntervalMs ?? 3000,
-        getBoards: () => ctx.store.boardsView(),
-        onChange: (activity) => void this.onWatcherChange(ctx, activity),
-      });
-    }
     return ctx;
+  }
+
+  private makeWatcher(ctx: ProjectContext): ActivityWatcher | null {
+    if (this.opts.watch === false || !ctx.dir) return null;
+    return new ActivityWatcher({
+      projectDir: ctx.dir,
+      projectName: () => ctx.name,
+      intervalMs: this.opts.watchIntervalMs ?? 3000,
+      getBoards: () => ctx.store.boardsView(),
+      onChange: (activity) => void this.onWatcherChange(ctx, activity),
+    });
   }
 
   private async onWatcherChange(ctx: ProjectContext, activity: LiveActivity): Promise<void> {
     if (ctx !== this.activeCtx) return;
-    // Dirty files and new commits change freshness too.
-    ctx.freshness = await computeFreshness(ctx.store.boardsView(), ctx.files, ctx.dir);
-    if (ctx === this.activeCtx) this.events.onActivity(ctx, activity);
+    // Dirty files and new commits change freshness too; publish inside the derive queue so
+    // this activity_updated can never overtake a newer board_updated.
+    await ctx.derive.run(async () => {
+      await this.computeLatest(ctx);
+      if (ctx === this.activeCtx && ctx.watcher) this.events.onActivity(ctx, activity);
+    });
+  }
+
+  /**
+   * Computes freshness until it matches the store revision it started from: a write that
+   * lands during the computation makes it start over, so a stale result is never kept.
+   * Must run inside ctx.derive.
+   */
+  private async computeLatest(ctx: ProjectContext): Promise<Record<string, PipelineBoard>> {
+    for (let attempt = 1; ; attempt++) {
+      const rev = ctx.store.revision;
+      const boards = ctx.store.snapshot().boards;
+      const freshness = await computeFreshness(boards, ctx.files, ctx.dir);
+      // Under a steady stream of writes, keep a consistent (boards, freshness) pair for `rev`
+      // after a few tries; the newer write's own commit() publishes its revision.
+      if (ctx.store.revision !== rev && attempt < MAX_DERIVE_ATTEMPTS) continue;
+      ctx.freshness = freshness;
+      ctx.freshRev = rev;
+      return boards;
+    }
+  }
+
+  /**
+   * Brings ctx.freshness up to the current store revision. `force` recomputes even when the
+   * revision is unchanged (git state may have moved: watcher, rescan, check_drift).
+   */
+  async refresh(ctx: ProjectContext, force = false): Promise<FreshnessResult> {
+    return ctx.derive.run(async () => {
+      if (force || ctx.freshRev !== ctx.store.revision) await this.computeLatest(ctx);
+      return ctx.freshness;
+    });
+  }
+
+  /**
+   * Publishes a committed write: freshness is derived for the latest revision, and the
+   * board_updated payload carries that same revision. When a later write already published
+   * a newer revision, this one has nothing left to send.
+   */
+  async commit(event: string, ctx: ProjectContext, result: MutationResult<unknown>): Promise<FreshnessResult> {
+    return ctx.derive.run(async () => {
+      if (ctx.publishedRev >= result.revision) {
+        if (ctx.freshRev !== ctx.store.revision) await this.computeLatest(ctx);
+        return ctx.freshness;
+      }
+      const boards = await this.computeLatest(ctx);
+      ctx.publishedRev = ctx.freshRev;
+      this.events.onBoardUpdated(event, ctx, { board_id: result.board_id, board: boards[result.board_id], boards });
+      return ctx.freshness;
+    });
   }
 
   active(): ProjectContext {
     return this.activeCtx;
   }
 
-  /** Throws 403 when the active project is the demo. */
-  writableActive(): ProjectContext {
-    if (this.activeCtx.isDemo) throw new ProjectError(403, 'Demo project is read-only');
-    return this.activeCtx;
+  /** The given (request-pinned) context, or 403 when it is the read-only demo. */
+  writableContext(ctx: ProjectContext): ProjectContext {
+    if (ctx.isDemo) throw new ProjectError(403, 'Demo project is read-only');
+    return ctx;
+  }
+
+  /** 409 when a caller-supplied project_id no longer names the pinned context. */
+  assertProject(ctx: ProjectContext, projectId: string | null | undefined): void {
+    if (projectId !== null && projectId !== undefined && projectId !== ctx.id) {
+      throw new ProjectError(409, 'Active project changed');
+    }
   }
 
   /** Activates a registered project id, or registers and activates a directory. */
@@ -308,20 +456,43 @@ export class ProjectManager {
         throw new ProjectError(400, 'Pass project_id or project_dir');
       }
       if (id !== this.activeCtx.id) {
-        // Build fresh so the switch always reflects current disk state.
-        const next = await this.buildContext(id);
+        const next = await this.openContext(id);
         const prev = this.activeCtx;
         this.activeCtx = next;
         this.contexts.set(id, next);
+        this.summaries.delete(id);
         await prev.watcher?.stop();
         prev.watcher = null;
+        next.watcher = this.makeWatcher(next);
         next.watcher?.start();
       }
       await this.writeRegistry();
       const snap = this.snapshot();
+      this.activeCtx.publishedRev = this.activeCtx.store.revision;
       this.events.onSnapshot(snap);
       return snap;
     });
+  }
+
+  /**
+   * The context to activate. A project opened before keeps its context and BoardStore (one
+   * write queue per file); its boards are re-read from disk so the switch reflects the file.
+   */
+  private async openContext(id: string): Promise<ProjectContext> {
+    const existing = this.contexts.get(id);
+    if (!existing) return this.buildContext(id);
+    if (existing.isDemo || !existing.dir) return existing;
+    const entry = this.registry.get(id);
+    if (!entry || !this.isOnline(entry)) throw new ProjectError(404, `Project directory is offline: ${existing.dir}`);
+    if (this.dataFileFor(entry) !== existing.store.filePath) {
+      // Storage location changed (e.g. a .pipeline/boards.json appeared): finish pending writes first.
+      await existing.store.flush();
+      return this.buildContext(id);
+    }
+    await existing.store.reload();
+    const [coldStart] = await Promise.all([scanColdStart(existing.dir).catch(() => null), this.refresh(existing, true)]);
+    existing.coldStart = coldStart;
+    return existing;
   }
 
   /** Re-runs cold start and freshness for the active project. */
@@ -331,9 +502,12 @@ export class ProjectManager {
       if (ctx.dir) {
         ctx.coldStart = await scanColdStart(ctx.dir).catch(() => null);
       }
-      ctx.freshness = await computeFreshness(ctx.store.boardsView(), ctx.files, ctx.dir);
-      this.events.onSnapshot(this.snapshot());
-      const f = ctx.freshness;
+      const f = await ctx.derive.run(async () => {
+        await this.computeLatest(ctx);
+        ctx.publishedRev = ctx.freshRev;
+        this.events.onSnapshot(this.snapshot());
+        return ctx.freshness;
+      });
       return {
         cold_start: ctx.coldStart,
         freshness_summary: { head_commit: f.head_commit, ok_count: f.ok_count, stale_count: f.stale_count, missing_count: f.missing_count },
@@ -341,22 +515,6 @@ export class ProjectManager {
     });
   }
 
-  /** Recomputes freshness of the active project after a write. */
-  async refreshFreshness(ctx: ProjectContext = this.activeCtx): Promise<FreshnessResult> {
-    ctx.freshness = await computeFreshness(ctx.store.boardsView(), ctx.files, ctx.dir);
-    return ctx.freshness;
-  }
-
-  /** Called after any successful write; returns the fields board_updated needs. */
-  async afterMutation(ctx: ProjectContext, result: MutationResult<unknown>) {
-    const freshness = await this.refreshFreshness(ctx);
-    return {
-      project_id: ctx.id,
-      head_commit: freshness.head_commit,
-      node_freshness: freshness.node_freshness,
-      live_activity: ctx.watcher?.rematch(result.boards) ?? null,
-    };
-  }
 
   // ---------------------------------------------------------------------------
   // Views
@@ -365,6 +523,7 @@ export class ProjectManager {
   private summaryOf(id: string, dir: string | null, name: string, isDemo: boolean): ProjectSummary {
     const ctx = this.contexts.get(id);
     const boards = ctx ? Object.values(ctx.store.boardsView()) : [];
+    const cached = ctx ? null : this.summaries.get(id);
     return {
       project_id: id,
       project_name: name,
@@ -372,36 +531,39 @@ export class ProjectManager {
       data_file: isDemo ? null : ctx?.store.filePath ?? this.dataFileFor(this.registry.get(id)!),
       is_demo: isDemo,
       is_active: id === this.activeCtx?.id,
-      board_count: boards.length,
-      node_count: boards.reduce((n, b) => n + (b.nodes?.length ?? 0), 0),
-      stale_count: ctx?.freshness.stale_count ?? 0,
-      missing_count: ctx?.freshness.missing_count ?? 0,
+      board_count: cached ? cached.board_count : boards.length,
+      node_count: cached ? cached.node_count : boards.reduce((n, b) => n + (b.nodes?.length ?? 0), 0),
+      stale_count: cached ? cached.stale_count : ctx?.freshness.stale_count ?? 0,
+      missing_count: cached ? cached.missing_count : ctx?.freshness.missing_count ?? 0,
     };
   }
 
-  /** Loads stores of projects that were never activated, so their counts are real. */
+  /**
+   * Counts for projects that were never activated. Strictly read-only: the boards file is
+   * parsed without the store's recovery path (no `.corrupt-*` rename, no meta.json, no
+   * directories), and freshness is computed once and cached.
+   */
   async loadSummaries(): Promise<void> {
     for (const e of this.registry.values()) {
-      if (this.contexts.has(e.project_id)) continue;
-      const store = new BoardStore({ dataFile: this.dataFileFor(e), projectDir: e.project_dir, projectName: path.basename(e.project_dir) });
-      await store.init().catch(() => undefined);
-      this.contexts.set(e.project_id, {
-        id: e.project_id,
-        name: path.basename(e.project_dir),
-        dir: e.project_dir,
-        isDemo: false,
-        store,
-        files: null,
-        watcher: null,
-        coldStart: null,
-        freshness: emptyFreshness(),
+      if (this.contexts.has(e.project_id) || this.summaries.has(e.project_id) || !this.isOnline(e)) continue;
+      const boards = (await BoardStore.peek(this.dataFileFor(e))) ?? {};
+      const list = Object.values(boards);
+      const f = list.length > 0 ? await computeFreshness(boards, new ProjectFiles(e.project_dir), e.project_dir) : emptyFreshness();
+      this.summaries.set(e.project_id, {
+        board_count: list.length,
+        node_count: list.reduce((n, b) => n + (b.nodes?.length ?? 0), 0),
+        stale_count: f.stale_count,
+        missing_count: f.missing_count,
       });
     }
     if (!this.contexts.has(DEMO_ID)) this.contexts.set(DEMO_ID, await this.buildContext(DEMO_ID));
   }
 
+  /** Registered projects whose directory is reachable, plus the demo. Offline ids stay reserved. */
   projects(): ProjectSummary[] {
-    const list = [...this.registry.values()].map((e) => this.summaryOf(e.project_id, e.project_dir, path.basename(e.project_dir), false));
+    const list = [...this.registry.values()]
+      .filter((e) => this.isOnline(e))
+      .map((e) => this.summaryOf(e.project_id, e.project_dir, path.basename(e.project_dir), false));
     list.push(this.summaryOf(DEMO_ID, null, DEMO_NAME, true));
     return list;
   }

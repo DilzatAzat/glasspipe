@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { autoLayout } from './layout.js';
 import { defaultBoardTitle } from './seed.js';
 import { summarizeChildBoard } from './rollup.js';
-import { cleanAnchors, modulePathFromAnchors } from './anchors.js';
+import { anchorsFromModulePath, cleanAnchors, modulePathFromAnchors } from './anchors.js';
 import { readGitState } from './freshness.js';
 import type { ProjectContext, ProjectManager } from './projects.js';
 import { StoreError, type MutationResult } from './store.js';
@@ -21,7 +21,6 @@ import {
 } from './types.js';
 
 export type MutatingTool = 'sync_pipeline' | 'upsert_nodes' | 'assign_task' | 'update_node' | 'log_detail';
-export type BroadcastFn = (event: MutatingTool, ctx: ProjectContext, result: MutationResult<unknown>) => void;
 
 const DEFAULT_BOARD = 'live';
 
@@ -157,16 +156,23 @@ function defined<T extends object>(obj: T): Partial<T> {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
 }
 
-/** Anchors plus the module_path display string derived from them. */
+/**
+ * Anchors plus the module_path display string derived from them.
+ * - anchors given (non-empty): they win, module_path is rebuilt from them.
+ * - anchors: [] : explicit clear of both anchors and module_path.
+ * - only module_path: anchors are rebuilt from the new path ("" / null clears both).
+ * - neither: no anchors, module_path null (new nodes).
+ */
 function anchorFields(
   anchors: CodeAnchor[] | undefined,
   modulePath: string | null | undefined,
-): { anchors?: CodeAnchor[]; module_path: string | null } {
-  if (anchors && anchors.length > 0) {
+): { anchors: CodeAnchor[]; module_path: string | null } {
+  if (anchors !== undefined) {
     const clean = cleanAnchors(anchors);
     return { anchors: clean, module_path: modulePathFromAnchors(clean) };
   }
-  return { module_path: clearable(modulePath ?? null) };
+  const derived = anchorsFromModulePath(clearable(modulePath ?? null));
+  return { anchors: derived, module_path: modulePathFromAnchors(derived) };
 }
 
 async function headOf(ctx: ProjectContext): Promise<string | null> {
@@ -189,9 +195,13 @@ async function anchorWarnings(ctx: ProjectContext, nodes: PipelineNode[]): Promi
   return out;
 }
 
-export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn): McpServer {
+export function createMcpServer(manager: ProjectManager): McpServer {
   const server = new McpServer({ name: 'glasspipe', version: '0.6.0' });
 
+  /** Context of the active project, pinned once at the start of a tool call. */
+  const pinWritable = (): ProjectContext => manager.writableContext(manager.active());
+
+  /** Writes to the pinned ctx, then derives freshness and broadcasts in the project's queue. */
   async function write<T>(
     ctx: ProjectContext,
     event: MutatingTool,
@@ -199,8 +209,7 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
     mutator: (boards: Record<string, PipelineBoard>, now: string) => T,
   ): Promise<MutationResult<T>> {
     const result = await ctx.store.mutate(id, mutator);
-    await manager.refreshFreshness(ctx);
-    broadcast(event, ctx, result);
+    await manager.commit(event, ctx, result);
     return result;
   }
 
@@ -253,6 +262,7 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
     },
     (args) =>
       guarded(async () => {
+        const ctx = pinWritable();
         const seen = new Set<string>();
         for (const n of args.nodes) {
           if (seen.has(n.id)) throw new StoreError(`Duplicate node id "${n.id}".`);
@@ -273,7 +283,6 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
           edgeIds.add(id);
           return defined({ id, source: e.source, target: e.target, label: e.label, kind: e.kind }) as PipelineEdge;
         });
-        const ctx = manager.writableActive();
         const head = await headOf(ctx);
 
         const result = await write(ctx, 'sync_pipeline', args.board_id, (boards, now) => {
@@ -336,7 +345,7 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
     },
     (args) =>
       guarded(async () => {
-        const result = await write(manager.writableActive(), 'assign_task', args.board_id, (boards, now) => {
+        const result = await write(pinWritable(), 'assign_task', args.board_id, (boards, now) => {
           const node = requireNode(requireBoard(boards, args.board_id), args.node_id);
           node.assignee = args.assignee;
           if (args.current_task !== undefined) node.current_task = clearable(args.current_task);
@@ -388,13 +397,15 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
         if (fields.every((f) => args[f] === undefined)) {
           return fail(`Nothing to update: pass at least one of ${fields.join(', ')}.`);
         }
-        const result = await write(manager.writableActive(), 'update_node', args.board_id, (boards, now) => {
+        const result = await write(pinWritable(), 'update_node', args.board_id, (boards, now) => {
           const node = requireNode(requireBoard(boards, args.board_id), args.node_id);
           if (args.status !== undefined) node.status = args.status;
           if (args.assignee !== undefined) node.assignee = clearable(args.assignee);
           if (args.current_task !== undefined) node.current_task = clearable(args.current_task);
           if (args.layer !== undefined) node.layer = clearable(args.layer);
-          if (args.module_path !== undefined) node.module_path = clearable(args.module_path);
+          // A new module_path replaces the anchors it is derived from; otherwise the old
+          // anchors would win on normalization and the change would be silently dropped.
+          if (args.module_path !== undefined) Object.assign(node, anchorFields(undefined, args.module_path));
           if (args.kind !== undefined) node.kind = args.kind;
           if (args.child_board_id !== undefined) node.child_board_id = clearable(args.child_board_id);
           if (args.trigger !== undefined) node.trigger = clearable(args.trigger);
@@ -423,7 +434,7 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
     },
     (args) =>
       guarded(async () => {
-        const result = await write(manager.writableActive(), 'log_detail', args.board_id, (boards, now) => {
+        const result = await write(pinWritable(), 'log_detail', args.board_id, (boards, now) => {
           const node = requireNode(requireBoard(boards, args.board_id), args.node_id);
           const patch = defined({
             summary: args.summary,
@@ -525,7 +536,7 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
     },
     (args) =>
       guarded(async () => {
-        const ctx = manager.writableActive();
+        const ctx = pinWritable();
         const head = await headOf(ctx);
         const ids = new Set<string>();
         for (const n of args.nodes) {
@@ -558,7 +569,7 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
           for (const input of args.nodes) {
             const prev = board.nodes.find((n) => n.id === input.id);
             const anchorPatch = input.anchors !== undefined || input.module_path !== undefined
-              ? anchorFields(input.anchors, input.module_path ?? prev?.module_path)
+              ? anchorFields(input.anchors, input.module_path)
               : {};
             if (prev) {
               Object.assign(prev, defined({
@@ -571,7 +582,6 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
                 error_cases: input.error_cases,
                 position: input.position,
               }), anchorPatch);
-              if (input.anchors !== undefined && input.anchors.length === 0) delete prev.anchors;
               if (input.spec) prev.spec = { ...prev.spec, ...defined(input.spec) };
               prev.verified_at_commit = head;
               prev.updated_at = now;
@@ -650,7 +660,7 @@ export function createMcpServer(manager: ProjectManager, broadcast: BroadcastFn)
     (args) =>
       guarded(async () => {
         const ctx = manager.active();
-        const f = await manager.refreshFreshness(ctx);
+        const f = await manager.refresh(ctx, true);
         const boards = ctx.store.boardsView();
         if (args.board_id) requireBoard(boards as Record<string, PipelineBoard>, args.board_id);
         const stale: unknown[] = [];
