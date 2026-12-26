@@ -14,6 +14,7 @@ import type { CodeAnchor, NodeFreshness, PipelineBoard, PipelineNode, ResolvedAn
 const GIT_TIMEOUT_MS = 5_000;
 const GIT_MAX_BYTES = 4 * 1024 * 1024;
 const MAX_MATCH_LINES = 50;
+export const PLANNED_REASON = '规划中 · 尚未绑定源码';
 
 function git(cwd: string, args: string[]): Promise<{ code: number | null; stdout: string }> {
   return new Promise((resolve) => {
@@ -232,7 +233,11 @@ export async function computeFreshness(
       return ra;
     });
     const baseline = e.node.verified_at_commit || e.board.synced_at_commit || null;
-    const fresh = classify(resolvedAnchors, baseline, gitState);
+    // Blueprint nodes (explicit, or no anchors yet) are planned, never missing (CONTRACT §1.1).
+    const fresh: NodeFreshness =
+      e.node.planned === true || e.anchors.length === 0
+        ? { state: 'planned', reason: PLANNED_REASON, baseline_commit: baseline, resolved_anchors: resolvedAnchors }
+        : classify(resolvedAnchors, baseline, gitState);
     result.node_freshness[e.key] = fresh;
     if (fresh.state === 'stale') result.stale_count += 1;
     else if (fresh.state === 'missing') result.missing_count += 1;

@@ -20,6 +20,8 @@ export interface McpHttpOptions {
   allowedHosts: string[];
   /** Computed per request instead of allowedHosts, e.g. when the port is only known after listen. */
   allowedHostsFn?: () => string[];
+  /** Called with clientInfo.name once a session's initialize handshake completes. */
+  onClientInitialized?: (clientName: string | undefined) => void;
 }
 
 /**
@@ -87,6 +89,7 @@ export class McpHttpHandler {
   private async startSession(req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> {
     if (this.sessions.size >= MAX_SESSIONS) this.evictOldest();
     const server = this.opts.createServer();
+    this.trackClient(server);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       enableJsonResponse: true,
@@ -104,6 +107,7 @@ export class McpHttpHandler {
 
   private async handleStateless(req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> {
     const server = this.opts.createServer();
+    this.trackClient(server);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -114,6 +118,21 @@ export class McpHttpHandler {
     });
     await server.connect(transport);
     await transport.handleRequest(req, res, body);
+  }
+
+  /** Reports the client name after initialize (stateless calls with initialize count too). */
+  private trackClient(server: McpServer): void {
+    const notify = this.opts.onClientInitialized;
+    if (!notify) return;
+    const previous = server.server.oninitialized;
+    server.server.oninitialized = () => {
+      previous?.();
+      try {
+        notify(server.server.getClientVersion()?.name);
+      } catch (err) {
+        console.warn('[mcp] client tracking failed:', (err as Error).message);
+      }
+    };
   }
 
   private rebindingOptions() {

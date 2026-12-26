@@ -9,6 +9,7 @@ import { readGitState } from './freshness.js';
 import type { ProjectContext, ProjectManager } from './projects.js';
 import { StoreError, type MutationResult } from './store.js';
 import {
+  AI_REQUEST_STATES,
   BOARD_VIEW_MODES,
   EDGE_KINDS,
   NODE_KINDS,
@@ -65,7 +66,19 @@ const anchorsSchema = z
     }),
   )
   .describe('Code anchors. Authoritative over module_path; every anchor is checked against the repository.');
-const edgeKind = z.enum(EDGE_KINDS).describe('flow / branch / merge (tree boards), call / contains / deploy (architecture).');
+const edgeKind = z
+  .enum(EDGE_KINDS)
+  .describe('flow / branch / merge (tree boards), call / contains / deploy (architecture), guard (side trigger or early exit drawn as a dashed side branch).');
+const plannedFlag = z
+  .boolean()
+  .describe('Blueprint node that has no code yet. Omit (or false) once anchors point at real code; anchors then clear it.');
+const shortTitle = z.string().min(1).max(40).describe('Concise card label when the title is long.');
+
+/** New or re-synced nodes are planned only when asked; re-sync without planned: true ends it. */
+function plannedFields(planned: boolean | undefined): { planned?: true } {
+  if (planned === true) return { planned: true };
+  return {};
+}
 const edgeSchema = z.object({
   id: z.string().min(1).optional(),
   source: z.string().min(1),
@@ -187,6 +200,7 @@ async function anchorWarnings(ctx: ProjectContext, nodes: PipelineNode[]): Promi
   for (const [key, f] of Object.entries(ctx.freshness.node_freshness)) {
     const nodeId = key.slice(key.indexOf(':') + 1);
     if (!ids.has(nodeId)) continue;
+    if (f.state === 'planned') continue; // blueprint: no code expected yet
     for (const a of f.resolved_anchors) {
       if (a.issue) out.push(`${key}: ${a.path}${a.symbol ? ` #${a.symbol}` : ''}${a.text ? ` "${a.text}"` : ''} — ${a.issue}`);
     }
@@ -238,6 +252,8 @@ export function createMcpServer(manager: ProjectManager): McpServer {
               title: z.string().min(1),
               kind: kind.optional(),
               layer: layer.optional(),
+              short_title: shortTitle.optional(),
+              planned: plannedFlag.optional(),
               anchors: anchorsSchema.optional(),
               module_path: modulePath.optional(),
               child_board_id: childBoardId.optional(),
@@ -305,6 +321,8 @@ export function createMcpServer(manager: ProjectManager): McpServer {
               ...notesFor(n.human_notes, existing, n.id),
               id: n.id,
               title: n.title,
+              ...(n.short_title ? { short_title: n.short_title } : {}),
+              ...plannedFields(n.planned),
               kind: n.kind ?? 'module',
               layer: clearable(n.layer ?? null),
               ...anchorFields(n.anchors, n.module_path),
@@ -517,6 +535,8 @@ export function createMcpServer(manager: ProjectManager): McpServer {
               title: z.string().min(1),
               kind: kind.optional(),
               layer: layer.optional(),
+              short_title: shortTitle.optional(),
+              planned: plannedFlag.optional(),
               anchors: anchorsSchema.optional(),
               module_path: modulePath.optional(),
               child_board_id: childBoardId.optional(),
@@ -568,7 +588,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           const created: PipelineNode[] = [];
           for (const input of args.nodes) {
             const prev = board.nodes.find((n) => n.id === input.id);
-            const anchorPatch = input.anchors !== undefined || input.module_path !== undefined
+            const anchorPatch: Partial<ReturnType<typeof anchorFields>> = input.anchors !== undefined || input.module_path !== undefined
               ? anchorFields(input.anchors, input.module_path)
               : {};
             if (prev) {
@@ -582,6 +602,10 @@ export function createMcpServer(manager: ProjectManager): McpServer {
                 error_cases: input.error_cases,
                 position: input.position,
               }), anchorPatch);
+              if (input.short_title !== undefined) prev.short_title = input.short_title;
+              // planned: explicit value wins; otherwise attaching real anchors ends the blueprint state.
+              if (input.planned === true) prev.planned = true;
+              else if (input.planned === false || (anchorPatch.anchors && anchorPatch.anchors.length > 0)) delete prev.planned;
               if (input.spec) prev.spec = { ...prev.spec, ...defined(input.spec) };
               prev.verified_at_commit = head;
               prev.updated_at = now;
@@ -589,6 +613,8 @@ export function createMcpServer(manager: ProjectManager): McpServer {
               const node: PipelineNode = {
                 id: input.id,
                 title: input.title,
+                ...(input.short_title ? { short_title: input.short_title } : {}),
+                ...plannedFields(input.planned),
                 kind: input.kind ?? 'module',
                 layer: clearable(input.layer ?? null),
                 ...anchorFields(input.anchors, input.module_path),
@@ -666,6 +692,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
         const stale: unknown[] = [];
         const missing: unknown[] = [];
         let okCount = 0;
+        let plannedCount = 0;
         for (const [key, fresh] of Object.entries(f.node_freshness)) {
           const sep = key.indexOf(':');
           const boardId = key.slice(0, sep);
@@ -683,6 +710,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           if (fresh.state === 'stale') stale.push(item);
           else if (fresh.state === 'missing') missing.push(item);
           else if (fresh.state === 'ok') okCount += 1;
+          else if (fresh.state === 'planned') plannedCount += 1;
         }
         return ok({
           project_name: ctx.name,
@@ -691,6 +719,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           stale_nodes: stale,
           missing_nodes: missing,
           ok_count: okCount,
+          planned_count: plannedCount,
         });
       }),
   );
@@ -732,6 +761,238 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           },
         ],
       };
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // V1.0: zero-labor mapping, blueprints and the AI request loop (docs/CONTRACT.md §3)
+  // ---------------------------------------------------------------------------
+
+  /** Who is calling, for claimed_by: the explicit agent argument, else the MCP clientInfo name. */
+  const callerName = (agent: string | undefined): string =>
+    agent?.trim() || server.server.getClientVersion()?.name || 'agent';
+
+  server.registerTool(
+    'get_cold_start_context',
+    {
+      title: 'Get cold-start context',
+      description:
+        'High-signal landmarks of the active project for drawing its map in one go: project info, HEAD, packages, ' +
+        'discovered entries (HTTP routes, events, CLI/MCP tools, pages, scripts) with file:line, and user-facing ' +
+        'error messages with their locations. Call this first instead of grepping the whole repository.',
+      inputSchema: {
+        max_entries: z.number().int().min(1).max(200).default(60),
+        max_error_literals: z.number().int().min(0).max(200).default(40),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    (args) =>
+      guarded(() => {
+        const ctx = manager.active();
+        const cs = ctx.coldStart;
+        const boards = ctx.store.boardsView();
+        return ok({
+          project_id: ctx.id,
+          project_name: ctx.name,
+          project_dir: ctx.dir,
+          is_demo: ctx.isDemo,
+          head_commit: ctx.freshness.head_commit,
+          existing_boards: Object.values(boards).map((b) => ({ board_id: b.board_id, title: b.title, view_mode: b.view_mode ?? 'architecture', node_count: b.nodes.length })),
+          scanned_at: cs?.scanned_at ?? null,
+          file_count: cs?.file_count ?? 0,
+          packages: cs?.packages ?? [],
+          entries: (cs?.entries ?? []).slice(0, args.max_entries),
+          error_literals: (cs?.error_literals ?? []).slice(0, args.max_error_literals),
+          next_step: Object.keys(boards).length === 0
+            ? 'No map yet. Draw the root "live" architecture board (6-10 modules) with sync_pipeline, then 1-3 tree boards with upsert_nodes, then check_drift.'
+            : 'A map exists. Patch it with upsert_nodes instead of rewriting it; run check_drift afterwards.',
+        });
+      }),
+  );
+
+  server.registerTool(
+    'list_requests',
+    {
+      title: 'List map requests',
+      description:
+        'Changes engineers marked on the Glasspipe map for an AI to do (newest first). ' +
+        'States: open (waiting), claimed (an agent is on it), review (agent reported back, engineer checks), done.',
+      inputSchema: { state: z.enum(AI_REQUEST_STATES).optional() },
+      annotations: { readOnlyHint: true },
+    },
+    (args) =>
+      guarded(() => {
+        const ctx = manager.active();
+        return ok({ project_id: ctx.id, requests: ctx.requests.list(200, args.state) });
+      }),
+  );
+
+  server.registerTool(
+    'claim_request',
+    {
+      title: 'Claim a map request',
+      description:
+        'Atomically take one open request (the given id, or the oldest open one) so no other client works on it. ' +
+        'Returns the instruction, the exact scope (one error message or the whole step), the node with its error cases ' +
+        'and notes, and each code anchor with its resolved focus_line, match_lines and the other nodes sharing that code. ' +
+        'Do the change, keep the map in sync with upsert_nodes, then call complete_request.',
+      inputSchema: {
+        request_id: z.string().min(1).optional().describe('e.g. "REQ-03". Omit to take the oldest open request.'),
+        agent: z.string().min(1).max(80).optional().describe('Your name, e.g. "claude", "codex", "cursor". Defaults to the MCP client name.'),
+      },
+    },
+    (args) =>
+      guarded(async () => {
+        const ctx = pinWritable();
+        const request = await ctx.requests.claim(args.request_id, callerName(args.agent));
+        manager.requestsChanged(ctx);
+        const board = ctx.store.getBoard(request.board_id);
+        const node = board?.nodes.find((n) => n.id === request.node_id);
+        const fresh = ctx.freshness.node_freshness[`${request.board_id}:${request.node_id}`];
+        const resolved = fresh?.resolved_anchors ?? [];
+        const anchors = request.anchors.map((a) => {
+          const r = resolved.find((x) => x.path === a.path && (x.symbol ?? '') === (a.symbol ?? '') && (x.text ?? '') === (a.text ?? ''));
+          return {
+            ...a,
+            ...(r?.focus_line !== undefined ? { focus_line: r.focus_line } : {}),
+            ...(r?.match_lines ? { match_lines: r.match_lines } : {}),
+            ...(r?.shared_nodes ? { shared_nodes: r.shared_nodes } : {}),
+            ...(r?.issue ? { issue: r.issue } : {}),
+          };
+        });
+        const errorCase = request.error_case_index !== null ? node?.error_cases?.[request.error_case_index] ?? null : null;
+        const shared = anchors.flatMap((a) => a.shared_nodes ?? []);
+        return ok({
+          request,
+          project: { project_id: ctx.id, project_name: ctx.name, project_dir: ctx.dir, head_commit: ctx.freshness.head_commit },
+          scope: {
+            label: request.scope_label,
+            target_message: request.target_message ?? null,
+            error_case: errorCase,
+            board: board ? { board_id: board.board_id, title: board.title, view_mode: board.view_mode ?? 'architecture' } : null,
+          },
+          node: node ?? null,
+          freshness: fresh ? { state: fresh.state, reason: fresh.reason ?? null } : null,
+          anchors,
+          guidance: [
+            `Instruction: ${request.instruction}`,
+            request.target_message ? `Change only what produces "${request.target_message}"; keep other branches as they are.` : `Scope: ${request.scope_label}.`,
+            shared.length > 0
+              ? `This code is shared with: ${[...new Set(shared.map((s) => `${s.board_id}:${s.node_id} (${s.title})`))].join(', ')}. Check those still behave the same.`
+              : 'No other mapped node shares this code.',
+            node?.planned ? 'This is a planned blueprint node: implement it, then attach real anchors with upsert_nodes so it becomes "ok".' : 'After the change, update this node (anchors, error_cases, titles) with upsert_nodes if behavior moved.',
+            `Finish with complete_request({ request_id: "${request.id}", summary }) describing what changed and where (file:line).`,
+          ],
+        });
+      }),
+  );
+
+  server.registerTool(
+    'complete_request',
+    {
+      title: 'Report a map request as done',
+      description:
+        'Report back on a claimed request: stores your summary and moves it to "review", so the engineer sees ' +
+        '"AI 已改完回报 · 等你确认" on the map and either confirms (done) or sends it back (open).',
+      inputSchema: {
+        request_id: z.string().min(1),
+        summary: z.string().min(1).max(4000).describe('What you changed and where (file:line), and anything left undone.'),
+      },
+    },
+    (args) =>
+      guarded(async () => {
+        const ctx = pinWritable();
+        const request = await ctx.requests.complete(args.request_id, args.summary.trim());
+        manager.requestsChanged(ctx);
+        return ok({ request, next: 'Waiting for the engineer to confirm on the map.' });
+      }),
+  );
+
+  const promptText = (lines: string[]) => ({
+    messages: [{ role: 'user' as const, content: { type: 'text' as const, text: lines.join('\n') } }],
+  });
+
+  server.registerPrompt(
+    'map_project',
+    {
+      title: '画出这个项目的框架图',
+      description: 'Draw the whole project map from existing code: a 6-10 module root architecture board plus 1-3 key interaction trees, self-checked.',
+      argsSchema: {
+        focus: z.string().optional().describe('Optional area to emphasise, e.g. "上传与导入".'),
+      },
+    },
+    ({ focus }) => {
+      const ctx = manager.active();
+      return promptText([
+        `用 Glasspipe 画出项目「${ctx.name}」（${ctx.dir ?? '无本地目录'}）的整体框架和核心流程。${focus ? `重点：${focus}。` : ''}`,
+        '',
+        '步骤：',
+        '1. 先调用 get_cold_start_context，拿到入口、报错线索和包结构；只读需要的文件，不要全仓 grep。',
+        '2. 根图：用 sync_pipeline 写 board_id "live"（view_mode "architecture"），6–10 个业务模块。',
+        '   - 标题用人话（「网页端」「API 网关」「业务服务」「对象存储」），short_title 不超过 8 个字；spec.responsibility 一句话。',
+        '   - layer 表示从左到右的位置：入口/客户端 → 网关/路由 → 核心服务 → 存储/外部/部署。',
+        '   - 边用动词短语做 label（「发请求」「转交」「读写记录」「存文件」），kind 用 call；部署关系用 deploy。',
+        '   - 每个模块给真实的 anchors（path，必要时加 symbol）。不要把多个路径用 "+" 拼在一起。',
+        '3. 交互树：挑 1–3 条最核心的用户或事件流程，各用 upsert_nodes 写一张 view_mode "tree" 的子图，并在根图对应模块上设 child_board_id。',
+        '   - 结构：入口（page/action）→ 判断（branch）→ 成功（outcome）/ 每种报错（error，error_cases 写原文与状态码，anchor_id 指向抛出处）。',
+        '   - 分叉边 kind "branch"，label 写条件（「私有或不存在」）；旁路或提前结束（「预览后修改链接 → 原预览失效」）用 kind "guard"。',
+        '4. 最后调用 check_drift；有 missing 或 warnings 就修正 anchors 后只对这些节点再 upsert_nodes。',
+        '5. 不修改任何业务源码。完成后用两三句话告诉我：根图有哪些模块，画了哪几条流程。',
+      ]);
+    },
+  );
+
+  server.registerPrompt(
+    'design_blueprint',
+    {
+      title: '先和 AI 梳理框架蓝图',
+      description: 'Plan a new project or feature as planned:true blueprint modules and branch trees before any code is written.',
+      argsSchema: {
+        idea: z.string().describe('What to build, e.g. "飞书审批机器人" or "GitHub 导入功能".'),
+        board_id: z.string().optional().describe('Board to write; defaults to "live" for a new project, else a slug of the idea.'),
+      },
+    },
+    ({ idea, board_id }) => {
+      const ctx = manager.active();
+      const hasMap = ctx.store.boardIds().length > 0;
+      const target = board_id || (hasMap ? `plan-${idea.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || 'feature'}` : 'live');
+      return promptText([
+        `我想在 Glasspipe 里先梳理「${idea}」的框架和分支流程，先画蓝图，暂不写代码。项目：${ctx.name}（${ctx.dir ?? '无本地目录'}）。`,
+        '',
+        '请这样做：',
+        '1. 先用 3–5 个问题和我确认：谁在用、入口是什么、成功是什么样、会有哪些失败。问题要具体，一次问完。',
+        `2. 我回答后，用 upsert_nodes 写 board_id "${target}"：${hasMap ? '这是新功能，作为子图，并在根图相关模块上设 child_board_id。' : 'view_mode "architecture" 的根图，6–10 个模块。'}`,
+        '   - 每个节点设 planned: true，不填 anchors（代码还不存在）。',
+        '   - 模块写 spec.responsibility、inputs、outputs；边用动词短语。',
+        '3. 再为最关键的 1–2 个流程各写一张 view_mode "tree" 的子图（planned: true）：入口 → 判断 → 成功 / 每种失败（error_cases 写好将来的提示原文）；旁路用 kind "guard"。',
+        '4. 画完让我在地图上看并调整。不要生成业务代码，不要创建文件。',
+        '5. 等我说开始实现，再逐个模块写代码；每完成一个，就用 upsert_nodes 给它补上真实 anchors（不传 planned），它会从「规划中」变成正常状态，然后跑 check_drift。',
+      ]);
+    },
+  );
+
+  server.registerPrompt(
+    'glasspipe_next',
+    {
+      title: '处理我在地图上标的那处',
+      description: 'Claim the next change marked on the Glasspipe map, do it, keep the map in sync and report back.',
+      argsSchema: {
+        request_id: z.string().optional().describe('A specific request such as "REQ-03"; omit for the oldest open one.'),
+      },
+    },
+    ({ request_id }) => {
+      const ctx = manager.active();
+      const open = ctx.requests.list(200, 'open');
+      return promptText([
+        `处理我在 Glasspipe 地图上标记的修改（项目：${ctx.name}，当前 ${open.length} 条待领取）。`,
+        '',
+        `1. 调用 claim_request(${request_id ? `{ request_id: "${request_id}" }` : '{}'}) 领取；如果提示已被别人领取或没有待办，告诉我并停下。`,
+        '2. 严格按返回的 scope 改：target_message 只改那一条报错；shared_nodes 列出的其他节点行为必须保持不变。',
+        '3. 先打开 anchors 的 focus_line 附近代码确认位置，再改；跑项目已有的测试或构建。',
+        '4. 改完用 upsert_nodes 更新受影响的节点（anchors、error_cases、标题）；规划中的节点补上真实 anchors。然后跑 check_drift。',
+        '5. 调用 complete_request({ request_id, summary })，summary 写清改了什么、在哪（file:line）、还有什么没做。',
+        '6. 不要自己把请求标成 done，那由工程师在地图上确认。',
+      ]);
     },
   );
 

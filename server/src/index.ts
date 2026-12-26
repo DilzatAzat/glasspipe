@@ -5,6 +5,8 @@ import { NoteError, NotesService, validateNotePatch, validateNoteText } from './
 import { readGitState } from './freshness.js';
 import { optionsFromEnv, ProjectError, ProjectManager, type ProjectContext } from './projects.js';
 import { DEFAULT_LIMIT, search } from './search.js';
+import { fileDiff } from './diff.js';
+import { RequestError, validateNewRequest, validateRequestPatch } from './requests.js';
 import { ReadOnlyError, StoreError } from './store.js';
 import { createMcpServer } from './tools.js';
 import { WsHub } from './wsHub.js';
@@ -39,6 +41,7 @@ async function main(): Promise<void> {
     onSnapshot: () => hub.broadcastSnapshot(),
     onActivity: (ctx, activity) => hub.broadcastActivity(ctx, activity),
     onBoardUpdated: (event, ctx, update) => hub.broadcast(event, ctx, update),
+    onRequestsUpdated: (ctx) => hub.broadcastRequests(ctx),
   });
   const hub = new WsHub(manager);
   await manager.init();
@@ -48,6 +51,10 @@ async function main(): Promise<void> {
   let port = PORT;
   const mcp = new McpHttpHandler({
     createServer: () => createMcpServer(manager),
+    // A new client changes mcp_connected / mcp_clients: push a snapshot so open tabs update.
+    onClientInitialized: (name) => {
+      if (manager.noteMcpClient(name)) hub.broadcastSnapshot();
+    },
     // DNS-rebinding protection only makes sense while bound to loopback. PORT=0 resolves after listen.
     allowedHosts: LOOPBACK.has(HOST) ? ['localhost', '127.0.0.1', '[::1]'].map((h) => `${h}:${port}`) : [],
     allowedHostsFn: LOOPBACK.has(HOST) ? () => ['localhost', '127.0.0.1', '[::1]'].map((h) => `${h}:${port}`) : undefined,
@@ -115,6 +122,44 @@ async function main(): Promise<void> {
       if (ctx.isDemo) throw new HttpError(404, 'Demo project has no local repository');
       if (!ctx.files) throw new HttpError(404, 'No project directory configured');
       return sendJson(res, 200, await ctx.files.read(searchParams.get('path') ?? '', readOptions(searchParams)));
+    }
+    if (pathname === '/api/diff' && req.method === 'GET') {
+      manager.assertProject(ctx, searchParams.get('project_id'));
+      if (ctx.isDemo || !ctx.dir) throw new HttpError(404, 'Demo project has no local repository');
+      return sendJson(res, 200, await fileDiff(ctx.dir, searchParams.get('path') ?? '', searchParams.get('base')));
+    }
+    if (pathname === '/api/requests') {
+      manager.assertProject(ctx, searchParams.get('project_id'));
+      if (req.method === 'GET') return sendJson(res, 200, { project_id: ctx.id, requests: ctx.requests.list() });
+      if (req.method === 'POST') {
+        const writable = manager.writableContext(ctx);
+        const input = validateNewRequest(await readBody(req));
+        const request = await writable.requests.create(input, writable.store.boardsView());
+        manager.requestsChanged(writable);
+        return sendJson(res, 201, { request, requests: writable.requests.list() });
+      }
+      res.setHeader('Allow', 'GET, POST, OPTIONS');
+      throw new HttpError(405, `Method ${req.method} not allowed`);
+    }
+    const requestRoute = /^\/api\/requests\/([^/]+)\/?$/.exec(pathname);
+    if (requestRoute) {
+      manager.assertProject(ctx, searchParams.get('project_id'));
+      const id = decode(requestRoute[1]);
+      if (req.method === 'PATCH') {
+        const writable = manager.writableContext(ctx);
+        const patch = validateRequestPatch(await readBody(req));
+        const request = await writable.requests.update(id, patch);
+        manager.requestsChanged(writable);
+        return sendJson(res, 200, { request, requests: writable.requests.list() });
+      }
+      if (req.method === 'DELETE') {
+        const writable = manager.writableContext(ctx);
+        await writable.requests.remove(id);
+        manager.requestsChanged(writable);
+        return sendJson(res, 200, { deleted: true, requests: writable.requests.list() });
+      }
+      res.setHeader('Allow', 'PATCH, DELETE, OPTIONS');
+      throw new HttpError(405, `Method ${req.method} not allowed`);
     }
     const verify = /^\/api\/boards\/([^/]+)\/nodes\/([^/]+)\/verify\/?$/.exec(pathname);
     if (verify) {
@@ -216,6 +261,7 @@ function errorStatus(err: unknown): number | null {
   if (err instanceof ProjectError) return err.status;
   if (err instanceof ReadOnlyError) return 403;
   if (err instanceof NoteError) return err.status;
+  if (err instanceof RequestError) return err.status;
   if (err instanceof StoreError) return 400;
   return null;
 }

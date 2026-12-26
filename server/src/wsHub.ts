@@ -61,6 +61,19 @@ export class WsHub {
       node_freshness: ctx.freshness.node_freshness,
       live_activity: ctx.watcher?.rematch(update.boards) ?? null,
       projects: this.manager.projects(),
+      requests: ctx.requests.list(),
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  /** Request queue changed (docs/CONTRACT.md §1.4). */
+  broadcastRequests(ctx: ProjectContext): void {
+    if (ctx !== this.manager.active()) return;
+    this.sendAll({
+      type: 'requests_updated',
+      project_id: ctx.id,
+      requests: ctx.requests.list(),
+      projects: this.manager.projects(),
       timestamp: new Date().toISOString(),
     });
   }

@@ -192,12 +192,12 @@ function languageFor(name: string): string {
   return LANGUAGE_BY_NAME[lower] ?? LANGUAGES[path.extname(lower)] ?? 'text';
 }
 
-function isInside(child: string, parent: string): boolean {
+export function isInside(child: string, parent: string): boolean {
   return child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`);
 }
 
 /** Validates the requested path and returns its repo-relative segments. */
-function segments(requested: string): string[] {
+export function segments(requested: string): string[] {
   if (requested.includes('\0')) throw new FileAccessError(400, 'Invalid path');
   const normalized = requested.replace(/\\/g, '/');
   if (path.isAbsolute(normalized) || /^[A-Za-z]:\//.test(normalized) || normalized.startsWith('~')) {
@@ -221,7 +221,7 @@ async function readHead(file: string, length: number): Promise<Buffer> {
 }
 
 /** NUL bytes, or bytes that are not valid UTF-8, mean binary. */
-function looksBinary(buf: Buffer): boolean {
+export function looksBinary(buf: Buffer): boolean {
   if (buf.includes(0)) return true;
   // A multi-byte character may be cut at the sniff boundary; ignore up to 3 trailing bytes.
   for (let cut = 0; cut <= Math.min(3, buf.length); cut++) {
