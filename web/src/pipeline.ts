@@ -181,7 +181,8 @@ export interface FileReadResponse {
   path: string
   abs_path: string
   language: string
-  line_count: number
+  line_count?: number | null
+  byte_truncated?: boolean
   start_line: number
   end_line: number
   focus_line?: number

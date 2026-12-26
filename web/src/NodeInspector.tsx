@@ -1,12 +1,22 @@
 import { useState } from 'react'
 import { ArrowLeft, ArrowRight, ChevronRight, FileCode2, GitFork, X } from 'lucide-react'
 import { CodePreview } from './CodePreview'
-import { errorIndex, invalid, location, targetFor, targets, targetKey, type Evidence } from './anchors'
+import {
+  errorIndex,
+  invalid,
+  location,
+  previewKey,
+  targetFor,
+  targets,
+  targetKey,
+  unavailable,
+  type Evidence,
+} from './anchors'
 import { HandoffBox } from './HandoffBox'
 import { KindBadge } from './NodeCard'
 import { Ticker } from './LiveStream'
 import { latestEdit, type Hierarchy, type Navigate } from './hierarchy'
-import type { PipelineBoard, PipelineNode, SearchHit } from './pipeline'
+import type { FreshnessState, PipelineBoard, PipelineNode, SearchHit } from './pipeline'
 import type { BoardActions } from './useBoards'
 import { edgeNames } from './routes'
 
@@ -38,25 +48,39 @@ export function NodeInspector({ graph, board, node, hit, actions, navigate, draf
   const [choice, setChoice] = useState<string>()
   const selectedAnchor = anchors.find((a) => targetKey(a) === choice)
   const [jump, setJump] = useState(0)
+  const [pickedLine, setPickedLine] = useState<{ key: string; line: number }>()
   const [evidence, setEvidence] = useState<Evidence>()
   const [checking, setChecking] = useState(false)
-  const [result, setResult] = useState('')
+  const [result, setResult] = useState<{ state?: FreshnessState; text: string }>()
   const error = node.error_cases?.[scope]
   const target = targetFor(selectedAnchor ? [selectedAnchor] : anchors, error, jump ? undefined : hit?.anchor)
+  const explicitLine = target && pickedLine?.key === previewKey(target) ? pickedLine.line : undefined
+  const sourceKey = target && previewKey(target, explicitLine)
   const edges = board.edges.filter((e) => e.source === node.id || e.target === node.id)
   function select(index: number, anchor?: number) {
-    setEvidence(undefined)
     setBranch(node.error_cases?.[index])
     setChoice(anchor === undefined ? undefined : targetKey(anchors[anchor]))
-    setJump((count) => count + 1)
+    setPickedLine(undefined)
+    setEvidence(undefined)
+    setJump((seq) => seq + 1)
   }
   async function verify() {
     setChecking(true)
+    setResult(undefined)
     try {
-      await actions.verifyNode(board.board_id, node.id)
-      setResult('已记录核对，未提交改动仍会提示。')
+      const verified = await actions.verifyNode(board.board_id, node.id)
+      if (verified?.state === 'stale' && (!verified.reason || /未提交|dirty/i.test(verified.reason))) {
+        setResult({ state: 'stale', text: '已更新核对基线；当前仍有未提交改动，提交或还原后即转为已对齐' })
+      } else if (verified?.state === 'ok') {
+        setResult({ state: 'ok', text: '已更新核对基线，源码已对齐。' })
+      } else {
+        setResult({
+          state: verified?.state,
+          text: `已更新核对基线${verified?.reason ? `；${verified.reason}` : ''}`,
+        })
+      }
     } catch (e) {
-      setResult(e instanceof Error ? e.message : '核对失败')
+      setResult({ text: e instanceof Error ? e.message : '核对失败' })
     } finally {
       setChecking(false)
     }
@@ -85,7 +109,12 @@ export function NodeInspector({ graph, board, node, hit, actions, navigate, draf
             <button className="link" onClick={verify} disabled={checking}>
               标记已核对
             </button>
-            {result && <p role="status">{result}</p>}
+          </div>
+        )}
+        {result && (!result.state || result.state === fresh?.state) && <p role="status">{result.text}</p>}
+        {!snapshot.is_demo && fresh?.state === 'unverified' && (
+          <div className="notice">
+            尚未校验 · {fresh.reason || anchors.find((a) => a.issue)?.issue || '请核对源码'}
           </div>
         )}
         {fresh?.state === 'missing' && (
@@ -187,7 +216,7 @@ export function NodeInspector({ graph, board, node, hit, actions, navigate, draf
               <button
                 className="anchor"
                 key={i}
-                disabled={a.kind === 'missing' || a.exists === false}
+                disabled={unavailable(a)}
                 title={a.note || a.text}
                 onClick={() => select(scope, i)}
               >
@@ -197,9 +226,14 @@ export function NodeInspector({ graph, board, node, hit, actions, navigate, draf
                 {invalid(a) && <span className="danger">{a.issue || '定位失效'}</span>}
               </button>
             ))}
-          {target && target.kind !== 'missing' && target.exists !== false && (
+          {target && !unavailable(target) && (
             <CodePreview
-              key={JSON.stringify([target, jump])}
+              key={sourceKey}
+              projectRequest={actions.projectRequest}
+              explicitLine={explicitLine}
+              onLine={(line) => setPickedLine({ key: previewKey(target), line })}
+              jump={jump}
+              errorCase={!!error}
               target={target}
               onEvidence={setEvidence}
               reveal={!!jump || !!hit?.anchor || !!error}
@@ -216,7 +250,7 @@ export function NodeInspector({ graph, board, node, hit, actions, navigate, draf
         anchors={anchors}
         scope={scope}
         select={select}
-        evidence={evidence}
+        evidence={target && !unavailable(target) && evidence?.key === sourceKey ? evidence : undefined}
         saveNote={actions.saveNote}
       />
     </>

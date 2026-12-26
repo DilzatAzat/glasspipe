@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Search, X } from 'lucide-react'
-import { requestJSON } from './useBoards'
+import type { BoardActions } from './useBoards'
 import type { Hierarchy } from './hierarchy'
 import type { SearchHit } from './pipeline'
 
@@ -44,7 +44,7 @@ function localHits(graph: Hierarchy, q: string): SearchHit[] {
             kind: 'error_case',
             matched_field: 'error_case',
             snippet: e.message,
-            anchor: a && { path: a.path, line: a.focus_line, text: e.message },
+            anchor: a && { path: a.path, symbol: a.symbol, text: e.message },
           })
         }
       const fields = {
@@ -67,7 +67,12 @@ function localHits(graph: Hierarchy, q: string): SearchHit[] {
     }
   for (const e of cold_start?.entries ?? [])
     if ([e.label, e.anchor.path, e.anchor.symbol].some(includes)) {
-      found.push({ kind: 'discovered_entry', matched_field: 'cold_start', snippet: e.label, anchor: e.anchor })
+      found.push({
+        kind: 'discovered_entry',
+        matched_field: 'cold_start',
+        snippet: e.label,
+        anchor: e.anchor,
+      })
     }
   for (const e of cold_start?.error_literals ?? [])
     if ([e.message, e.code].some(includes)) {
@@ -81,20 +86,43 @@ function localHits(graph: Hierarchy, q: string): SearchHit[] {
   return found.sort((a, b) => priority(a) - priority(b)).slice(0, 30)
 }
 
+function withLine(graph: Hierarchy, hit: SearchHit): SearchHit {
+  const { anchor, board_id, node_id } = hit
+  if (!anchor || anchor.line || !board_id || !node_id) return hit
+  const resolved = graph.snapshot.node_freshness[`${board_id}:${node_id}`]?.resolved_anchors
+  const same = resolved?.filter(
+    (a) =>
+      a.path === anchor.path &&
+      (!anchor.symbol || anchor.symbol === a.symbol) &&
+      (!anchor.text || anchor.text === a.text),
+  )
+  const line = same?.length === 1 ? same[0].focus_line : undefined
+  return line ? { ...hit, anchor: { ...anchor, line } } : hit
+}
+
+function breadcrumb(hit: SearchHit) {
+  const parts = hit.breadcrumb?.length ? [...hit.breadcrumb] : [hit.board_title]
+  if (hit.node_title && parts.at(-1) !== hit.node_title) parts.push(hit.node_title)
+  return parts.filter(Boolean).join(' › ')
+}
+
 export function GlobalSearch({
   graph,
+  projectRequest,
   close,
   choose,
 }: {
   graph: Hierarchy
+  projectRequest: BoardActions['projectRequest']
   close: () => void
   choose: (hit: SearchHit) => void
 }) {
   const [value, setValue] = useState('')
-  const [hits, setHits] = useState<SearchHit[]>([])
+  const [results, setResults] = useState<SearchHit[]>([])
   const [cursor, setCursor] = useState(0)
   const dialog = useRef<HTMLDialogElement>(null)
   const q = value.trim()
+  const hits = results.map((hit) => withLine(graph, hit))
   useEffect(() => {
     dialog.current?.showModal()
   }, [])
@@ -103,11 +131,11 @@ export function GlobalSearch({
     const controller = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const { hits } = await requestJSON<{ hits: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`, {
+        const { hits } = await projectRequest<{ hits: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`, {
           signal: controller.signal,
         })
-        if (!controller.signal.aborted && hits.length) {
-          setHits(hits.sort((a, b) => priority(a) - priority(b)))
+        if (!controller.signal.aborted) {
+          setResults(hits.sort((a, b) => priority(a) - priority(b)))
           setCursor(0)
         }
       } catch {
@@ -118,7 +146,7 @@ export function GlobalSearch({
       clearTimeout(timer)
       controller.abort()
     }
-  }, [q])
+  }, [q, projectRequest])
   useEffect(() => {
     dialog.current?.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' })
   }, [cursor])
@@ -142,7 +170,7 @@ export function GlobalSearch({
             const value = e.target.value
             setValue(value)
             setCursor(0)
-            setHits(value.trim() ? localHits(graph, value.trim()) : [])
+            if (value.trim() !== q) setResults(value.trim() ? localHits(graph, value.trim()) : [])
           }}
           onKeyDown={(e) => {
             if (!hits.length) return
@@ -166,7 +194,7 @@ export function GlobalSearch({
         {hits.map((h, i) => (
           <button key={i} role="option" aria-selected={i === cursor} onClick={() => choose(h)}>
             <span className="meta">
-              {names[h.kind]}　{h.breadcrumb?.join(' › ') || h.board_title} {h.node_title}
+              {names[h.kind]}　{breadcrumb(h)}
             </span>
             <strong>{h.snippet}</strong>
             {h.anchor && (

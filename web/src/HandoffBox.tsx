@@ -53,18 +53,34 @@ export function HandoffBox({
     evidence && (specific?.anchor_id ? related.some((a) => a.path === evidence.path) : true) ? evidence : undefined
   const repair =
     !snapshot.project_dir ||
+    (!!specific && selected?.notFound) ||
     anchors.every(invalid) ||
     (specific?.anchor_id ? related.every(invalid) : !selected && related.every(invalid))
   const requests = [
     ...new Set([draft.trim(), ...notes.filter((n) => checked.includes(n.id)).map((n) => n.text)].filter(Boolean)),
   ]
-  const references = related
-    .filter((a) => !invalid(a))
-    .map((a) => {
+  // Branch references come from the current literal lookup, never a cached symbol line.
+  const references = new Set<string>()
+  if (selected) {
+    references.add(
+      specific && !selected.line ? `${selected.path}（原文待核实）` : location(selected.path, selected.line),
+    )
+  }
+  const warnings = new Set<string>()
+  if (selected?.warning) warnings.add(selected.warning)
+  for (const a of related) {
+    if (!specific) {
+      const warning = occurrences(a).warning
+      if (warning) warnings.add(warning)
+    }
+    if (invalid(a)) continue
+    if (specific) {
+      if (!selected) references.add(`${a.path}（原文待核实）`)
+    } else {
       const link = location(a.path, a.focus_line)
-      return `${link}${a.symbol ? ` (${a.symbol})` : ''}${!a.exists ? '（待核实）' : ''}`
-    })
-  const warnings = [...new Set([selected?.warning, ...related.map((a) => occurrences(a).warning)].filter(Boolean))]
+      references.add(`${link}${a.symbol ? ` (${a.symbol})` : ''}${!a.exists || a.unverified ? '（待核实）' : ''}`)
+    }
+  }
   const packet = [
     `# ${repair ? '修复源码定位' : '改造'}：${node.title}`,
     `项目：${snapshot.project_name} · ${snapshot.project_dir || '请先确认项目根'}${snapshot.head_commit ? ` @ ${snapshot.head_commit.slice(0, 10)}` : ''}`,
@@ -74,10 +90,11 @@ export function HandoffBox({
     node.trigger && `触发：${node.trigger}`,
     node.outcome && `预期：${node.outcome}`,
     ...(specific ? [specific] : cases).map((e) => `- ${e.condition} → ${e.code ?? ''} ${e.message}`),
+    specific && selected?.notFound && '未在当前文件中找到该报错原文',
     repair
       ? `原定位失效或未核实：${related.map((a) => a.path).join('、') || '没有有效锚点'}`
-      : `源码：${[...new Set([selected && location(selected.path, selected.line), ...references].filter(Boolean))].join('、')}`,
-    warnings.length && `注意：${warnings.join('；')}。先检查共享引用，不要误改其他分支。`,
+      : `源码：${[...references].join('、')}`,
+    warnings.size && `注意：${[...warnings].join('；')}。先检查共享引用，不要误改其他分支。`,
     ...requests.map((text) => `- 要求：${text}`),
     repair
       ? '仅排查目录、文件、符号和原文，给出可验证的替代锚点与行号，不修改业务代码。'

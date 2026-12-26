@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowUp, Check, Copy, Folder, TriangleAlert } from 'lucide-react'
 import type { FileReadResponse } from './pipeline'
-import { location, occurrences, type Evidence, type Target } from './anchors'
-import { requestJSON } from './useBoards'
+import { location, occurrences, previewKey, type Evidence, type Target } from './anchors'
+import type { BoardActions } from './useBoards'
 
 type Entry = { name: string; path: string; kind: 'directory' | 'file'; size?: number }
 type Source = FileReadResponse | { kind: 'directory'; path: string; entries: Entry[] }
@@ -35,19 +35,35 @@ export function CopyButton({ label, text, disabled }: { label: string; text: str
 
 interface Props {
   target: Target
+  projectRequest: BoardActions['projectRequest']
+  explicitLine?: number
+  onLine: (line: number) => void
+  jump?: number
+  errorCase?: boolean
   onEvidence?: (data?: Evidence) => void
   reveal?: boolean
 }
 
-export function CodePreview({ target, onEvidence, reveal }: Props) {
+export function CodePreview({
+  target,
+  projectRequest,
+  explicitLine,
+  onLine,
+  jump,
+  errorCase,
+  onEvidence,
+  reveal,
+}: Props) {
   const [history, setHistory] = useState<string[]>([])
   const [source, setSource] = useState<Source>()
   const [error, setError] = useState('')
-  const [line, setLine] = useState(target.focus_line)
+  const [initialFocus] = useState(target.focus_line)
+  const line = explicitLine ?? (errorCase ? undefined : initialFocus)
+  const key = previewKey(target, explicitLine)
   const area = useRef<HTMLDivElement>(null)
   const path = history.at(-1) ?? target.path
   const query = new URLSearchParams({ path })
-  if (line) query.set('around_line', String(line))
+  if (!history.length && line) query.set('around_line', String(line))
   if (!history.length) {
     if (target.text) query.set('text', target.text)
     if (target.symbol) query.set('symbol', target.symbol)
@@ -55,14 +71,24 @@ export function CodePreview({ target, onEvidence, reveal }: Props) {
   const url = `/api/file?${query}`
   const file = source?.kind === 'file' ? source : undefined
   const { lines, warning } = occurrences(history.length ? { path } : target, file)
-  const focus = file?.focus_line
+  const literal = !history.length && !!target.text && !target.symbol
+  const focus = literal ? (line && lines.includes(line) ? line : lines[0]) : file?.focus_line
   const start = file?.start_line ?? 1
+  const end = file?.end_line ?? start + (file?.content.split('\n').length ?? 0) - 1
+  // Older servers count just the prefix when the byte limit is reached.
+  const partial =
+    file?.byte_truncated ??
+    (file?.truncated &&
+      (file.line_count == null ||
+        (start === 1 && end === file.line_count) ||
+        (target.unverified && !!target.issue)))
   const notFound = !history.length && !!file && !!(target.text || target.symbol) && !lines.length && !focus
+  // Only an explicit re-selection (jump), not a new WS anchor object, repeats the lookup.
   useEffect(() => {
     const controller = new AbortController()
     setError('')
     setSource(undefined)
-    requestJSON<Source>(url, { signal: controller.signal })
+    projectRequest<Source>(url, { signal: controller.signal })
       .then((data) => {
         if (!controller.signal.aborted) setSource(data)
       })
@@ -70,14 +96,14 @@ export function CodePreview({ target, onEvidence, reveal }: Props) {
         if (!controller.signal.aborted) setError(e.message)
       })
     return () => controller.abort()
-  }, [url])
+  }, [url, projectRequest, jump])
   useEffect(() => {
-    if (!file || history.length || notFound) {
+    if (!file || history.length) {
       onEvidence?.()
       return
     }
-    onEvidence?.({ path: file.path, line: focus, warning })
-  }, [file, focus, warning, onEvidence, history.length, notFound])
+    onEvidence?.({ key, path: file.path, line: focus, warning, notFound: notFound && !partial })
+  }, [key, file, focus, warning, onEvidence, history.length, notFound, partial])
   useEffect(() => {
     const view = area.current
     if (!view) return
@@ -90,14 +116,7 @@ export function CodePreview({ target, onEvidence, reveal }: Props) {
     <div className="source-browser">
       <div className="source-head row wrap">
         {!!history.length && (
-          <button
-            className="icon-button"
-            title="返回上层"
-            onClick={() => {
-              setHistory(history.slice(0, -1))
-              setLine(undefined)
-            }}
-          >
+          <button className="icon-button" title="返回上层" onClick={() => setHistory(history.slice(0, -1))}>
             <ArrowUp size={15} />
           </button>
         )}
@@ -127,7 +146,15 @@ export function CodePreview({ target, onEvidence, reveal }: Props) {
       )}
       {file && (
         <>
-          {notFound && <div className="notice">未命中目标原文或符号，请核对源码。</div>}
+          {notFound && (
+            <div className="notice">
+              {partial
+                ? '已读取部分未命中，尚未校验全文'
+                : errorCase
+                  ? '未在当前文件中找到该报错原文'
+                  : '未命中目标原文或符号，请核对源码。'}
+            </div>
+          )}
           {warning && (
             <div className="notice impact">
               <div>
@@ -135,7 +162,7 @@ export function CodePreview({ target, onEvidence, reveal }: Props) {
               </div>
               <div className="row wrap">
                 {lines.map((n) => (
-                  <button key={n} aria-pressed={focus === n} onClick={() => setLine(n)}>
+                  <button key={n} aria-pressed={focus === n} onClick={() => onLine(n)}>
                     L{n}
                   </button>
                 ))}
@@ -151,7 +178,8 @@ export function CodePreview({ target, onEvidence, reveal }: Props) {
             </div>
           )}
           <div className="source-meta">
-            {file.language}　第 {start}–{file.end_line ?? file.line_count} 行 / 共 {file.line_count} 行
+            {file.language}　{end < start ? '空文件' : `第 ${start}–${end} 行`}
+            {partial || file.line_count == null ? '（仅显示已读取范围）' : ` / 共 ${file.line_count} 行`}
           </div>
           <div className="code-window" ref={area} tabIndex={0} aria-label="只读源码">
             {file.content.split('\n').map((text, i) => (

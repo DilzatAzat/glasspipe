@@ -8,7 +8,7 @@ import { GlobalSearch } from './GlobalSearch'
 import { NodeInspector } from './NodeInspector'
 import { hierarchy } from './hierarchy'
 import type { PipelineBoard, SearchHit, SnapshotPayload } from './pipeline'
-import { useBoards, type BoardActions } from './useBoards'
+import { switchedMessage, useBoards, type BoardActions } from './useBoards'
 
 interface Selection {
   board?: string
@@ -124,6 +124,14 @@ function ProjectWorkspace({ snapshot, actions }: { snapshot: SnapshotPayload; ac
         search={openSearch}
         toggle={() => setOutline(!outline)}
       />
+      {actions.projectChanged && (
+        <div className="notice row" role="alert">
+          {switchedMessage}
+          <button className="link ml-auto" onClick={actions.dismissChange}>
+            知道了
+          </button>
+        </div>
+      )}
       <div className="shell-grid" data-outline={outline}>
         {outline && (
           <OutlineSidebar
@@ -151,13 +159,20 @@ function ProjectWorkspace({ snapshot, actions }: { snapshot: SnapshotPayload; ac
               hit={selection.hit}
             />
           ) : selection.hit?.anchor && !board ? (
-            <DiscoveryDetail hit={selection.hit} snapshot={snapshot} />
+            <DiscoveryDetail projectRequest={actions.projectRequest} hit={selection.hit} snapshot={snapshot} />
           ) : (
             <Overview snapshot={snapshot} board={board} goSearch={openSearch} discover={discover} />
           )}
         </aside>
       </div>
-      {search && <GlobalSearch graph={graph} close={() => setSearch(false)} choose={choose} />}
+      {search && (
+        <GlobalSearch
+          projectRequest={actions.projectRequest}
+          graph={graph}
+          close={() => setSearch(false)}
+          choose={choose}
+        />
+      )}
     </div>
   )
 }

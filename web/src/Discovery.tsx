@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { CodePreview, CopyButton } from './CodePreview'
+import type { BoardActions } from './useBoards'
 import { location } from './anchors'
 import type { SearchHit, SnapshotPayload } from './pipeline'
 
@@ -78,7 +79,12 @@ export function Discovery({
             className="discovery-item"
             aria-pressed={selected?.snippet === e.label}
             onClick={() =>
-              choose({ kind: 'discovered_entry', snippet: e.label, matched_field: 'cold_start', anchor: e.anchor })
+              choose({
+                kind: 'discovered_entry',
+                snippet: e.label,
+                matched_field: 'cold_start',
+                anchor: e.anchor,
+              })
             }
           >
             <small>
@@ -116,7 +122,15 @@ export function Discovery({
   )
 }
 
-export function DiscoveryDetail({ hit, snapshot }: { hit: SearchHit; snapshot: SnapshotPayload }) {
+export function DiscoveryDetail({
+  hit,
+  snapshot,
+  projectRequest,
+}: {
+  hit: SearchHit
+  snapshot: SnapshotPayload
+  projectRequest: BoardActions['projectRequest']
+}) {
   const [target, setTarget] = useState(hit.anchor)
   if (!target || snapshot.is_demo) return null
   const literal = snapshot.cold_start?.error_literals.find(
@@ -139,7 +153,13 @@ export function DiscoveryDetail({ hit, snapshot }: { hit: SearchHit; snapshot: S
             {location(o.path, o.line)}
           </button>
         ))}
-        <CodePreview key={location(target.path, target.line)} target={{ ...target, focus_line: target.line }} />
+        <CodePreview
+          projectRequest={projectRequest}
+          key={location(target.path, target.line)}
+          target={target}
+          explicitLine={target.line}
+          onLine={(line) => setTarget({ ...target, line })}
+        />
       </section>
       <section>
         <CopyButton label="复制 AI 梳理此入口指令" text={prompt} />
