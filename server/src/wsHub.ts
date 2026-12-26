@@ -1,31 +1,22 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { BoardStore, MutationResult } from './store.js';
 import type { NoteEvent } from './notes.js';
+import type { ProjectContext, ProjectManager } from './projects.js';
+import type { MutationResult } from './store.js';
 import type { MutatingTool } from './tools.js';
 import type { LiveActivity } from './types.js';
-
-/** Source of the runtime activity overlay; omitted when the watcher is off. */
-export interface ActivitySource {
-  current(): LiveActivity | null;
-  /** Re-match the cached scan against the given boards and return the result. */
-  rematch(boards: MutationResult<unknown>['boards']): LiveActivity | null;
-}
 
 const HEARTBEAT_MS = 30_000;
 
 type TrackedSocket = WebSocket & { isAlive?: boolean };
 
-/** WebSocket fan-out for board snapshots and updates (docs/CONTRACT.md §5). */
+/** WebSocket fan-out for snapshots and updates of the active project (docs/CONTRACT.md §5.2). */
 export class WsHub {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   private readonly heartbeat: NodeJS.Timeout;
 
-  constructor(
-    private readonly store: BoardStore,
-    private readonly activity: ActivitySource | null = null,
-  ) {
+  constructor(private readonly manager: ProjectManager) {
     this.wss.on('connection', (ws: TrackedSocket) => this.onConnection(ws));
     // Drop peers that stop answering protocol-level pings (sleeping laptops, dead tabs).
     this.heartbeat = setInterval(() => {
@@ -49,24 +40,38 @@ export class WsHub {
     this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit('connection', ws, req));
   }
 
-  broadcast(event: MutatingTool | NoteEvent, result: MutationResult<unknown>): void {
+  /** Full state of the active project (project switch, rescan). */
+  broadcastSnapshot(): void {
+    this.sendAll({ type: 'snapshot', ...this.manager.snapshot(), timestamp: new Date().toISOString() });
+  }
+
+  broadcast(event: MutatingTool | NoteEvent, ctx: ProjectContext, result: MutationResult<unknown>): void {
+    // A write that lands after the user switched projects must not reach the new project's view.
+    if (ctx !== this.manager.active()) return;
     this.sendAll({
       type: 'board_updated',
-      project_name: result.project_name,
+      project_id: ctx.id,
+      project_name: ctx.name,
       board_id: result.board_id,
       board: result.board,
       boards: result.boards,
       event,
-      live_activity: this.activity?.rematch(result.boards) ?? null,
+      head_commit: ctx.freshness.head_commit,
+      node_freshness: ctx.freshness.node_freshness,
+      live_activity: ctx.watcher?.rematch(result.boards) ?? null,
       timestamp: new Date().toISOString(),
     });
   }
 
-  broadcastActivity(activity: LiveActivity): void {
+  broadcastActivity(ctx: ProjectContext, activity: LiveActivity): void {
+    if (ctx !== this.manager.active()) return;
     this.sendAll({
       type: 'activity_updated',
-      project_name: this.store.projectName,
+      project_id: ctx.id,
+      project_name: ctx.name,
       activity,
+      head_commit: ctx.freshness.head_commit,
+      node_freshness: ctx.freshness.node_freshness,
       timestamp: new Date().toISOString(),
     });
   }
@@ -94,13 +99,7 @@ export class WsHub {
         send(ws, { type: 'pong', timestamp: new Date().toISOString() });
       }
     });
-    send(ws, {
-      type: 'snapshot',
-      project_name: this.store.projectName,
-      boards: this.store.snapshot().boards,
-      live_activity: this.activity?.current() ?? null,
-      timestamp: new Date().toISOString(),
-    });
+    send(ws, { type: 'snapshot', ...this.manager.snapshot(), timestamp: new Date().toISOString() });
   }
 
   private sendAll(message: object): void {

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { StoreError, type BoardStore, type MutationResult } from './store.js';
+import { StoreError, type MutationResult } from './store.js';
+import type { ProjectContext, ProjectManager } from './projects.js';
 import type { HumanNote, PipelineBoard, PipelineNode } from './types.js';
 
 /**
@@ -9,7 +10,7 @@ import type { HumanNote, PipelineBoard, PipelineNode } from './types.js';
 
 export const NOTE_MAX_CHARS = 2000;
 
-export type NoteEvent = 'add_note' | 'update_note' | 'delete_note';
+export type NoteEvent = 'add_note' | 'update_note' | 'delete_note' | 'verify_node';
 
 /** StoreError with the HTTP status the REST layer should return. */
 export class NoteError extends StoreError {
@@ -68,9 +69,22 @@ export function validateNotePatch(body: unknown): NotePatch {
 
 export class NotesService {
   constructor(
-    private readonly store: BoardStore,
-    private readonly broadcast: (event: NoteEvent, result: MutationResult<unknown>) => void,
+    private readonly manager: ProjectManager,
+    private readonly broadcast: (event: NoteEvent, ctx: ProjectContext, result: MutationResult<unknown>) => void,
   ) {}
+
+  /**
+   * Stamps verified_at_commit = HEAD on a node (docs/CONTRACT.md §3.1) and returns the
+   * node with its recomputed freshness.
+   */
+  async verify(boardId: string, nodeId: string, head: string | null): Promise<MutationResult<PipelineNode>> {
+    return this.write('verify_node', boardId, (boards, now) => {
+      const node = findNode(boards, boardId, nodeId);
+      node.verified_at_commit = head;
+      node.updated_at = now;
+      return node;
+    });
+  }
 
   async add(boardId: string, nodeId: string, text: string): Promise<MutationResult<HumanNote>> {
     return this.write('add_note', boardId, (boards, now) => {
@@ -108,8 +122,10 @@ export class NotesService {
     boardId: string,
     mutator: (boards: Record<string, PipelineBoard>, now: string) => T,
   ): Promise<MutationResult<T>> {
-    const result = await this.store.mutate(boardId, mutator);
-    this.broadcast(event, result);
+    const ctx = this.manager.writableActive();
+    const result = await ctx.store.mutate(boardId, mutator);
+    await this.manager.refreshFreshness(ctx);
+    this.broadcast(event, ctx, result);
     return result;
   }
 }

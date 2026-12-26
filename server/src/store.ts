@@ -4,11 +4,11 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Mutex } from './mutex.js';
-import { createSeedBoards } from './seed.js';
+import { normalizeBoards } from './anchors.js';
 import type { BoardsStore, PipelineBoard } from './types.js';
 
 // server/src/store.ts and server/dist/store.js both sit two levels below the repo root.
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export interface StoreTarget {
   dataFile: string;
@@ -59,6 +59,18 @@ function assertDirectory(dir: string): void {
 /** Error whose message is safe to show to the MCP caller. */
 export class StoreError extends Error {}
 
+/** Write attempted on the read-only demo project. */
+export class ReadOnlyError extends StoreError {
+  constructor() {
+    super('Demo project is read-only');
+  }
+}
+
+export interface StoreOptions {
+  /** Boards to start from instead of the file (demo project); also makes the store read-only. */
+  memoryBoards?: Record<string, PipelineBoard>;
+}
+
 export interface MutationResult<T> {
   project_name: string;
   board_id: string;
@@ -78,32 +90,35 @@ export class BoardStore {
   private readonly lock = new Mutex();
   readonly filePath: string;
   readonly projectDir: string | null;
+  readonly readOnly: boolean;
 
-  constructor(private readonly target: StoreTarget) {
+  constructor(
+    private readonly target: StoreTarget,
+    private readonly options: StoreOptions = {},
+  ) {
     this.filePath = target.dataFile;
     this.projectDir = target.projectDir;
+    this.readOnly = !!options.memoryBoards;
   }
 
   /**
-   * Loads the file, or seeds it on first boot. project_name comes from the target
-   * directory when known, else from the file, else from the file's folder name.
+   * Loads boards from the file. A missing file means an empty project (no seed data is
+   * ever written into a real project); the file is created on the first write.
    */
   async init(): Promise<void> {
     await this.lock.run(async () => {
+      if (this.options.memoryBoards) {
+        this.state = {
+          version: 1,
+          project_name: this.target.projectName ?? '',
+          boards: normalizeBoards(structuredClone(this.options.memoryBoards)),
+        };
+        return;
+      }
       const loaded = await this.readFromDisk();
       const projectName =
         this.target.projectName ?? loaded?.project_name ?? path.basename(path.dirname(this.filePath));
-      if (loaded) {
-        this.state = { version: 1, project_name: projectName, boards: loaded.boards };
-        return;
-      }
-      const seeded: BoardsStore = {
-        version: 1,
-        project_name: projectName,
-        boards: createSeedBoards(new Date().toISOString()),
-      };
-      await this.writeToDisk(seeded);
-      this.state = seeded;
+      this.state = { version: 1, project_name: projectName, boards: normalizeBoards(loaded?.boards ?? {}) };
     });
   }
 
@@ -134,10 +149,13 @@ export class BoardStore {
     boardId: string,
     mutator: (boards: Record<string, PipelineBoard>, now: string) => T,
   ): Promise<MutationResult<T>> {
+    if (this.readOnly) throw new ReadOnlyError();
     return this.lock.run(async () => {
       const draft = structuredClone(this.state);
       const now = new Date().toISOString();
       const value = mutator(draft.boards, now);
+      const touched = draft.boards[boardId];
+      if (touched) normalizeBoards({ [boardId]: touched });
       const board = draft.boards[boardId];
       if (!board) throw new StoreError(`Board "${boardId}" does not exist after mutation`);
       board.updated_at = now;
@@ -177,7 +195,7 @@ export class BoardStore {
       // Keep the unreadable file for manual recovery instead of overwriting it.
       const backup = `${this.filePath}.corrupt-${Date.now()}`;
       await rename(this.filePath, backup);
-      console.warn(`[store] ${this.filePath} is invalid (${(err as Error).message}); moved to ${backup} and reseeding`);
+      console.warn(`[store] ${this.filePath} is invalid (${(err as Error).message}); moved to ${backup}, starting empty`);
       return null;
     }
   }

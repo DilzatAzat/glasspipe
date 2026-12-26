@@ -18,6 +18,8 @@ export interface McpHttpOptions {
   createServer: () => McpServer;
   /** Host header values accepted by DNS-rebinding protection. Empty disables the check. */
   allowedHosts: string[];
+  /** Computed per request instead of allowedHosts, e.g. when the port is only known after listen. */
+  allowedHostsFn?: () => string[];
 }
 
 /**
@@ -115,7 +117,7 @@ export class McpHttpHandler {
   }
 
   private rebindingOptions() {
-    const hosts = this.opts.allowedHosts;
+    const hosts = this.opts.allowedHostsFn ? this.opts.allowedHostsFn() : this.opts.allowedHosts;
     return hosts.length > 0 ? { enableDnsRebindingProtection: true, allowedHosts: hosts } : {};
   }
 

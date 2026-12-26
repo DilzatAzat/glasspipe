@@ -1,11 +1,12 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { FileAccessError, ProjectFiles } from './files.js';
+import { FileAccessError, type ReadOptions } from './files.js';
 import { McpHttpHandler, readJsonBody } from './mcpHttp.js';
 import { NoteError, NotesService, validateNotePatch, validateNoteText } from './notes.js';
-import { BoardStore, resolveTarget } from './store.js';
+import { readGitState } from './freshness.js';
+import { optionsFromEnv, ProjectError, ProjectManager } from './projects.js';
+import { DEFAULT_LIMIT, search } from './search.js';
+import { ReadOnlyError, StoreError } from './store.js';
 import { createMcpServer } from './tools.js';
-import type { LiveActivity } from './types.js';
-import { ActivityWatcher } from './watcher.js';
 import { WsHub } from './wsHub.js';
 
 const PORT = parsePort(process.env.PORT, 3100);
@@ -21,25 +22,41 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Max-Age': '86400',
 };
 
-async function main(): Promise<void> {
-  const store = new BoardStore(resolveTarget());
-  await store.init();
+/** Error carrying an HTTP status; every route maps known errors through this. */
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
-  // The callback closes over `hub`, which is declared next; it only fires after
-  // watcher.start(), which runs once the server is listening.
-  const watcher = createWatcher(store, (activity) => hub.broadcastActivity(activity));
-  const hub = new WsHub(store, watcher);
-  const notes = new NotesService(store, (event, result) => hub.broadcast(event, result));
-  const files = store.projectDir ? new ProjectFiles(store.projectDir) : null;
+async function main(): Promise<void> {
+  // The callbacks close over `hub`, which is created right after; they only fire once the
+  // manager is initialized and the server is listening.
+  const manager = new ProjectManager(optionsFromEnv(), {
+    onSnapshot: () => hub.broadcastSnapshot(),
+    onActivity: (ctx, activity) => hub.broadcastActivity(ctx, activity),
+  });
+  const hub = new WsHub(manager);
+  await manager.init();
+  await manager.loadSummaries();
+
+  const notes = new NotesService(manager, (event, ctx, result) => hub.broadcast(event, ctx, result));
+  let port = PORT;
   const mcp = new McpHttpHandler({
-    createServer: () => createMcpServer(store, (event, result) => hub.broadcast(event, result)),
-    // DNS-rebinding protection only makes sense while bound to loopback.
-    allowedHosts: LOOPBACK.has(HOST) ? ['localhost', '127.0.0.1', '[::1]'].map((h) => `${h}:${PORT}`) : [],
+    createServer: () => createMcpServer(manager, (event, ctx, result) => hub.broadcast(event, ctx, result)),
+    // DNS-rebinding protection only makes sense while bound to loopback. PORT=0 resolves after listen.
+    allowedHosts: LOOPBACK.has(HOST) ? ['localhost', '127.0.0.1', '[::1]'].map((h) => `${h}:${port}`) : [],
+    allowedHostsFn: LOOPBACK.has(HOST) ? () => ['localhost', '127.0.0.1', '[::1]'].map((h) => `${h}:${port}`) : undefined,
   });
 
   const server = createServer((req, res) => {
     for (const [k, v] of Object.entries(CORS_HEADERS)) res.setHeader(k, v);
     route(req, res).catch((err) => {
+      const status = errorStatus(err);
+      if (status) return sendJson(res, status, { error: (err as Error).message });
       console.error('[http] unhandled error', err);
       if (!res.headersSent) sendJson(res, 500, { error: 'Internal server error' });
       else res.end();
@@ -47,43 +64,65 @@ async function main(): Promise<void> {
   });
 
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const { pathname } = new URL(req.url ?? '/', 'http://localhost');
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const { pathname, searchParams } = url;
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204).end();
       return;
     }
     if (pathname === '/mcp') return mcp.handle(req, res);
+
+    const ctx = manager.active();
     if (pathname === '/health' && req.method === 'GET') {
       return sendJson(res, 200, {
         ok: true,
-        project_name: store.projectName,
-        project_dir: store.projectDir,
-        boards: store.boardIds(),
+        project_id: ctx.id,
+        project_name: ctx.name,
+        project_dir: ctx.dir,
+        is_demo: ctx.isDemo,
+        boards: ctx.store.boardIds(),
       });
     }
-    if (pathname === '/api/boards' && req.method === 'GET') {
-      const { version, boards } = store.snapshot();
-      return sendJson(res, 200, {
-        version,
-        project_name: store.projectName,
-        project_dir: store.projectDir,
-        boards,
-        live_activity: watcher?.current() ?? null,
-      });
-    }
+    if (pathname === '/api/boards' && req.method === 'GET') return sendJson(res, 200, manager.snapshot());
     if (pathname === '/api/activity' && req.method === 'GET') {
-      return sendJson(res, 200, { activity: watcher?.current() ?? null });
+      return sendJson(res, 200, { activity: ctx.watcher?.current() ?? null });
+    }
+    if (pathname === '/api/projects' && req.method === 'GET') {
+      return sendJson(res, 200, { active_project_id: ctx.id, projects: manager.projects() });
+    }
+    if (pathname === '/api/projects/active' && req.method === 'POST') {
+      const body = await readBody(req);
+      const project_id = typeof body.project_id === 'string' && body.project_id ? body.project_id : undefined;
+      const project_dir = typeof body.project_dir === 'string' && body.project_dir ? body.project_dir : undefined;
+      if (!project_id && !project_dir) throw new HttpError(400, 'Pass project_id or project_dir');
+      return sendJson(res, 200, await manager.activate({ project_id, project_dir }));
+    }
+    if (pathname === '/api/projects/rescan' && req.method === 'POST') {
+      return sendJson(res, 200, await manager.rescan());
+    }
+    if (pathname === '/api/search' && req.method === 'GET') {
+      const q = searchParams.get('q') ?? '';
+      const limit = Number(searchParams.get('limit') ?? DEFAULT_LIMIT);
+      return sendJson(res, 200, { query: q, hits: search(q, ctx.store.boardsView(), ctx.coldStart, limit) });
     }
     if (pathname === '/api/file' && req.method === 'GET') {
-      if (!files) return sendJson(res, 404, { error: 'No project directory configured' });
-      const requested = new URL(req.url ?? '/', 'http://localhost').searchParams.get('path') ?? '';
-      try {
-        return sendJson(res, 200, await files.read(requested));
-      } catch (err) {
-        if (err instanceof FileAccessError) return sendJson(res, err.status, { error: err.message });
-        throw err;
+      if (ctx.isDemo) throw new HttpError(404, 'Demo project has no local repository');
+      if (!ctx.files) throw new HttpError(404, 'No project directory configured');
+      return sendJson(res, 200, await ctx.files.read(searchParams.get('path') ?? '', readOptions(searchParams)));
+    }
+    const verify = /^\/api\/boards\/([^/]+)\/nodes\/([^/]+)\/verify\/?$/.exec(pathname);
+    if (verify) {
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST, OPTIONS');
+        throw new HttpError(405, `Method ${req.method} not allowed`);
       }
+      const [boardId, nodeId] = [decode(verify[1]), decode(verify[2])];
+      const writable = manager.writableActive();
+      const head = writable.dir ? (await readGitState(writable.dir, [])).head : null;
+      const { value: node, board } = await notes.verify(boardId, nodeId, head);
+      const freshness = writable.freshness.node_freshness[`${boardId}:${nodeId}`] ?? null;
+      return sendJson(res, 200, { node, board, freshness });
     }
     const noteRoute = matchNoteRoute(pathname);
     if (noteRoute) return handleNotes(req, res, noteRoute);
@@ -91,27 +130,22 @@ async function main(): Promise<void> {
   }
 
   async function handleNotes(req: IncomingMessage, res: ServerResponse, r: NoteRoute): Promise<void> {
-    try {
-      if (r.noteId === undefined && req.method === 'POST') {
-        const body = await readBody(req);
-        const { value: note, board } = await notes.add(r.boardId, r.nodeId, validateNoteText(body.text));
-        return sendJson(res, 201, { note, board });
-      }
-      if (r.noteId !== undefined && req.method === 'PATCH') {
-        const patch = validateNotePatch(await readBody(req));
-        const { value: note, board } = await notes.update(r.boardId, r.nodeId, r.noteId, patch);
-        return sendJson(res, 200, { note, board });
-      }
-      if (r.noteId !== undefined && req.method === 'DELETE') {
-        const { board } = await notes.remove(r.boardId, r.nodeId, r.noteId);
-        return sendJson(res, 200, { deleted: true, board });
-      }
-      res.setHeader('Allow', r.noteId === undefined ? 'POST, OPTIONS' : 'PATCH, DELETE, OPTIONS');
-      return sendJson(res, 405, { error: `Method ${req.method} not allowed` });
-    } catch (err) {
-      if (err instanceof NoteError) return sendJson(res, err.status, { error: err.message });
-      throw err;
+    if (r.noteId === undefined && req.method === 'POST') {
+      const body = await readBody(req);
+      const { value: note, board } = await notes.add(r.boardId, r.nodeId, validateNoteText(body.text));
+      return sendJson(res, 201, { note, board });
     }
+    if (r.noteId !== undefined && req.method === 'PATCH') {
+      const patch = validateNotePatch(await readBody(req));
+      const { value: note, board } = await notes.update(r.boardId, r.nodeId, r.noteId, patch);
+      return sendJson(res, 200, { note, board });
+    }
+    if (r.noteId !== undefined && req.method === 'DELETE') {
+      const { board } = await notes.remove(r.boardId, r.nodeId, r.noteId);
+      return sendJson(res, 200, { deleted: true, board });
+    }
+    res.setHeader('Allow', r.noteId === undefined ? 'POST, OPTIONS' : 'PATCH, DELETE, OPTIONS');
+    return sendJson(res, 405, { error: `Method ${req.method} not allowed` });
   }
 
   server.on('upgrade', (req, socket, head) => {
@@ -133,21 +167,19 @@ async function main(): Promise<void> {
   });
 
   server.listen(PORT, HOST, () => {
+    const address = server.address();
+    if (address && typeof address === 'object') port = address.port;
     const shown = LOOPBACK.has(HOST) ? 'localhost' : HOST;
-    console.log(`[server] project   : ${store.projectName}${store.projectDir ? ` (${store.projectDir})` : ''}`);
-    console.log(`[server] data file : ${store.filePath}`);
-    console.log(`[server] REST      : http://${shown}:${PORT}/api/boards`);
-    console.log(`[server] MCP       : http://${shown}:${PORT}/mcp`);
-    console.log(`[server] WebSocket : ws://${shown}:${PORT}/ws`);
-    console.log(
-      watcher
-        ? `[server] watcher   : polling ${store.projectDir} every ${watcher.intervalMs} ms`
-        : `[server] watcher   : off${process.env.PIPELINE_WATCH === '0' ? ' (PIPELINE_WATCH=0)' : ' (no project_dir)'}`,
-    );
-    if (watcher) {
-      // Start only after binding so a port clash exits before any git/ps child is spawned.
-      watcher.start();
-    }
+    const ctx = manager.active();
+    console.log(`[server] project   : ${ctx.name}${ctx.dir ? ` (${ctx.dir})` : ''}`);
+    console.log(`[server] data file : ${ctx.store.filePath || '(memory)'}`);
+    console.log(`[server] projects  : ${manager.projects().map((p) => p.project_id).join(', ')}`);
+    console.log(`[server] REST      : http://${shown}:${port}/api/boards`);
+    console.log(`[server] MCP       : http://${shown}:${port}/mcp`);
+    console.log(`[server] WebSocket : ws://${shown}:${port}/ws`);
+    console.log(`[server] watcher   : ${ctx.watcher ? `polling every ${ctx.watcher.intervalMs} ms` : 'off'}`);
+    // Start only after binding so a port clash exits before any git/ps child is spawned.
+    manager.start();
   });
 
   let shuttingDown = false;
@@ -159,30 +191,42 @@ async function main(): Promise<void> {
     force.unref();
     server.close();
     server.closeAllConnections();
-    await Promise.allSettled([watcher?.stop(), hub.close(), mcp.closeAll(), store.flush()]);
+    await Promise.allSettled([manager.stop(), hub.close(), mcp.closeAll()]);
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
-/** Watcher runs when there is a project directory and PIPELINE_WATCH is not "0". */
-function createWatcher(store: BoardStore, onChange: (activity: LiveActivity) => void): ActivityWatcher | null {
-  if (!store.projectDir || process.env.PIPELINE_WATCH === '0') return null;
-  return new ActivityWatcher({
-    projectDir: store.projectDir,
-    projectName: () => store.projectName,
-    intervalMs: parseInterval(process.env.PIPELINE_WATCH_INTERVAL_MS, 3000),
-    getBoards: () => store.boardsView(),
-    onChange,
-  });
+function errorStatus(err: unknown): number | null {
+  if (err instanceof HttpError) return err.status;
+  if (err instanceof FileAccessError) return err.status;
+  if (err instanceof ProjectError) return err.status;
+  if (err instanceof ReadOnlyError) return 403;
+  if (err instanceof NoteError) return err.status;
+  if (err instanceof StoreError) return 400;
+  return null;
 }
 
-function parseInterval(raw: string | undefined, fallback: number): number {
-  if (!raw) return fallback;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 250) throw new Error(`Invalid PIPELINE_WATCH_INTERVAL_MS: ${raw} (min 250)`);
-  return Math.floor(n);
+function readOptions(params: URLSearchParams): ReadOptions {
+  const opts: ReadOptions = {};
+  const around = params.get('around_line');
+  const context = params.get('context');
+  const text = params.get('text');
+  const symbol = params.get('symbol');
+  if (around && /^\d+$/.test(around)) opts.around_line = Number(around);
+  if (context && /^\d+$/.test(context)) opts.context = Number(context);
+  if (text) opts.text = text;
+  if (symbol) opts.symbol = symbol;
+  return opts;
+}
+
+function decode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    throw new HttpError(400, 'Malformed URL encoding');
+  }
 }
 
 interface NoteRoute {
@@ -208,13 +252,14 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
   try {
     body = await readJsonBody(req);
   } catch {
-    throw new NoteError(400, 'Body must be valid JSON');
+    throw new HttpError(400, 'Body must be valid JSON');
   }
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new NoteError(400, 'Body must be a JSON object');
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new HttpError(400, 'Body must be a JSON object');
   return body as Record<string, unknown>;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
 }
@@ -222,7 +267,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 function parsePort(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
   const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error(`Invalid PORT: ${raw}`);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) throw new Error(`Invalid PORT: ${raw}`);
   return n;
 }
 
