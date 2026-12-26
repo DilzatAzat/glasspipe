@@ -1,21 +1,17 @@
-import { useEffect, useState } from 'react'
-import { ArrowUp, Check, ChevronRight, Copy, FileCode2, Folder, X } from 'lucide-react'
-import type { PipelineNode } from './pipeline'
-import { api } from './useBoards'
+import { useEffect, useRef, useState } from 'react'
+import { ArrowUp, Check, Copy, Folder, TriangleAlert } from 'lucide-react'
+import type { FileReadResponse } from './pipeline'
+import { location, occurrences, type Evidence, type Target } from './anchors'
+import { requestJSON } from './useBoards'
 
 type Entry = { name: string; path: string; kind: 'directory' | 'file'; size?: number }
-type Source = { path: string; abs_path: string } & (
-  | { kind: 'directory'; entries: Entry[] }
-  | { kind: 'file'; content: string; language: string; line_count: number; truncated: boolean }
-)
+type Source = FileReadResponse | { kind: 'directory'; path: string; entries: Entry[] }
 
-export function sourcePaths(node: PipelineNode) {
-  const paths = [...(node.module_path || '').split(/[+,]/), ...(node.detail.files_changed ?? [])]
-  return [...new Set(paths.map(path => path.trim()).filter(Boolean))]
-}
-
-export function CopyButton({ label, text }: { label: string; text: string }) {
+export function CopyButton({ label, text, disabled }: { label: string; text: string; disabled?: boolean }) {
   const [feedback, setFeedback] = useState('')
+  useEffect(() => {
+    setFeedback('')
+  }, [text])
   useEffect(() => {
     if (!feedback) return
     const timer = window.setTimeout(() => setFeedback(''), 2400)
@@ -30,79 +26,143 @@ export function CopyButton({ label, text }: { label: string; text: string }) {
     }
   }
   return (
-    <button type="button" className="copy-button" onClick={copy} aria-live="polite">
-      {feedback === '已复制' ? <Check size={15} /> : <Copy size={15} />}{feedback || label}
+    <button type="button" className="copy-button btn" disabled={disabled} onClick={copy} aria-live="polite">
+      {feedback === '已复制' ? <Check size={15} /> : <Copy size={15} />}
+      {feedback || label}
     </button>
   )
 }
 
-export function CodePreview({ paths, onPreview }: { paths: string[]; onPreview: (path: string) => void }) {
+interface Props {
+  target: Target
+  onEvidence?: (data?: Evidence) => void
+  reveal?: boolean
+}
+
+export function CodePreview({ target, onEvidence, reveal }: Props) {
   const [history, setHistory] = useState<string[]>([])
   const [source, setSource] = useState<Source>()
   const [error, setError] = useState('')
-  const path = history.at(-1)
+  const [line, setLine] = useState(target.focus_line)
+  const area = useRef<HTMLDivElement>(null)
+  const path = history.at(-1) ?? target.path
+  const query = new URLSearchParams({ path })
+  if (line) query.set('around_line', String(line))
+  if (!history.length) {
+    if (target.text) query.set('text', target.text)
+    if (target.symbol) query.set('symbol', target.symbol)
+  }
+  const url = `/api/file?${query}`
+  const file = source?.kind === 'file' ? source : undefined
+  const { lines, warning } = occurrences(history.length ? { path } : target, file)
+  const focus = file?.focus_line
+  const start = file?.start_line ?? 1
+  const notFound = !history.length && !!file && !!(target.text || target.symbol) && !lines.length && !focus
   useEffect(() => {
-    setSource(undefined)
-    setError('')
-    onPreview('')
-    if (!path) return
     const controller = new AbortController()
-    async function read(path: string) {
-      try {
-        const response = await fetch(`${api}/api/file?${new URLSearchParams({ path })}`, {
-          signal: controller.signal, cache: 'no-store',
-        })
-        if (!response.ok) throw new Error(`无法读取此路径（${response.status}），请检查路径或访问权限。`)
-        const result: Source = await response.json()
-        if (controller.signal.aborted) return
-        setSource(result)
-        onPreview(result.path)
-      } catch (cause) {
-        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '源码读取失败')
-      }
-    }
-    void read(path)
+    setError('')
+    setSource(undefined)
+    requestJSON<Source>(url, { signal: controller.signal })
+      .then((data) => {
+        if (!controller.signal.aborted) setSource(data)
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(e.message)
+      })
     return () => controller.abort()
-  }, [path, onPreview])
-
+  }, [url])
+  useEffect(() => {
+    if (!file || history.length || notFound) {
+      onEvidence?.()
+      return
+    }
+    onEvidence?.({ path: file.path, line: focus, warning })
+  }, [file, focus, warning, onEvidence, history.length, notFound])
+  useEffect(() => {
+    const view = area.current
+    if (!view) return
+    const mark = view.querySelector<HTMLElement>('[data-focus=true]')
+    view.scrollTop = mark ? mark.offsetTop - (view.clientHeight - mark.offsetHeight) / 2 : 0
+    view.scrollLeft = 0
+    if (reveal) view.closest('section')?.scrollIntoView({ block: 'nearest' })
+  }, [file, reveal])
   return (
-    <section className="code-section" aria-label="源码定位">
-      <h3><FileCode2 size={17} />源码定位</h3>
-      {paths.length ? <div className="flex flex-wrap gap-2">
-        {paths.map(item => (
-          <button key={item} className="path-chip" aria-pressed={history[0] === item} onClick={() => setHistory([item])}>
-            <code>{item}</code><ChevronRight size={14} />
+    <div className="source-browser">
+      <div className="source-head row wrap">
+        {!!history.length && (
+          <button
+            className="icon-button"
+            title="返回上层"
+            onClick={() => {
+              setHistory(history.slice(0, -1))
+              setLine(undefined)
+            }}
+          >
+            <ArrowUp size={15} />
           </button>
-        ))}
-      </div> : <p>暂未关联源码路径</p>}
-      {path && (
-        <div className="source-browser" key={path}>
-          <div className="source-head flex flex-wrap items-center gap-1">
-            {history.length > 1 && <button className="icon-button" title="返回上层目录" onClick={() => setHistory(history.slice(0, -1))}><ArrowUp size={16} /></button>}
-            <code className="min-w-0 flex-1">{source?.path || path}</code>
-            <CopyButton label="复制路径" text={source?.path || path} />
-            <button className="icon-button" title="关闭源码" onClick={() => setHistory([])}><X size={15} /></button>
-          </div>
-          {error ? <p role="alert">{error}</p> : !source ? <p>读取中…</p> : source.kind === 'directory' ? (
-            <div className="source-entries">
-              {!source.entries.length && <p>目录为空</p>}
-              {source.entries.map(entry => (
-                <button key={entry.path} onClick={() => setHistory([...history, entry.path])}>
-                  {entry.kind === 'directory' ? <Folder size={16} /> : <FileCode2 size={16} />}
-                  {entry.name}<ChevronRight size={14} className="ml-auto" />
-                </button>
-              ))}
-            </div>
-          ) : (
-            <>
-              <p>{source.language} · {source.line_count} 行 · 只读 {source.truncated && <strong>内容已截断</strong>}</p>
-              <pre className="source-code" tabIndex={0}>{source.content.split(/\r?\n/).map((line, i, lines) => (
-                i === lines.length - 1 && !line ? null : <span key={i} data-line={i + 1}>{line}{'\n'}</span>
-              ))}</pre>
-            </>
-          )}
+        )}
+        <code>
+          {location(path, focus)}
+          {!history.length && target.symbol && <small> · {target.symbol}</small>}
+        </code>
+        {source && <CopyButton text={location(path, focus)} label={focus ? '复制 path:line' : '复制路径'} />}
+      </div>
+      {error ? (
+        <p className="notice danger" role="alert">
+          无法读取源码：{error}
+        </p>
+      ) : !source ? (
+        <p className="empty">读取源码…</p>
+      ) : null}
+      {source?.kind === 'directory' && (
+        <div className="directory">
+          {source.entries.map((e) => (
+            <button key={e.path} onClick={() => setHistory([...history, e.path])}>
+              {e.kind === 'directory' && <Folder size={14} />}
+              {e.name}
+            </button>
+          ))}
+          {!source.entries.length && '空目录'}
         </div>
       )}
-    </section>
+      {file && (
+        <>
+          {notFound && <div className="notice">未命中目标原文或符号，请核对源码。</div>}
+          {warning && (
+            <div className="notice impact">
+              <div>
+                <TriangleAlert size={14} /> 影响范围提醒：{warning}
+              </div>
+              <div className="row wrap">
+                {lines.map((n) => (
+                  <button key={n} aria-pressed={focus === n} onClick={() => setLine(n)}>
+                    L{n}
+                  </button>
+                ))}
+              </div>
+              {!!target.shared_nodes?.length && (
+                <details>
+                  <summary>共享此锚点的节点</summary>
+                  {target.shared_nodes.map((n) => (
+                    <p key={`${n.board_id}:${n.node_id}`}>{n.title}</p>
+                  ))}
+                </details>
+              )}
+            </div>
+          )}
+          <div className="source-meta">
+            {file.language}　第 {start}–{file.end_line ?? file.line_count} 行 / 共 {file.line_count} 行
+          </div>
+          <div className="code-window" ref={area} tabIndex={0} aria-label="只读源码">
+            {file.content.split('\n').map((text, i) => (
+              <div key={start + i} data-focus={focus === start + i}>
+                <span>{start + i}</span>
+                {text}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
   )
 }

@@ -1,119 +1,84 @@
-import { useEffect, useRef, useState } from 'react'
-import { ArrowUpRight, ChevronRight, Layers, ListTree, Network, Workflow } from 'lucide-react'
-import { kinds } from './NodeCard'
-import type { Hierarchy } from './hierarchy'
-import type { PipelineBoard, PipelineNode } from './pipeline'
+import { ChevronDown, ChevronRight, Layers, ScanSearch } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import type { PipelineBoard } from './pipeline'
+import type { Hierarchy, Navigate } from './hierarchy'
+import { kinds, Signals } from './NodeCard'
 
-interface OutlineProps {
+interface Props {
   graph: Hierarchy
   path: PipelineBoard[]
   selected?: string
-  navigate: (board: string, node?: string) => void
-  visible: boolean
+  navigate: Navigate
+  discover: () => void
 }
 
-interface Row {
-  board: PipelineBoard
-  node?: PipelineNode
-  depth: number
-  end?: boolean
-}
-
-function Signal({ value }: { value: ReturnType<Hierarchy['signal']> }) {
-  if (!value) return null
-  return <span className="lamp signal shrink-0" data-signal={value.type} title={value.label} aria-label={value.label} />
-}
-
-export function OutlineSidebar({ graph, path, selected, navigate, visible }: OutlineProps) {
-  const [expanded, setExpanded] = useState(new Map<string, boolean>())
-  const current = path.at(-1)
-  const pathKey = JSON.stringify(path.map(board => board.board_id))
-  const list = useRef<HTMLElement>(null)
-  // Preserve manual folds through snapshots and watcher ticks, revealing the
-  // current branch only when navigating to a different location.
+export function OutlineSidebar({ graph, path, selected, navigate, discover }: Props) {
+  const [folds, setFolds] = useState<Record<string, boolean>>({})
+  const active = path.at(-1)
+  const currentId = active?.board_id
   useEffect(() => {
-    const ids: string[] = JSON.parse(pathKey)
-    setExpanded(previous => {
-      const next = new Map(previous)
-      ids.forEach(id => next.set(id, true))
-      return next
-    })
-  }, [pathKey, selected])
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      list.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' })
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [pathKey, selected, visible])
-  if (!visible) return null
-
-  const rows = []
-  const stack: Row[] = graph.roots.map(board => ({ board, depth: 0 })).reverse()
-  const ancestors = new Set<PipelineBoard>()
-  // Walk visible branches only. Exit markers let shared boards appear under
-  // separate owners without following a back-link or recursing on the JS stack.
-  while (stack.length) {
-    const { board, node, depth, end } = stack.pop()!
-    if (end) {
-      ancestors.delete(board)
-      continue
-    }
-    const child = node && graph.children.get(node)
-    const branch = node ? child : board
-    const expandable = branch && !ancestors.has(branch)
-    const open = expandable && (expanded.get(branch.board_id) ?? depth === 0)
-    if (open) {
-      ancestors.add(branch)
-      stack.push({ board: branch, depth, end: true })
-      for (const extra of [...(graph.unowned.get(branch) ?? [])].reverse()) {
-        if (!ancestors.has(extra)) stack.push({ board: extra, depth: depth + 1 })
-      }
-      for (const item of [...branch.nodes].reverse()) stack.push({ board: branch, node: item, depth: depth + 1 })
-    }
-    const title = node?.title ?? board.title
-    const kind = node?.kind ?? 'module'
-    const Icon = node ? kinds[kind].icon : Layers
-    const BoardIcon = child?.view_mode === 'tree' ? Workflow : Network
-    const active = current === board && selected === node?.id
-    rows.push(
-      <div key={rows.length} className="outline-row flex items-center" data-root={!node} data-active={active}
-        style={{ paddingLeft: Math.min(6, depth) * 14 }}>
-        {expandable ? (
-          <button className="fold" aria-label={`${open ? '折叠' : '展开'}${title}`} aria-expanded={open}
-            onClick={() => setExpanded(new Map(expanded).set(branch.board_id, !open))}>
-            <ChevronRight size={14} />
+    // Re-open hidden ancestors after a search or a link from another board.
+    setFolds({})
+  }, [currentId])
+  function branch(b: PipelineBoard, ancestors: PipelineBoard[], id: string) {
+    const depth = ancestors.length
+    const expand = folds[id] ?? (!depth || path.includes(b))
+    const CurrentIcon = expand ? ChevronDown : ChevronRight
+    const toggle = () => setFolds((prev) => ({ ...prev, [id]: !expand }))
+    return (
+      <div key={id} className={depth ? 'nested' : 'root-board'}>
+        <div className="tree-row" data-selected={active === b && !selected}>
+          <button aria-label={expand ? '收起分组' : '展开分组'} onClick={toggle}>
+            <CurrentIcon size={14} />
           </button>
-        ) : <span className="fold" />}
-        <button className="outline-link flex min-w-0 flex-1 items-center gap-2" data-kind={kind}
-          aria-current={active ? 'location' : undefined} onClick={() => navigate(board.board_id, node?.id)} title={title}>
-          <Icon size={15} className="shrink-0" />
-          <span className="truncate">{title}</span>
-          <Signal value={graph.signal(node ?? board)} />
-          {!node && <span className="ml-auto tabular-nums text-xs text-slate-500">{board.nodes.length}</span>}
-        </button>
-        {expandable && child && (
-          <button className="outline-jump flex items-center" title={`进入${child.title}（${child.nodes.length} 个节点）`}
-            aria-label={`进入${child.title}`} onClick={() => navigate(child.board_id)}>
-            {child.nodes.length}<ArrowUpRight size={13} />
+          <button
+            title={b.title}
+            onClick={() => {
+              setFolds((prev) => ({ ...prev, [id]: true }))
+              navigate(b.board_id)
+            }}
+          >
+            {!depth && <Layers size={14} />}
+            <strong>{b.title}</strong>
+            <Signals items={graph.signals.get(b)} compact />
           </button>
-        )}
-      </div>,
+        </div>
+        {expand &&
+          b.nodes.map((node) => {
+            const child = graph.children.get(node)
+            const nested = child && !ancestors.includes(child) && child !== b
+            const childId = `${id}/${node.id}`
+            const Icon = kinds[node.kind ?? 'module'].icon
+            return (
+              <div key={node.id}>
+                <button
+                  className="tree-item"
+                  title={node.title}
+                  data-kind={node.kind ?? 'module'}
+                  data-selected={active === b && selected === node.id}
+                  onClick={() => navigate(b.board_id, node.id)}
+                >
+                  <Icon size={14} />
+                  <span>{node.title}</span>
+                  <Signals items={graph.signals.get(node)} compact />
+                </button>
+                {nested && branch(child, [...ancestors, b], childId)}
+              </div>
+            )
+          })}
+      </div>
     )
-    if (open && child) {
-      rows.push(
-        <button key={rows.length} className="outline-board flex items-center gap-2" title={child.title}
-          style={{ paddingLeft: Math.min(6, depth + 1) * 14 + 24 }} onClick={() => navigate(child.board_id)}
-          aria-current={current === child && !selected ? 'location' : undefined}>
-          <BoardIcon size={14} className="shrink-0" /><span className="truncate">{child.title}</span>
-          <Signal value={graph.signal(child)} />
-        </button>,
-      )
-    }
   }
   return (
-    <nav ref={list} className="outline-panel shrink-0 overflow-y-auto bg-white" aria-label="项目大纲" id="outline">
-      <h2 className="flex items-center gap-2"><ListTree size={16} />项目大纲</h2>
-      {rows}
-    </nav>
+    <aside className="project-outline" aria-label="项目大纲">
+      <h2>项目大纲</h2>
+      {graph.roots.map((root) => branch(root, [], root.board_id))}
+      {!graph.snapshot.is_demo && (
+        <button className="tree-item discover-nav" data-selected={!active} onClick={discover}>
+          <ScanSearch size={16} />
+          扫描发现
+        </button>
+      )}
+    </aside>
   )
 }

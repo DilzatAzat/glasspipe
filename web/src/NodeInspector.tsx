@@ -1,199 +1,224 @@
-import { useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUpRight, Bot, Clock3, FileCode2, GitBranch, Layers, MousePointerClick, TriangleAlert, Workflow } from 'lucide-react'
-import { Status, Agent } from './Status'
+import { useState } from 'react'
+import { ArrowLeft, ArrowRight, ChevronRight, FileCode2, GitFork, X } from 'lucide-react'
+import { CodePreview } from './CodePreview'
+import { errorIndex, invalid, location, targetFor, targets, targetKey, type Evidence } from './anchors'
+import { HandoffBox } from './HandoffBox'
 import { KindBadge } from './NodeCard'
-import { latestLive, touched, type Rollup } from './hierarchy'
-import { Commits, FileList } from './ActivityRadar'
-import type { NodeLiveActivity, PipelineBoard, PipelineNode } from './pipeline'
-import { LiveStream, Ticker } from './LiveStream'
-import { AiCommandBox, type CommandContext } from './AiCommandBox'
-import { CodePreview, sourcePaths } from './CodePreview'
+import { Ticker } from './LiveStream'
+import { latestEdit, type Hierarchy, type Navigate } from './hierarchy'
+import type { PipelineBoard, PipelineNode, SearchHit } from './pipeline'
+import type { BoardActions } from './useBoards'
+import { edgeNames } from './routes'
 
-function Items({ values }: { values?: string[] }) {
-  if (!values?.length) return '—'
-  return <ul>{values.map((value, i) => <li key={i}>{value}</li>)}</ul>
+interface Props {
+  graph: Hierarchy
+  board: PipelineBoard
+  node: PipelineNode
+  hit?: SearchHit
+  actions: BoardActions
+  navigate: Navigate
+  drafts: Map<string, string>
 }
-
-interface Navigation {
-  summary?: Rollup
-  navigate: (boardId: string, nodeId?: string) => void
-}
-
-function Descendants({ summary, navigate }: Navigation) {
-  if (!summary) return null
-  return (
-    <div className="descendants">
-      <h4>内部动态 · {summary.boardCount} 个画布 / {summary.nodeCount} 个节点</h4>
-      <p>{summary.active.length} 处活跃，{summary.blocked} 处卡点</p>
-      {(summary.dirty.size > 0 || summary.recent.size > 0) && (
-        <p>内部实时改动 {summary.dirty.size} 文件，近期变更 {summary.recent.size} 文件</p>
-      )}
-      {summary.active.map(({ board, node, match }) => (
-        <button key={JSON.stringify([board.board_id, node.id])} className="jump"
-          onClick={() => navigate(board.board_id, node.id)}>
-          <span className="flex items-center gap-2">
-            <strong>{node.assignee?.trim() || match?.agents[0] || '未指派'}</strong>
-            <Status status={node.status} /><ArrowUpRight size={15} className="shrink-0" />
-          </span>
-          <span className="block">{board.title} › {node.title}</span>
-          {touched(match) && <Ticker event={latestLive(match?.live_events)} />}
-          {node.current_task && <span className="block">{node.current_task}</span>}
-          {node.detail.blocker && <span className="block text-rose-700">{node.detail.blocker}</span>}
-        </button>
-      ))}
-    </div>
-  )
-}
-
-export interface InspectorProps extends Navigation, CommandContext {
-  match?: NodeLiveActivity
-  graphMode?: boolean
-}
-
-function Connections({ board, node, navigate }: Navigation & { board: PipelineBoard; node: PipelineNode }) {
-  const nodes = new Map(board.nodes.map(item => [item.id, item]))
-  const edges = board.edges.filter(e => (e.source === node.id || e.target === node.id) && nodes.has(e.source) && nodes.has(e.target))
-  if (!edges.length) return null
-  return (
-    <section aria-label="上下游调用">
-      <h3><Workflow size={17} />上下游调用</h3>
-      <div className="flex flex-wrap gap-2">
-        {edges.map(edge => {
-          const incoming = edge.target === node.id
-          const other = nodes.get(incoming ? edge.source : edge.target)!
-          const Arrow = incoming ? ArrowLeft : ArrowRight
-          return (
-            <button className="flow-chip" data-incoming={incoming} key={edge.id} onClick={() => navigate(board.board_id, other.id)}>
-              <Arrow size={14} /><span>{incoming ? '来自' : '流向'}：{other.title}{edge.label && ` (${edge.label})`}</span>
-            </button>
-          )
-        })}
-      </div>
-    </section>
-  )
-}
-
-export function NodeInspector(props: InspectorProps) {
-  const { node, match, summary, navigate, path, graphMode } = props
-  const { spec, detail, layer, current_task } = node
-  const agent = node.assignee?.trim()
-  const [file, setFile] = useState('')
-  const panel = useRef<HTMLDivElement>(null)
-  function jump(selector: string) {
-    panel.current?.querySelector(selector)?.scrollIntoView({ block: 'start' })
+export function NodeInspector({ graph, board, node, hit, actions, navigate, drafts }: Props) {
+  const snapshot = graph.snapshot
+  const key = `${board.board_id}:${node.id}`
+  const path = graph.trail(board)
+  const child = graph.children.get(node)
+  const fresh = snapshot.node_freshness[key]
+  const activity = snapshot.live_activity?.node_matches?.[key]
+  const edit = latestEdit(activity?.live_events)
+  const dirty = activity?.dirty_files ?? []
+  const anchors = targets(node, fresh)
+  const [branch, setBranch] = useState(() => node.error_cases?.[errorIndex(node, hit)])
+  // Do not silently retarget a handoff when a WS patch reorders error cases.
+  const scope =
+    node.error_cases?.findIndex(
+      (e) => branch && e.condition === branch.condition && e.message === branch.message && e.code === branch.code,
+    ) ?? -1
+  const [choice, setChoice] = useState<string>()
+  const selectedAnchor = anchors.find((a) => targetKey(a) === choice)
+  const [jump, setJump] = useState(0)
+  const [evidence, setEvidence] = useState<Evidence>()
+  const [checking, setChecking] = useState(false)
+  const [result, setResult] = useState('')
+  const error = node.error_cases?.[scope]
+  const target = targetFor(selectedAnchor ? [selectedAnchor] : anchors, error, jump ? undefined : hit?.anchor)
+  const edges = board.edges.filter((e) => e.source === node.id || e.target === node.id)
+  function select(index: number, anchor?: number) {
+    setEvidence(undefined)
+    setBranch(node.error_cases?.[index])
+    setChoice(anchor === undefined ? undefined : targetKey(anchors[anchor]))
+    setJump((count) => count + 1)
+  }
+  async function verify() {
+    setChecking(true)
+    try {
+      await actions.verifyNode(board.board_id, node.id)
+      setResult('已记录核对，未提交改动仍会提示。')
+    } catch (e) {
+      setResult(e instanceof Error ? e.message : '核对失败')
+    } finally {
+      setChecking(false)
+    }
   }
   return (
-    <div ref={panel} className="drawer-body min-h-0 overflow-y-auto">
-      <nav className="inspector-nav" aria-label="工作台导航">
-        <button onClick={() => panel.current?.scrollTo({ top: 0 })}>详情</button>
-        <button onClick={() => jump('.code-section')}>源码</button>
-        <button onClick={() => jump('.command')}>指挥 AI</button>
-        <button onClick={() => jump('.local-changes, .activity')}>
-          {(touched(match) || !!summary?.touched) && <span className="signal lamp" data-signal="dirty" />}动态
-        </button>
-      </nav>
-      <div className="node-heading">
-        <div className="inspector-path">
-          {path.map(board => <button key={board.board_id} onClick={() => navigate(board.board_id)}>{board.title}</button>)}
+    <>
+      <div className="inspector-heading">
+        <div className="row">
+          <KindBadge kind={node.kind} />
+          <span className="meta">{node.layer}</span>
+          <button className="icon-button ml-auto" aria-label="关闭详情" onClick={() => navigate(board.board_id)}>
+            <X size={16} />
+          </button>
         </div>
-        <div className="flex items-center gap-2"><KindBadge kind={node.kind} /><Status status={node.status} /></div>
-        <h2 className="mt-2">{node.title}</h2>
-        <p className="mt-1 font-mono text-xs text-slate-500">ID: {node.id}</p>
-        {graphMode && summary && (
-          <button className="drawer-drill" onClick={() => navigate(summary.child.board_id)}>
-            下钻查看内部细节 <ArrowUpRight size={16} />
+        <h2>{node.title}</h2>
+        <p className="crumbs">{path.map((b) => b.title).join(' › ')}</p>
+        {child && (
+          <button className="link" onClick={() => navigate(child.board_id)}>
+            展开行为路线 <ChevronRight size={14} />
+            {child.nodes.length}
           </button>
         )}
+        {!snapshot.is_demo && fresh?.state === 'stale' && (
+          <div className="notice">
+            代码已改{fresh.reason && `（${fresh.reason}）`} · 待核对
+            <button className="link" onClick={verify} disabled={checking}>
+              标记已核对
+            </button>
+            {result && <p role="status">{result}</p>}
+          </div>
+        )}
+        {fresh?.state === 'missing' && (
+          <div className="notice danger">定位失效 · {fresh.reason || '请重新绑定源码锚点'}</div>
+        )}
+        {edit && <Ticker event={edit} />}
+        {!!dirty.length && (
+          <details>
+            <summary>未提交改动 · {dirty.length} 文件</summary>
+            {dirty.map((f) => (
+              <code key={f}>{f}</code>
+            ))}
+          </details>
+        )}
       </div>
-      <div className="inspector-grid">
-        <div className="min-w-0">
-          <Connections board={path.at(-1)!} node={node} navigate={navigate} />
-          {(node.trigger || node.outcome || (node.kind && node.kind !== 'module')) && (
-            <section aria-label="触发与产出">
-              <h3><MousePointerClick size={17} />触发与产出</h3>
-              <dl className="definition">
-                <dt>如何触发</dt><dd>{node.trigger || '未说明'}</dd>
-                <dt>预期产出</dt><dd>{node.outcome || '未说明'}</dd>
-              </dl>
-            </section>
+      {node.trigger ||
+      node.outcome ||
+      node.spec?.responsibility ||
+      node.spec?.inputs?.length ||
+      node.spec?.outputs?.length ? (
+        <section className="spec">
+          {node.trigger && (
+            <p>
+              <b>触发</b>
+              {node.trigger}
+            </p>
           )}
-          {!!node.error_cases?.length && (
-            <section aria-label="报错分支明细">
-              <h3><TriangleAlert size={16} />报错分支明细（{node.error_cases.length}）</h3>
-              <ol className="grid gap-3">
-                {node.error_cases.map((error, i) => (
-                  <li className="error-case" key={i}>
-                    <dl>
-                      <dt>触发条件</dt><dd>{error.condition}</dd>
-                      {error.code && <><dt>错误码</dt><dd><code>{error.code}</code></dd></>}
-                      <dt>实际界面提示文案</dt><dd><blockquote>{error.message}</blockquote></dd>
-                      {error.suggestion && <><dt>处理建议</dt><dd>{error.suggestion}</dd></>}
-                    </dl>
-                  </li>
-                ))}
-              </ol>
-            </section>
+          {node.outcome && (
+            <p>
+              <b>产出</b>
+              {node.outcome}
+            </p>
           )}
-          <section aria-label="模块架构">
-            <h3><Layers size={17} />模块架构</h3>
-            <dl className="definition">
-              <dt>所属分层</dt><dd>{layer || '未分层'}</dd>
-              <dt>模块职责</dt><dd><p>{spec.responsibility || '—'}</p></dd>
-              <dt>上游输入</dt><dd><Items values={spec.inputs} /></dd>
-              <dt>下游输出</dt><dd><Items values={spec.outputs} /></dd>
-            </dl>
-          </section>
-        </div>
-        <div className="min-w-0">
-          <CodePreview paths={sourcePaths(node)} onPreview={setFile} />
-          <AiCommandBox {...props} file={file} />
-          {match && (
-            <section className="local-changes" aria-label="实时本地改动与近期提交">
-              <h3><GitBranch size={17} />实时本地改动与近期提交</h3>
-              {!!match.live_events?.length && <><h4>实时操作流</h4><LiveStream events={match.live_events} /></>}
-              {!!match.agents.length && <p>关联进程（推测）：{match.agents.join('、')}</p>}
-              <h4>实时修改 · {match.dirty_files.length}</h4>
-              {match.dirty_files.length ? <FileList files={match.dirty_files} /> : <p>无未提交改动</p>}
-              {!!match.recent_files.length && <><h4>近期变更</h4><FileList files={match.recent_files} /></>}
-              <h4>相关提交 · {match.recent_commits.length}</h4>
-              <Commits items={match.recent_commits} />
-            </section>
+          {node.spec?.responsibility && (
+            <p>
+              <b>职责</b>
+              {node.spec.responsibility}
+            </p>
           )}
-          <section aria-label="Agent 接手与子树动态" className="activity">
-            <h3><Bot size={18} />Agent 接手与子树动态<Status status={node.status} /></h3>
-            <div aria-live="polite">
-              {agent ? <Agent name={agent} status={node.status} /> : <p>当前空闲 / 无 Agent 占坑</p>}
-              {current_task && <p className="mt-2 font-medium text-slate-800">当前任务：{current_task}</p>}
-            </div>
-            {detail.blocker && (
-              <div role="alert" className="blocker">
-                <h4 className="flex items-center gap-2"><TriangleAlert size={16} />当前卡点</h4>
-                <p>{detail.blocker}</p>
-              </div>
-            )}
-            <Descendants summary={summary} navigate={navigate} />
-            <h4>改动总结</h4>
-            <p>{detail.summary || '暂无改动总结'}</p>
-            <h4>改动文件</h4>
-            {detail.files_changed?.length ? (
-              <ul className="grid gap-1.5">
-                {detail.files_changed.map((file, i) => (
-                  <li key={i} className="flex items-start gap-2">
-                    <FileCode2 size={15} className="mt-1 shrink-0 text-slate-500" />
-                    <code>{file}</code>
-                  </li>
-                ))}
-              </ul>
-            ) : '暂无改动文件'}
-          </section>
-        </div>
-      </div>
-      <footer className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-        <Clock3 size={14} />最近更新
-        <time dateTime={node.updated_at} title={node.updated_at}>
-          {new Date(node.updated_at).toLocaleString('zh-CN', { hour12: false })}
-        </time>
-      </footer>
-    </div>
+          {!!node.spec?.inputs?.length && (
+            <p>
+              <b>输入</b>
+              {node.spec.inputs.join('、')}
+            </p>
+          )}
+          {!!node.spec?.outputs?.length && (
+            <p>
+              <b>输出</b>
+              {node.spec.outputs.join('、')}
+            </p>
+          )}
+        </section>
+      ) : null}
+      {!!edges.length && (
+        <section className="relations">
+          <h3>
+            <GitFork size={15} />
+            上下游关系
+          </h3>
+          {edges.map((e) => {
+            const from = e.target === node.id
+            const target = board.nodes.find((n) => n.id === (from ? e.source : e.target))
+            const Icon = from ? ArrowLeft : ArrowRight
+            return (
+              target && (
+                <button key={e.id} onClick={() => navigate(board.board_id, target.id)}>
+                  <Icon size={14} />
+                  {target.title} {e.label || e.kind ? `（${e.label || edgeNames[e.kind!]}）` : ''}
+                </button>
+              )
+            )
+          })}
+        </section>
+      )}
+      {!!node.error_cases?.length && (
+        <section className="cases">
+          <h3>异常返回 · {node.error_cases.length}</h3>
+          {node.error_cases.map((e, i) => (
+            <button key={i} aria-pressed={i === scope} onClick={() => select(i)}>
+              <strong>
+                {e.code} {e.condition}
+              </strong>
+              <code>{e.message}</code>
+              {e.suggestion && <p>建议：{e.suggestion}</p>}
+              {!snapshot.is_demo && !!anchors.length && <span>定位源码 ↘</span>}
+            </button>
+          ))}
+        </section>
+      )}
+      {!snapshot.is_demo && (
+        <section className="source-section">
+          <h3>
+            <FileCode2 size={15} />
+            源码定位
+          </h3>
+          {!anchors.length && <p className="meta">暂无源码锚点</p>}
+          {(anchors.length > 1 || anchors.some(invalid)) &&
+            anchors.map((a, i) => (
+              <button
+                className="anchor"
+                key={i}
+                disabled={a.kind === 'missing' || a.exists === false}
+                title={a.note || a.text}
+                onClick={() => select(scope, i)}
+              >
+                <code>
+                  {location(a.path, a.focus_line)} {a.symbol}
+                </code>
+                {invalid(a) && <span className="danger">{a.issue || '定位失效'}</span>}
+              </button>
+            ))}
+          {target && target.kind !== 'missing' && target.exists !== false && (
+            <CodePreview
+              key={JSON.stringify([target, jump])}
+              target={target}
+              onEvidence={setEvidence}
+              reveal={!!jump || !!hit?.anchor || !!error}
+            />
+          )}
+        </section>
+      )}
+      <HandoffBox
+        drafts={drafts}
+        scopeChanged={!!branch && scope < 0}
+        node={node}
+        snapshot={snapshot}
+        path={path}
+        anchors={anchors}
+        scope={scope}
+        select={select}
+        evidence={evidence}
+        saveNote={actions.saveNote}
+      />
+    </>
   )
 }

@@ -67,7 +67,7 @@ export function edgesFor(edges: PipelineEdge[], nodes: ModuleNode[]): Protocol[]
     const from = byId.get(edge.source)
     const to = byId.get(edge.target)
     if (!from || !to) continue
-    const animated = from.data.module.status === 'in_progress' || to.data.module.status === 'in_progress'
+    const animated = from.data.signals?.has('编辑中') || to.data.signals?.has('编辑中')
     const color = animated ? '#4685ef' : '#94a3b8'
     const dx = to.position.x - from.position.x
     const dy = to.position.y - from.position.y

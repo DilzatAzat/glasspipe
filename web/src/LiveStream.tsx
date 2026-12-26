@@ -36,7 +36,7 @@ export function LiveStream({ events }: { events: LiveAgentEvent[] }) {
   return (
     <ol className="stream">
       {events.map(event => (
-        <li key={event.id} data-live={event.is_live}>
+        <li key={event.id} data-live={event.is_live && ['edit', 'write'].includes(event.action)}>
           <div className="flex flex-wrap items-center gap-2">
             <strong>{event.agent}</strong><span>{event.tool}</span><RelativeTime timestamp={event.timestamp} />
           </div>
