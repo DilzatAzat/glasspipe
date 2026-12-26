@@ -4,6 +4,7 @@ export type NodeKind = 'module' | 'page' | 'action' | 'branch' | 'outcome' | 'er
 export type BoardViewMode = 'architecture' | 'tree'
 
 export interface ErrorCase {
+  anchor_id?: string
   condition: string
   code?: string
   message: string
@@ -21,8 +22,6 @@ export interface NodeDetail {
   files_changed?: string[]
   blocker?: string | null
 }
-
-export type View = 'explorer' | 'graph'
 
 export interface HumanNote {
   id: string
@@ -45,6 +44,8 @@ export interface LiveAgentEvent {
 }
 
 export interface PipelineNode {
+  anchors?: CodeAnchor[]
+  verified_at_commit?: string | null
   human_notes?: HumanNote[]
   id: string
   title: string
@@ -57,24 +58,18 @@ export interface PipelineNode {
   module_path?: string | null
   current_task?: string | null
   assignee?: string | null
-  status: NodeStatus
-  position: { x: number; y: number }
-  spec: NodeSpec
-  detail: NodeDetail
+  status?: NodeStatus
+  position?: { x: number; y: number }
+  spec?: NodeSpec
+  detail?: NodeDetail
   updated_at: string
-}
-
-export interface PipelineEdge {
-  id: string
-  source: string
-  target: string
-  label?: string
 }
 
 export interface PipelineBoard {
   board_id: string
   title: string
   description?: string
+  synced_at_commit?: string | null
   view_mode?: BoardViewMode
   parent_board_id?: string | null
   parent_node_id?: string | null
@@ -127,15 +122,123 @@ export interface LiveActivity {
   node_matches: Record<string, NodeLiveActivity>
 }
 
-// The watcher overlay is transient, never part of the persisted BoardsStore.
-export type Snapshot = Pick<BoardsStore, 'project_name' | 'boards'> & {
-  project_dir?: string
-  live_activity?: LiveActivity | null
+export interface ProjectSummary {
+  project_id: string
+  project_name: string
+  project_dir: string | null
+  data_file: string | null
+  is_demo: boolean
+  is_active: boolean
+  board_count: number
+  node_count: number
+  stale_count: number
+  missing_count: number
 }
 
-export const statuses = {
-  todo: { text: '待处理', color: '#8997aa' },
-  in_progress: { text: '进行中', color: '#2563eb' },
-  blocked: { text: '已阻塞', color: '#e33648' },
-  done: { text: '已完成', color: '#0ba473' },
-} satisfies Record<NodeStatus, { text: string; color: string }>
+export interface CodeAnchor {
+  id?: string
+  path: string
+  symbol?: string
+  text?: string
+  note?: string
+}
+
+export type EdgeKind = 'flow' | 'branch' | 'merge' | 'call' | 'contains' | 'deploy'
+
+export interface PipelineEdge {
+  id: string
+  source: string
+  target: string
+  label?: string
+  kind?: EdgeKind
+}
+
+export type FreshnessState = 'ok' | 'stale' | 'missing' | 'unverified'
+
+export interface ResolvedAnchor {
+  anchor_id?: string
+  path: string
+  symbol?: string
+  text?: string
+  note?: string
+  kind: 'file' | 'directory' | 'missing'
+  exists: boolean
+  focus_line?: number
+  match_lines?: number[]
+  shared_nodes?: Array<{ board_id: string; node_id: string; title: string }>
+  issue?: string
+}
+
+export interface NodeFreshness {
+  state: FreshnessState
+  reason?: string
+  baseline_commit?: string | null
+  resolved_anchors: ResolvedAnchor[]
+}
+
+export interface FileReadResponse {
+  kind: 'file'
+  path: string
+  abs_path: string
+  language: string
+  line_count?: number | null
+  byte_truncated?: boolean
+  start_line: number
+  end_line: number
+  focus_line?: number
+  truncated: boolean
+  content: string
+  matches?: Array<{ line: number; preview: string; match_kind: 'text' | 'symbol' }>
+}
+
+export type DiscoveredEntryKind = 'http' | 'event' | 'cli' | 'page' | 'script'
+
+export interface DiscoveredEntry {
+  id: string
+  kind: DiscoveredEntryKind
+  label: string
+  package_name?: string
+  anchor: { path: string; line: number; symbol?: string; text?: string }
+}
+
+export interface DiscoveredLiteral {
+  id: string
+  message: string
+  code?: string
+  occurrences: Array<{ path: string; line: number }>
+}
+
+export interface ColdStartDiscovery {
+  scanned_at: string
+  file_count: number
+  packages: Array<{ name: string; path: string }>
+  entries: DiscoveredEntry[]
+  error_literals: DiscoveredLiteral[]
+}
+
+export interface SearchHit {
+  kind: 'node' | 'error_case' | 'discovered_entry' | 'discovered_literal'
+  board_id?: string
+  board_title?: string
+  breadcrumb?: string[]
+  node_id?: string
+  node_title?: string
+  node_kind?: NodeKind
+  matched_field: string
+  snippet: string
+  anchor?: { path: string; line?: number; text?: string; symbol?: string }
+}
+
+export interface SnapshotPayload {
+  version: 1
+  project_id: string
+  project_name: string
+  project_dir: string | null
+  is_demo: boolean
+  head_commit: string | null
+  projects: ProjectSummary[]
+  boards: Record<string, PipelineBoard>
+  node_freshness: Record<string, NodeFreshness>
+  cold_start: ColdStartDiscovery | null
+  live_activity: LiveActivity | null
+}

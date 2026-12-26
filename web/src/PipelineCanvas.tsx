@@ -5,9 +5,9 @@ import {
   type OnNodesChange, type XYPosition,
 } from '@xyflow/react'
 import { Maximize, Minus, Plus } from 'lucide-react'
-import { statuses, type PipelineBoard, type PipelineNode, type NodeLiveActivity } from './pipeline'
-import { NodeCard, cardLayout } from './NodeCard'
-import type { Rollup } from './hierarchy'
+import type { PipelineBoard } from './pipeline'
+import { NodeCard } from './NodeCard'
+import type { Hierarchy } from './hierarchy'
 import { LayerBands, ProtocolEdge, edgesFor, type ModuleNode } from './Architecture'
 
 const nodeTypes = { module: NodeCard }
@@ -42,21 +42,20 @@ function CanvasTools({ layout, selected }: { layout: string; selected?: string }
 
 interface CanvasProps {
   board: PipelineBoard
-  summaries: Map<string, Rollup>
+  graph: Hierarchy
   navigate: (boardId: string) => void
   selected?: string
   open: (id: string) => void
   close: () => void
-  matches: Map<PipelineNode, NodeLiveActivity>
 }
 
-export function PipelineCanvas({ board, selected, open, close, summaries, navigate, matches }: CanvasProps) {
+export function PipelineCanvas({ board, selected, open, close, graph, navigate }: CanvasProps) {
   const tree = board.view_mode === 'tree'
   // The protocol has no position mutation. Bind a local move to its server origin.
   const [moves, setMoves] = useState(new Map<string, XYPosition>())
   const { origins, layout } = useMemo(() => {
     const origins = new Map(board.nodes.map(({ id, position }) => [
-      id, JSON.stringify([board.board_id, id, position.x, position.y]),
+      id, JSON.stringify([board.board_id, id, position?.x, position?.y]),
     ]))
     return { origins, layout: JSON.stringify([...origins.values()]) }
   }, [board])
@@ -72,17 +71,16 @@ export function PipelineCanvas({ board, selected, open, close, summaries, naviga
       return next
     })
   }, [origins])
-  const nodes: ModuleNode[] = board.nodes.map(module => {
-    const summary = summaries.get(module.id)
-    const match = matches.get(module)
-    const dimensions = cardLayout(module, tree, summary, match)
-    const { width, height } = dimensions
+  const nodes: ModuleNode[] = board.nodes.map((module, index) => {
+    const child = graph.children.get(module)
+    const width = 296
+    const height = child ? 164 : 136
     return {
       id: module.id,
       type: 'module',
       width, height, measured: { width, height },
-      position: moves.get(origins.get(module.id)!) ?? module.position,
-      data: { module, open, summary, navigate, tree, layout: dimensions, match },
+      position: moves.get(origins.get(module.id)!) ?? module.position ?? { x: 0, y: index * 200 },
+      data: { module, open, child, navigate, signals: graph.signals.get(module) },
       selected: selected === module.id,
     }
   })
@@ -106,7 +104,7 @@ export function PipelineCanvas({ board, selected, open, close, summaries, naviga
         {!tree && <LayerBands nodes={nodes} />}
         <CanvasTools layout={layout} selected={selected} />
         <MiniMap<ModuleNode> pannable zoomable ariaLabel="画布缩略图" nodeBorderRadius={10}
-          nodeColor={node => statuses[node.data.module.status].color}
+          nodeColor="#8ba6cd"
           maskColor="rgba(226,232,240,0.65)" maskStrokeColor="#adc5ef" />
       </ReactFlow>
     </div>

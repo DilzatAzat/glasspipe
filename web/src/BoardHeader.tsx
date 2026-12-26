@@ -1,129 +1,189 @@
-import { useEffect, useRef } from 'react'
-import { ArrowLeft, Bot, ChevronRight, Columns3, Folder, Layers, Network, PanelLeftClose, PanelLeftOpen, Radio, Workflow } from 'lucide-react'
-import { statuses, type LiveActivity, type NodeStatus, type View, type PipelineBoard } from './pipeline'
+import { useEffect, useRef, useState } from 'react'
+import { Check, ChevronDown, FolderOpen, PanelLeft, ScanSearch, Search, TriangleAlert, WifiOff } from 'lucide-react'
 import { ActivityRadar } from './ActivityRadar'
-import { Status } from './Status'
-import type { Connection } from './useBoards'
+import type { Hierarchy, Navigate } from './hierarchy'
+import type { BoardActions, ProjectTarget } from './useBoards'
 
-const connectionText = {
-  connected: '已连接',
-  reconnecting: '重连中',
-  disconnected: '已断开',
+interface Props {
+  graph: Hierarchy
+  actions: BoardActions
+  navigate: Navigate
+  discover: () => void
+  search: () => void
+  toggle: () => void
 }
-
-interface HeaderProps {
-  view: View
-  onView: (view: View) => void
-  projectName?: string
-  activity?: LiveActivity | null
-  outline: boolean
-  toggleOutline: () => void
-  boards: PipelineBoard[]
-  path: PipelineBoard[]
-  onSwitch: (id: string) => void
-  connection: Connection
-}
-
-export function BoardHeader({ view, onView, projectName, boards, path, onSwitch, connection, activity, outline, toggleOutline }: HeaderProps) {
-  const Toggle = outline ? PanelLeftClose : PanelLeftOpen
-  const current = path.at(-1)
-  const parent = path.at(-2)
-  const tree = current?.view_mode === 'tree'
-  const ModeIcon = tree ? Workflow : Network
-  const crumbs = useRef<HTMLElement>(null)
-  const activeTab = useRef<HTMLButtonElement>(null)
+export function BoardHeader({ graph, actions, navigate, discover, search, toggle }: Props) {
+  const { project_id, project_name, project_dir, is_demo, live_activity, projects } = graph.snapshot
+  const [menu, setMenu] = useState('')
+  const [dir, setDir] = useState('')
+  const [error, setError] = useState('')
+  const [pending, setPending] = useState(false)
+  const header = useRef<HTMLElement>(null)
+  const activeBoards = Object.values(graph.snapshot.boards)
+  const stale = graph.issues.filter((i) => i.state === 'stale').length
+  const missing = graph.issues.length - stale
+  const pop = (name: string) => setMenu((old) => (old === name ? '' : name))
   useEffect(() => {
-    if (crumbs.current) crumbs.current.scrollLeft = crumbs.current.scrollWidth
-    activeTab.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [current?.board_id, boards.length, path.length])
-
-  const counts = { todo: 0, in_progress: 0, blocked: 0, done: 0 }
-  const assigned = current?.nodes.filter(node => node.assignee?.trim()).length ?? 0
-  current?.nodes.forEach(node => counts[node.status]++)
-
+    const outside = (e: PointerEvent) => {
+      if (!header.current?.contains(e.target as Node)) setMenu('')
+    }
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenu('')
+    }
+    window.addEventListener('pointerdown', outside)
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.removeEventListener('pointerdown', outside)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [])
+  async function activate(target: ProjectTarget) {
+    setPending(true)
+    setError('')
+    try {
+      await actions.switchProject(target)
+      setMenu('')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '无法接入该项目')
+    } finally {
+      setPending(false)
+    }
+  }
   return (
-    <header className="relative z-10 shrink-0 bg-white">
-      <div className="toolbar flex flex-wrap items-center">
-        {view === 'graph' && <button className="icon-button" aria-expanded={outline} onClick={toggleOutline}
-          aria-controls={outline ? 'outline' : undefined} title={outline ? '收起项目大纲' : '展开项目大纲'}>
-          <Toggle size={20} />
-        </button>}
-        <h1 className="flex items-center gap-2.5">
-          <img width="32" height="32" src="/pipeline.svg" alt="" />
-          Glasspipe
-        </h1>
-        {projectName && (
-          <div className="project flex min-w-0 items-center gap-2" title={projectName}>
-            <Folder size={17} className="shrink-0 text-slate-500" />
-            <span className="sr-only">监听项目</span>
-            <span className="truncate">{projectName}</span>
-          </div>
-        )}
-        <div className="view-switch" role="group" aria-label="视图切换">
-          <button aria-pressed={view === 'explorer'} onClick={() => onView('explorer')}><Columns3 size={15} />结构穿透</button>
-          <button aria-pressed={view === 'graph'} onClick={() => onView('graph')}><Network size={15} />拓扑连线</button>
-        </div>
-        <div className="ml-auto" />
-        {activity && <ActivityRadar activity={activity} />}
-        <div role="status" className="connection flex items-center gap-2" data-connection={connection}>
-          <span className="lamp" />
-          <span>WS {connectionText[connection]}</span>
-        </div>
+    <header ref={header} className="toolbar row">
+      <button className="icon-button" title="切换项目大纲" aria-label="切换项目大纲" onClick={toggle}>
+        <PanelLeft size={18} />
+      </button>
+      <div className="brand row">
+        <img src="/pipeline.svg" alt="" width={27} />
+        <span>Glasspipe</span>
       </div>
-      {current && (
-        <div className="board-line flex items-center">
-          <nav className="board-tabs flex min-w-0 overflow-x-auto" aria-label="项目架构画布">
-            {boards.map(({ board_id: id, title, nodes }) => {
-              const active = path[0].board_id === id
-              const Icon = id === 'live' ? Radio : Layers
+      <div className="popover-host project-menu">
+        <button
+          className="project-button row"
+          title={project_dir ?? project_name}
+          aria-expanded={menu === 'project'}
+          onClick={() => pop('project')}
+        >
+          <FolderOpen size={16} />
+          <strong className="truncate">{project_name}</strong>
+          {is_demo && <small>示例 · 只读</small>}
+          <ChevronDown size={14} />
+        </button>
+        {menu === 'project' && (
+          <div className="popover projects">
+            <h3>切换项目</h3>
+            {projects.map((project) => {
+              const p =
+                project.project_id === project_id
+                  ? {
+                      ...project,
+                      stale_count: stale,
+                      missing_count: missing,
+                      board_count: activeBoards.length,
+                      node_count: activeBoards.reduce((sum, b) => sum + b.nodes.length, 0),
+                    }
+                  : project
               return (
-                <button key={id} ref={active ? activeTab : null} type="button"
-                  title={`${title} (${id}) · ${nodes.length} 个节点`}
-                  className="board-tab flex shrink-0 items-center gap-2"
-                  aria-current={active ? 'page' : undefined} onClick={() => onSwitch(id)}>
-                  <Icon size={17} className={id === 'live' ? 'text-blue-600' : ''} />
-                  <span className="truncate font-semibold">{title}</span>
-                  {title !== id && <span className="board-id truncate">{id}</span>}
-                  <span className="tab-count tabular-nums">{nodes.length}</span>
+                <button
+                  key={p.project_id}
+                  disabled={pending}
+                  onClick={() => activate({ project_id: p.project_id })}
+                >
+                  <span className="row">
+                    <strong>{p.project_name}</strong>
+                    {p.is_demo && '示例 · 只读'}
+                    {p.project_id === project_id && <Check size={15} />}
+                  </span>
+                  <small>
+                    {p.board_count} 画布　{p.node_count} 节点 {p.stale_count > 0 && ` · ${p.stale_count} 待核对`}{' '}
+                    {p.missing_count > 0 && ` · ${p.missing_count} 定位失效`}
+                  </small>
+                  <code>{p.project_dir}</code>
                 </button>
               )
             })}
-          </nav>
-          {!parent && <span className="mode"><ModeIcon size={14} />{tree ? '行为树' : '架构图'}</span>}
-          {current.description && (
-            <p className="board-description line-clamp-2" title={current.description}>{current.description}</p>
-          )}
-          <div className="board-counts flex items-center">
-            <div className="takeover-count flex items-center gap-1.5">
-              <Bot size={17} />本层接管 <strong>{assigned}</strong>
-            </div>
-            <ul aria-label="当前画布节点状态" className="counts flex items-center">
-              {(Object.keys(statuses) as NodeStatus[]).map(status => (
-                <li key={status} className="flex items-center gap-2">
-                  <Status status={status} />
-                  <strong className="tabular-nums">{counts[status]}</strong>
-                </li>
-              ))}
-            </ul>
+            <form
+              className="row"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void activate({ project_dir: dir.trim() })
+              }}
+            >
+              <input placeholder="接入本地项目路径…" value={dir} onChange={(e) => setDir(e.target.value)} />
+              <button className="btn primary" disabled={pending || !dir.trim()}>
+                接入
+              </button>
+            </form>
+            {error && (
+              <p className="danger" role="alert">
+                {error}
+              </p>
+            )}
           </div>
+        )}
+      </div>
+      <button
+        className="search-trigger row"
+        aria-label="全局搜索"
+        onClick={() => {
+          setMenu('')
+          search()
+        }}
+      >
+        <Search size={16} />
+        <span className="truncate">搜索功能、报错或路径</span>
+        <kbd>⌘ K</kbd>
+      </button>
+      {!is_demo && (
+        <button
+          className="row scan-trigger"
+          aria-label="扫描发现"
+          onClick={() => {
+            setMenu('')
+            discover()
+          }}
+        >
+          <ScanSearch size={16} />
+          <span>扫描发现</span>
+        </button>
+      )}
+      {!!graph.issues.length && (
+        <div className="popover-host">
+          <button className="health row" onClick={() => pop('health')}>
+            <TriangleAlert size={15} />
+            {[stale && `${stale} 处待核对`, missing && `${missing} 处定位失效`].filter(Boolean).join(' / ')}
+          </button>
+          {menu === 'health' && (
+            <div className="popover issues">
+              {graph.issues.map(({ board, node, state }) => (
+                <button
+                  key={`${board.board_id}:${node.id}`}
+                  onClick={() => {
+                    setMenu('')
+                    navigate(board.board_id, node.id)
+                  }}
+                >
+                  <small>
+                    {state === 'missing' ? '定位失效' : '待核对'} · {board.title}
+                  </small>
+                  <strong>{node.title}</strong>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
-      {parent && view === 'graph' && (
-        <div className="trail flex items-center gap-4">
-          <button className="back flex shrink-0 items-center gap-1" onClick={() => onSwitch(parent.board_id)}>
-            <ArrowLeft size={15} />返回上一层
-          </button>
-          <nav className="flex min-w-0 items-center overflow-x-auto" ref={crumbs} aria-label="画布路径">
-            {path.map((board, index) => (
-              <span key={board.board_id} className="flex shrink-0 items-center gap-2">
-                {index > 0 && <ChevronRight size={14} className="text-slate-400" />}
-                {board === current ? <strong aria-current="page">{board.title}</strong> :
-                  <button onClick={() => onSwitch(board.board_id)}>{board.title}</button>}
-              </span>
-            ))}
-          </nav>
-          <span className="mode"><ModeIcon size={14} />{tree ? '行为树' : '架构图'}</span>
-        </div>
+      {live_activity && !is_demo && (
+        <ActivityRadar activity={live_activity} open={menu === 'activity'} toggle={() => pop('activity')} />
+      )}
+      {actions.connection === 'connected' ? (
+        <span className="connected" title="实时连接正常" aria-label="实时连接正常" />
+      ) : (
+        <span className="danger row">
+          <WifiOff size={15} />
+          {actions.connection === 'reconnecting' ? '重连中' : '已断开'}
+        </span>
       )}
     </header>
   )

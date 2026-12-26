@@ -1,0 +1,62 @@
+.canvas .react-flow { --xy-background-color: #f8fafc; }
+.canvas .react-flow__handle {
+  width: 9px;
+  height: 9px;
+  border: 2px solid #99aac1;
+  background: white;
+}
+.canvas .react-flow__handle:is(.react-flow__handle-top, .react-flow__handle-bottom, .target) { opacity: 0; }
+.canvas .react-flow__viewport-portal { z-index: -1; pointer-events: none; }
+.layer-band {
+  padding: 14px 17px;
+  border: 1px dashed #c1d0e3;
+  border-radius: 14px;
+  background: #e7eef997;
+  color: #48607e;
+  font-size: 14px;
+  font-weight: 600;
+}
+[data-kind='module'] { --type: #546d8b; }
+[data-kind='page'] { --type: #5148c4; }
+[data-kind='action'] { --type: #047ab3; }
+[data-kind='branch'] { --type: #ab6304; }
+[data-kind='outcome'] { --type: #07835e; }
+[data-kind='error'] { --type: #c82e55; }
+.kind-badge { color: var(--type); background: color-mix(in srgb, var(--type) 10%, white); }
+.protocol-label {
+  width: max-content;
+  position: absolute;
+  pointer-events: auto;
+  transform: translate(-50%, -50%);
+  padding: 2px 5px;
+  border: 1px solid #d8e2ee;
+  border-radius: 5px;
+  color: #3e5471;
+  background: #fff;
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+  text-align: center;
+  text-wrap: balance;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.protocol-label[data-vertical='true'] {
+  transform: translate(10px, -50%);
+  -webkit-line-clamp: 1;
+  padding: 1px 5px;
+}
+.canvas .react-flow__edge.animated path.react-flow__edge-path { stroke-dasharray: 5 5; animation-duration: .65s; }
+.canvas .react-flow__panel:not(.react-flow__attribution) { margin: 20px var(--gutter); }
+.canvas-tools, .canvas .react-flow__minimap {
+  background: white;
+  border: 1px solid #dce4ee;
+  border-radius: 10px;
+  box-shadow: 0 2px 8px #1427470c;
+  overflow: hidden;
+}
+.canvas .react-flow__minimap { width: 132px; height: 82px; }
+.canvas .react-flow__minimap svg { width: 100%; height: 100%; }
+.canvas .canvas-tools { padding: 4px; }
