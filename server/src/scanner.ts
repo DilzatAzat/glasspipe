@@ -187,13 +187,38 @@ function packageFor(rel: string, packages: Array<{ name: string; path: string }>
 interface EntryRule {
   kind: DiscoveredEntryKind;
   re: RegExp;
-  label: (m: RegExpExecArray) => string;
+  /** `text` is the comment-free source the match came from, for context on nearby lines. */
+  label: (m: RegExpExecArray, text: string) => string;
   /** Higher sorts first. */
   weight: number;
 }
 
 const STR = `["'\`]([^"'\`\\n]{1,160})["'\`]`;
+
+/** HTTP method compared on the match's line or the line above (`req.method === 'GET'`). */
+function methodNear(text: string, index: number): string | null {
+  const lineStart = text.lastIndexOf('\n', index - 1) + 1;
+  const prevStart = lineStart > 0 ? text.lastIndexOf('\n', lineStart - 2) + 1 : lineStart;
+  const lineEnd = text.indexOf('\n', index);
+  const around = text.slice(prevStart, lineEnd < 0 ? text.length : lineEnd);
+  return /\bmethod\s*===?\s*["'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["'`]/.exec(around)?.[1] ?? null;
+}
+
 const ENTRY_RULES: EntryRule[] = [
+  // Plain Node http: if (pathname === '/api/x' && req.method === 'GET')
+  {
+    kind: 'http',
+    re: /\bpathname\s*===?\s*["'`](\/[^"'`\n]{0,160})["'`]/g,
+    label: (m, text) => `${methodNear(text, m.index) ?? 'HTTP'} ${m[1]}`,
+    weight: 10,
+  },
+  // MCP servers: server.registerTool('upsert_nodes', ...), server.tool('name', ...)
+  {
+    kind: 'cli',
+    re: new RegExp(`(?:\\.registerTool|\\bserver\\.tool)\\(\\s*${STR}`, 'g'),
+    label: (m) => `MCP 工具 ${m[1]}`,
+    weight: 9,
+  },
   // express / koa / fastify / hono / elysia: app.get('/x', ...), router.post("/x")
   {
     kind: 'http',
@@ -312,6 +337,91 @@ interface WeightedEntry extends DiscoveredEntry {
   weight: number;
 }
 
+/**
+ * Copy of `src` with comments and regex literals replaced by spaces, so examples in comments
+ * (`// app.get('/x')`) and pattern definitions are not taken for real entries or messages.
+ * Every other character, including each newline, stays at its offset, so line numbers and
+ * `lineStarts` of the original apply unchanged. Lines that build a `new RegExp(` are blanked
+ * too (rule tables). Python files use `#` comments; the rest use `//` and `/* *\/`.
+ */
+export function stripComments(src: string, rel: string): string {
+  const out = src.split('');
+  const blank = (from: number, to: number) => {
+    for (let k = from; k < to; k++) if (out[k] !== '\n') out[k] = ' ';
+  };
+  const python = rel.endsWith('.py');
+  let quote: string | null = null; // inside '...', "..." or `...`
+  let prev = ''; // last significant code character, to tell a regex `/` from division
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (quote) {
+      if (c === '\\') i += 2;
+      else {
+        // ' and " never span lines; an unterminated one ends at the newline.
+        if (c === quote || (c === '\n' && quote !== '`')) quote = null;
+        i += 1;
+      }
+      if (!quote) prev = '"';
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      i += 1;
+      continue;
+    }
+    if (python && c === '#') {
+      const end = src.indexOf('\n', i);
+      blank(i, end < 0 ? src.length : end);
+      i = end < 0 ? src.length : end;
+      continue;
+    }
+    if (!python && c === '/' && src[i + 1] === '/') {
+      const end = src.indexOf('\n', i);
+      blank(i, end < 0 ? src.length : end);
+      i = end < 0 ? src.length : end;
+      continue;
+    }
+    if (!python && c === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      const stop = end < 0 ? src.length : end + 2;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    // A `/` after an operator, opening bracket or line start begins a regex literal.
+    if (!python && c === '/' && (prev === '' || /[(,=:[!&|?{};+\-*%<>~^]/.test(prev) || /\breturn\s*$/.test(src.slice(Math.max(0, i - 8), i)))) {
+      let j = i + 1;
+      let inClass = false;
+      for (; j < src.length && src[j] !== '\n'; j++) {
+        const d = src[j];
+        if (d === '\\') j += 1;
+        else if (d === '[') inClass = true;
+        else if (d === ']') inClass = false;
+        else if (d === '/' && !inClass) break;
+      }
+      if (j < src.length && src[j] === '/') {
+        blank(i, j + 1);
+        i = j + 1;
+        prev = 'x';
+        continue;
+      }
+    }
+    if (c === '\n') prev = '';
+    else if (!/\s/.test(c)) prev = c;
+    i += 1;
+  }
+  // Rule tables: a line that builds a RegExp describes patterns, not entries.
+  let lineStart = 0;
+  for (let k = 0; k <= src.length; k++) {
+    if (k === src.length || src[k] === '\n') {
+      if (src.slice(lineStart, k).includes('new RegExp(')) blank(lineStart, k);
+      lineStart = k + 1;
+    }
+  }
+  return out.join('');
+}
+
 function extractEntries(rel: string, text: string, starts: number[], pkg: string | undefined): WeightedEntry[] {
   const out: WeightedEntry[] = [];
   const isPageFile = /(^|\/)(pages|app|routes|views|screens)\//.test(rel) && /\.(tsx|jsx)$/.test(rel);
@@ -319,7 +429,7 @@ function extractEntries(rel: string, text: string, starts: number[], pkg: string
   for (const rule of ENTRY_RULES) {
     rule.re.lastIndex = 0;
     for (let m = rule.re.exec(text); m; m = rule.re.exec(text)) {
-      const label = rule.label(m).trim();
+      const label = rule.label(m, text).trim();
       const literal = m[m.length - 1];
       if (rule.kind === 'event' && label.startsWith('事件 ') && LIFECYCLE_EVENTS.has(literal.trim().toLowerCase())) continue;
       out.push({
@@ -433,8 +543,10 @@ export async function scanColdStart(projectDir: string): Promise<ColdStartDiscov
     scanned += 1;
     const starts = lineStarts(text);
     const pkg = packageFor(f.rel, pkgSummary);
-    entries.push(...extractEntries(f.rel, text, starts, pkg));
-    extractLiterals(f.rel, text, starts, literals, LOW_PRIORITY.test(f.rel));
+    // Same length and newlines as `text`, so `starts` and line numbers still apply.
+    const code = stripComments(text, f.rel);
+    entries.push(...extractEntries(f.rel, code, starts, pkg));
+    extractLiterals(f.rel, code, starts, literals, LOW_PRIORITY.test(f.rel));
   }
 
   // package.json start/dev/cli-like scripts are entries too (lowest weight, capped).
