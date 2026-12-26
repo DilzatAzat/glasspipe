@@ -124,7 +124,7 @@ export function CodePreview({
           {location(path, focus)}
           {!history.length && target.symbol && <small> · {target.symbol}</small>}
         </code>
-        {source && <CopyButton text={location(path, focus)} label={focus ? '复制 path:line' : '复制路径'} />}
+        {source && <CopyButton text={location(path, focus)} label={focus ? '复制位置' : '复制路径'} />}
       </div>
       {error ? (
         <p className="notice danger" role="alert">
@@ -169,7 +169,7 @@ export function CodePreview({
               </div>
               {!!target.shared_nodes?.length && (
                 <details>
-                  <summary>共享此锚点的节点</summary>
+                  <summary>共用此处代码的步骤</summary>
                   {target.shared_nodes.map((n) => (
                     <p key={`${n.board_id}:${n.node_id}`}>{n.title}</p>
                   ))}

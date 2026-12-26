@@ -1,189 +1,179 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, FolderOpen, PanelLeft, ScanSearch, Search, TriangleAlert, WifiOff } from 'lucide-react'
-import { ActivityRadar } from './ActivityRadar'
-import type { Hierarchy, Navigate } from './hierarchy'
+import { Activity, Check, ChevronDown, Ellipsis, History, PanelLeft, Search } from 'lucide-react'
 import type { BoardActions, ProjectTarget } from './useBoards'
+import { requestHit, type Hierarchy, type Navigate } from './hierarchy'
+import { title } from './model'
 
 interface Props {
   graph: Hierarchy
   actions: BoardActions
-  navigate: Navigate
-  discover: () => void
-  search: () => void
+  go: Navigate
+  menu: string
+  setMenu: (s: string) => void
+  list: boolean
   toggle: () => void
 }
-export function BoardHeader({ graph, actions, navigate, discover, search, toggle }: Props) {
-  const { project_id, project_name, project_dir, is_demo, live_activity, projects } = graph.snapshot
-  const [menu, setMenu] = useState('')
-  const [dir, setDir] = useState('')
-  const [error, setError] = useState('')
-  const [pending, setPending] = useState(false)
+export function BoardHeader({ graph, actions, go, menu, setMenu, list, toggle }: Props) {
+  const { project_id, project_name, is_demo, projects, requests, boards } = graph.snapshot
+  const [dir, setDir] = useState(''),
+    [error, fail] = useState(''),
+    [pending, busy] = useState(false)
   const header = useRef<HTMLElement>(null)
-  const activeBoards = Object.values(graph.snapshot.boards)
-  const stale = graph.issues.filter((i) => i.state === 'stale').length
-  const missing = graph.issues.length - stale
-  const pop = (name: string) => setMenu((old) => (old === name ? '' : name))
+  const pop = (s: string) => {
+    fail('')
+    setMenu(menu === s ? '' : s)
+  }
   useEffect(() => {
     const outside = (e: PointerEvent) => {
-      if (!header.current?.contains(e.target as Node)) setMenu('')
-    }
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenu('')
+      if (menu && menu !== 'search' && !header.current?.contains(e.target as Node)) setMenu('')
     }
     window.addEventListener('pointerdown', outside)
-    window.addEventListener('keydown', escape)
-    return () => {
-      window.removeEventListener('pointerdown', outside)
-      window.removeEventListener('keydown', escape)
-    }
-  }, [])
-  async function activate(target: ProjectTarget) {
-    setPending(true)
-    setError('')
+    return () => window.removeEventListener('pointerdown', outside)
+  }, [menu, setMenu])
+  async function run(target?: ProjectTarget) {
+    busy(true)
+    fail('')
     try {
-      await actions.switchProject(target)
+      if (target) await actions.switchProject(target)
+      else await actions.rescanProject()
       setMenu('')
     } catch (e) {
-      setError(e instanceof Error ? e.message : '无法接入该项目')
+      fail(e instanceof Error ? e.message : '操作失败')
     } finally {
-      setPending(false)
+      busy(false)
     }
   }
+  const reviews = requests.filter((r) => r.state === 'review').length,
+    claimed = requests.filter((r) => r.state === 'claimed').length
+  const event = graph.edits[0]?.event
+  const seconds = event ? Math.max(0, Math.floor((Date.now() - Date.parse(event.timestamp)) / 1000)) : 0
+  const summary = reviews
+    ? `${reviews} 处改动待确认`
+    : event
+      ? `${event.agent} · ${seconds} 秒前编辑关联文件`
+      : claimed
+        ? `${claimed} 处正在处理`
+        : ''
   return (
-    <header ref={header} className="toolbar row">
-      <button className="icon-button" title="切换项目大纲" aria-label="切换项目大纲" onClick={toggle}>
-        <PanelLeft size={18} />
-      </button>
-      <div className="brand row">
-        <img src="/pipeline.svg" alt="" width={27} />
-        <span>Glasspipe</span>
-      </div>
-      <div className="popover-host project-menu">
-        <button
-          className="project-button row"
-          title={project_dir ?? project_name}
-          aria-expanded={menu === 'project'}
-          onClick={() => pop('project')}
-        >
-          <FolderOpen size={16} />
-          <strong className="truncate">{project_name}</strong>
-          {is_demo && <small>示例 · 只读</small>}
-          <ChevronDown size={14} />
+    <header ref={header}>
+      <div className="row left">
+        <button title="目录" aria-label="目录" onClick={() => pop('index')}>
+          <PanelLeft size={18} />
         </button>
-        {menu === 'project' && (
-          <div className="popover projects">
-            <h3>切换项目</h3>
-            {projects.map((project) => {
-              const p =
-                project.project_id === project_id
-                  ? {
-                      ...project,
-                      stale_count: stale,
-                      missing_count: missing,
-                      board_count: activeBoards.length,
-                      node_count: activeBoards.reduce((sum, b) => sum + b.nodes.length, 0),
-                    }
-                  : project
-              return (
-                <button
-                  key={p.project_id}
-                  disabled={pending}
-                  onClick={() => activate({ project_id: p.project_id })}
-                >
-                  <span className="row">
-                    <strong>{p.project_name}</strong>
-                    {p.is_demo && '示例 · 只读'}
-                    {p.project_id === project_id && <Check size={15} />}
-                  </span>
-                  <small>
-                    {p.board_count} 画布　{p.node_count} 节点 {p.stale_count > 0 && ` · ${p.stale_count} 待核对`}{' '}
-                    {p.missing_count > 0 && ` · ${p.missing_count} 定位失效`}
-                  </small>
-                  <code>{p.project_dir}</code>
-                </button>
-              )
-            })}
-            <form
-              className="row"
-              onSubmit={(e) => {
-                e.preventDefault()
-                void activate({ project_dir: dir.trim() })
-              }}
-            >
-              <input placeholder="接入本地项目路径…" value={dir} onChange={(e) => setDir(e.target.value)} />
-              <button className="btn primary" disabled={pending || !dir.trim()}>
-                接入
-              </button>
-            </form>
-            {error && (
-              <p className="danger" role="alert">
-                {error}
-              </p>
-            )}
-          </div>
-        )}
+        <button className="brand" onClick={() => go(graph.roots[0]?.board_id || '')}>
+          <img src="/pipeline.svg" width="31" alt="" />
+          <span>Glasspipe</span>
+        </button>
+        <button className="project" onClick={() => pop('project')}>
+          <strong>{is_demo ? '示例 · 只读' : project_name}</strong>
+          <ChevronDown size={15} />
+        </button>
       </div>
-      <button
-        className="search-trigger row"
-        aria-label="全局搜索"
-        onClick={() => {
-          setMenu('')
-          search()
-        }}
-      >
-        <Search size={16} />
-        <span className="truncate">搜索功能、报错或路径</span>
+      <button className="search" aria-label="搜索" onClick={() => pop('search')}>
+        <Search size={18} />
+        <span>搜功能、粘贴报错原文或输入文件名</span>
         <kbd>⌘ K</kbd>
       </button>
-      {!is_demo && (
-        <button
-          className="row scan-trigger"
-          aria-label="扫描发现"
-          onClick={() => {
-            setMenu('')
-            discover()
-          }}
-        >
-          <ScanSearch size={16} />
-          <span>扫描发现</span>
+      <div className="row right">
+        <button className={summary ? 'pulse' : ''} aria-label="最近改动" onClick={() => pop('activity')}>
+          {summary ? <Activity size={18} /> : <History size={17} />}
+          <span>{summary || '最近改动'}</span>
         </button>
-      )}
-      {!!graph.issues.length && (
-        <div className="popover-host">
-          <button className="health row" onClick={() => pop('health')}>
-            <TriangleAlert size={15} />
-            {[stale && `${stale} 处待核对`, missing && `${missing} 处定位失效`].filter(Boolean).join(' / ')}
-          </button>
-          {menu === 'health' && (
-            <div className="popover issues">
-              {graph.issues.map(({ board, node, state }) => (
-                <button
-                  key={`${board.board_id}:${node.id}`}
-                  onClick={() => {
-                    setMenu('')
-                    navigate(board.board_id, node.id)
-                  }}
-                >
-                  <small>
-                    {state === 'missing' ? '定位失效' : '待核对'} · {board.title}
-                  </small>
-                  <strong>{node.title}</strong>
-                </button>
-              ))}
-            </div>
-          )}
+        <button aria-label="更多" onClick={() => pop('more')}>
+          <Ellipsis size={21} />
+        </button>
+      </div>
+      {menu === 'project' && (
+        <div className="popover projects">
+          <h3>切换项目</h3>
+          {projects.map((p) => (
+            <button
+              key={p.project_id}
+              disabled={pending}
+              title={p.project_dir || ''}
+              onClick={() => run({ project_id: p.project_id })}
+            >
+              {p.is_demo ? 'Glasspipe 示例 · 只读' : p.project_name}
+              {p.project_id === project_id && <Check size={16} />}
+            </button>
+          ))}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (dir.trim()) run({ project_dir: dir.trim() })
+            }}
+          >
+            <input placeholder="连接本地项目目录…" value={dir} onChange={(e) => setDir(e.target.value)} />
+            <button disabled={pending || !dir.trim()}>接入</button>
+          </form>
+          {error}
         </div>
       )}
-      {live_activity && !is_demo && (
-        <ActivityRadar activity={live_activity} open={menu === 'activity'} toggle={() => pop('activity')} />
+      {menu === 'index' && (
+        <nav className="popover index">
+          <h3>项目目录</h3>
+          {Object.values(boards).map((b) => (
+            <div key={b.board_id}>
+              <button onClick={() => go(b.board_id)}>{b.title}</button>
+              <details>
+                <summary>{b.nodes.length} 个步骤</summary>
+                {b.nodes.map((n) => (
+                  <button key={n.id} onClick={() => go(b.board_id, n.id)}>
+                    {title(n)}
+                  </button>
+                ))}
+              </details>
+            </div>
+          ))}
+        </nav>
       )}
-      {actions.connection === 'connected' ? (
-        <span className="connected" title="实时连接正常" aria-label="实时连接正常" />
-      ) : (
-        <span className="danger row">
-          <WifiOff size={15} />
-          {actions.connection === 'reconnecting' ? '重连中' : '已断开'}
-        </span>
+      {menu === 'more' && (
+        <div className="popover more">
+          {!is_demo && (
+            <button disabled={pending} onClick={() => run()}>
+              {pending ? '正在读取…' : '重新扫描代码线索'}
+            </button>
+          )}
+          <button
+            onClick={() => {
+              toggle()
+              setMenu('')
+            }}
+          >
+            {list ? '返回图形地图' : '切换无障碍文字列表'}
+          </button>
+          <p>{actions.connection === 'connected' ? '实时连接正常' : '连接中断，正在重连…'}</p>
+          <p>
+            {graph.snapshot.mcp_connected
+              ? `MCP 已连接 ${graph.snapshot.mcp_clients.join(' / ')}`
+              : 'MCP 未连接'}
+          </p>
+          {error}
+        </div>
+      )}
+      {menu === 'activity' && (
+        <div className="popover more">
+          <h3>AI 待办与最近编辑</h3>
+          {!requests.length && !event && <p>目前没有待办或近期编辑。</p>}
+          {requests.map((r) => {
+            const n = boards[r.board_id]?.nodes.find((n) => n.id === r.node_id)
+            return (
+              <button
+                key={r.id}
+                disabled={!n}
+                onClick={() => n && go(r.board_id, r.node_id, requestHit(r, n))}
+              >
+                {r.id} · {r.node_title} ·{' '}
+                {{ open: '等待领取', claimed: '已领取', review: '待确认', done: '已通过' }[r.state]}
+              </button>
+            )
+          })}
+          {graph.edits.map(({ event, board, node }) => (
+            <button key={`${board.board_id}:${node.id}`} onClick={() => go(board.board_id, node.id)}>
+              {event.agent} 编辑关联文件 · {title(node)}
+            </button>
+          ))}
+        </div>
       )}
     </header>
   )

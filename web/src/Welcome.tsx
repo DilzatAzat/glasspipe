@@ -1,0 +1,59 @@
+import { Boxes, PencilRuler } from 'lucide-react'
+import type { SnapshotPayload } from './pipeline'
+import { CopyButton } from './CodePreview'
+import { api } from './useBoards'
+
+export function Welcome({ snapshot: s }: { snapshot: SnapshotPayload }) {
+  const scan = s.cold_start
+  const draw = '用 Glasspipe 画出这个项目的整体框架和核心流程'
+  const plan = '我想在 Glasspipe 先梳理一下我们要做的 [系统/功能] 框架和分支流程，先画蓝图暂不写代码'
+  const once = `${draw}。项目 ${s.project_name}（${s.project_dir}）。先用 GET ${api}/api/boards 确认当前项目 ID 为 ${s.project_id}，不一致就停止。只读分析仓库，返回 {version:1,boards:{live:…}} JSON 供我审核，不直接写磁盘。每张图含 board_id,title,view_mode,nodes,edges；根图 live 用 architecture，梳理 6–10 个业务模块及真实调用关系，选 1–3 条主要入口通过 child_board_id 关联 tree 子图，画出触发、判断、成功和失败。节点用 id,title,short_title,kind,trigger,outcome,anchors:[{id,path,text或symbol}],error_cases:[{condition,message,anchor_id}]，保留真实原文。边用 id,source,target,kind,label，旁路用 guard。只描述有依据的关系，不修改业务代码。`
+  return (
+    <main className="welcome">
+      <h1>欢迎接入 {s.project_name}，你想先做什么？</h1>
+      <p>
+        {scan &&
+          `已在本地识别 ${scan.entries.length} 个代码入口与 ${scan.error_literals.length} 条报错线索。`}
+        不会自动改动你的业务代码。
+      </p>
+      <div className="options">
+        <section>
+          <Boxes size={30} />
+          <h2>已有代码，快速生成项目框架图</h2>
+          <p>从入口到每个结果，沿着真实代码走一遍。</p>
+          <blockquote>{draw}</blockquote>
+          <CopyButton text={draw} label="复制给 AI" />
+          {s.mcp_connected ? (
+            <p className="connected">● MCP 已连接 {s.mcp_clients.join(' / ')}</p>
+          ) : (
+            <details>
+              <summary>MCP 未连接 · 复制客户端配置</summary>
+              <code>claude mcp add --transport http glasspipe {api}/mcp</code>
+              <div className="row wrap">
+                {Object.entries({
+                  Claude: `claude mcp add --transport http glasspipe ${api}/mcp`,
+                  Codex: `codex mcp add glasspipe --url ${api}/mcp`,
+                  Cursor: JSON.stringify({ mcpServers: { glasspipe: { url: `${api}/mcp` } } }, null, 2),
+                }).map(([label, text]) => (
+                  <CopyButton key={label} label={label} text={text} />
+                ))}
+              </div>
+            </details>
+          )}
+          <details>
+            <summary>不用 MCP？复制单次整仓建图指令</summary>
+            <CopyButton text={once} label="复制整仓指令" />
+          </details>
+        </section>
+        <section>
+          <PencilRuler size={30} />
+          <h2>新项目 / 新功能，先梳理框架蓝图</h2>
+          <p>和 AI 先理清模块和分支，再指着具体步骤让它实现。</p>
+          <blockquote>{plan}</blockquote>
+          <CopyButton text={plan} label="复制蓝图要求" />
+          <p>把 [系统/功能] 换成你想做的内容即可。</p>
+        </section>
+      </div>
+    </main>
+  )
+}

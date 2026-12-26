@@ -1,15 +1,10 @@
+import { title } from './model'
 import { useEffect, useRef, useState } from 'react'
 import { Search, X } from 'lucide-react'
 import type { BoardActions } from './useBoards'
 import type { Hierarchy } from './hierarchy'
 import type { SearchHit } from './pipeline'
 
-const names = {
-  error_case: '报错原文',
-  node: '节点',
-  discovered_entry: '扫描入口',
-  discovered_literal: '报错字面量',
-}
 const priority = (h: SearchHit) =>
   h.kind === 'error_case'
     ? 0
@@ -49,6 +44,7 @@ function localHits(graph: Hierarchy, q: string): SearchHit[] {
         }
       const fields = {
         title: n.title,
+        alias: title(n),
         anchor: n.anchors?.flatMap((a) => [a.path, a.symbol, a.text]).join(' '),
         trigger: n.trigger,
         outcome: n.outcome,
@@ -100,10 +96,42 @@ function withLine(graph: Hierarchy, hit: SearchHit): SearchHit {
   return line ? { ...hit, anchor: { ...anchor, line } } : hit
 }
 
-function breadcrumb(hit: SearchHit) {
-  const parts = hit.breadcrumb?.length ? [...hit.breadcrumb] : [hit.board_title]
-  if (hit.node_title && parts.at(-1) !== hit.node_title) parts.push(hit.node_title)
-  return parts.filter(Boolean).join(' › ')
+function cleanHits(graph: Hierarchy, results: SearchHit[]) {
+  const seen = new Set<string>(),
+    literals = new Set<string>()
+  const hits: SearchHit[] = []
+  for (const row of results) {
+    const h = withLine(graph, row),
+      a = h.anchor,
+      b = graph.snapshot.boards[h.board_id || ''],
+      n = b?.nodes.find((n) => n.id === h.node_id)
+    const key = JSON.stringify([h.board_id, h.node_id]),
+      literal = JSON.stringify([a?.path, a?.text || h.snippet])
+    const identity = h.kind === 'error_case' ? key + literal : n ? key : literal
+    if (
+      seen.has(identity) ||
+      (h.kind === 'node' && literals.has(key + literal)) ||
+      (h.kind === 'discovered_literal' && literals.has(literal))
+    )
+      continue
+    seen.add(identity)
+    if (h.kind === 'error_case') {
+      literals.add(literal)
+      literals.add(key + literal)
+    }
+    const trail = b ? graph.trail(b) : []
+    const path = trail.slice(1).map((child, i) => {
+      const owner = graph.ownerOf(trail[i], child)
+      return owner ? title(owner) : child.title
+    })
+    if (n && path.at(-1) !== title(n)) path.push(title(n))
+    hits.push({
+      ...h,
+      snippet: h.kind === 'error_case' ? a?.text || h.snippet : n ? n.title : h.snippet,
+      breadcrumb: path,
+    })
+  }
+  return hits
 }
 
 export function GlobalSearch({
@@ -122,7 +150,9 @@ export function GlobalSearch({
   const [cursor, setCursor] = useState(0)
   const dialog = useRef<HTMLDialogElement>(null)
   const q = value.trim()
-  const hits = results.map((hit) => withLine(graph, hit))
+  // The server knows source titles, but older snapshots don't index display aliases.
+  const aliases = q ? localHits(graph, q).filter((h) => h.matched_field === 'alias') : []
+  const hits = cleanHits(graph, [...results, ...aliases])
   useEffect(() => {
     dialog.current?.showModal()
   }, [])
@@ -131,9 +161,12 @@ export function GlobalSearch({
     const controller = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const { hits } = await projectRequest<{ hits: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`, {
-          signal: controller.signal,
-        })
+        const { hits } = await projectRequest<{ hits: SearchHit[] }>(
+          `/api/search?q=${encodeURIComponent(q)}`,
+          {
+            signal: controller.signal,
+          },
+        )
         if (!controller.signal.aborted) {
           setResults(hits.sort((a, b) => priority(a) - priority(b)))
           setCursor(0)
@@ -164,7 +197,7 @@ export function GlobalSearch({
         <Search size={18} />
         <input
           autoFocus
-          placeholder="搜索报错原文、功能、事件、符号或路径"
+          placeholder="搜功能、粘贴报错原文或输入文件名"
           value={value}
           onChange={(e) => {
             const value = e.target.value
@@ -174,7 +207,7 @@ export function GlobalSearch({
           }}
           onKeyDown={(e) => {
             if (!hits.length) return
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) choose(hits[cursor])
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) choose(hits[cursor] || hits[0])
             if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
               e.preventDefault()
               setCursor((cursor + (e.key === 'ArrowDown' ? 1 : -1) + hits.length) % hits.length)
@@ -188,21 +221,21 @@ export function GlobalSearch({
       <div className="search-results" role="listbox">
         {!hits.length && (
           <p className="empty">
-            {q ? '暂无匹配项，试试关键词或错误码。' : `在 ${graph.snapshot.project_name} 的地图和扫描索引中查找`}
+            {q ? '暂无匹配项，试试关键词或错误码。' : `在 ${graph.snapshot.project_name} 的地图和代码中查找`}
           </p>
         )}
         {hits.map((h, i) => (
           <button key={i} role="option" aria-selected={i === cursor} onClick={() => choose(h)}>
-            <span className="meta">
-              {names[h.kind]}　{breadcrumb(h)}
-            </span>
             <strong>{h.snippet}</strong>
-            {h.anchor && (
-              <code>
-                {h.anchor.path}
-                {h.anchor.line && `:${h.anchor.line}`}
-              </code>
-            )}
+            <span className="meta">
+              {h.breadcrumb?.join(' › ') || '代码线索'}
+              {h.anchor && (
+                <code title={h.anchor.path}>
+                  {h.anchor.path.split('/').pop()}
+                  {h.anchor.line && `:${h.anchor.line}`}
+                </code>
+              )}
+            </span>
           </button>
         ))}
       </div>

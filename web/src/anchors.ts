@@ -31,23 +31,32 @@ export function targets(node: PipelineNode, freshness?: NodeFreshness): Target[]
   return (node.anchors ?? []).map((a) => ({
     ...a,
     anchor_id: a.id,
-    issue: freshness?.state === 'missing' ? freshness.reason || '定位失效' : undefined,
+    issue: freshness?.state === 'missing' ? freshness.reason || '找不到原文件' : undefined,
   }))
 }
 
 export function errorIndex(node: PipelineNode, hit?: SearchHit) {
   if (hit?.kind !== 'error_case') return -1
   const errors = node.error_cases ?? []
-  const exact = errors.findIndex((e) => e.message === hit.anchor?.text)
-  if (exact !== -1) return exact
-  const index = errors.findIndex((e) => hit.snippet.includes(e.message))
-  if (index !== -1) return index
-  return errors.findIndex(
-    (e) => e.message.includes(hit.snippet) || e.condition === hit.snippet || e.code === hit.snippet,
-  )
+  const exact = errors.filter((e) => e.message === hit.anchor?.text)
+  const matches = exact.length
+    ? exact
+    : errors.filter(
+        (e) =>
+          hit.snippet.includes(e.message) ||
+          e.message === hit.snippet ||
+          e.condition === hit.snippet ||
+          e.code === hit.snippet,
+      )
+  // Duplicate wording can describe different conditions; let the user disambiguate.
+  return matches.length === 1 ? errors.indexOf(matches[0]) : -1
 }
 
-export function targetFor(anchors: Target[], error?: ErrorCase, source?: SearchHit['anchor']): Target | undefined {
+export function targetFor(
+  anchors: Target[],
+  error?: ErrorCase,
+  source?: SearchHit['anchor'],
+): Target | undefined {
   const linked = error?.anchor_id && anchors.find((a) => a.anchor_id === error.anchor_id)
   const literal = error && anchors.find((a) => a.text === error.message)
   const hit =
@@ -59,7 +68,8 @@ export function targetFor(anchors: Target[], error?: ErrorCase, source?: SearchH
         (!source.symbol || a.symbol === source.symbol),
     ) ??
       anchors.find((a) => a.path === source.path))
-  const a = linked || literal || hit || anchors.find((a) => !invalid(a) && a.kind !== 'directory') || anchors[0]
+  const a =
+    linked || literal || hit || anchors.find((a) => !invalid(a) && a.kind !== 'directory') || anchors[0]
   if (!a) return
   const line = source?.path === a.path ? source.line : undefined
   if (error) {
@@ -80,7 +90,9 @@ export function targetFor(anchors: Target[], error?: ErrorCase, source?: SearchH
 export function occurrences(a: Target, file?: FileReadResponse) {
   // Once the file has been read, only this request's matches are evidence.
   const matches = file
-    ? (file.matches ?? []).filter((m) => !(a.text && !a.symbol && m.match_kind === 'symbol')).map((m) => m.line)
+    ? (file.matches ?? [])
+        .filter((m) => !(a.text && !a.symbol && m.match_kind === 'symbol'))
+        .map((m) => m.line)
     : (a.match_lines ?? [])
   const lines = [...new Set(matches)].sort((x, y) => x - y)
   const shared = a.shared_nodes?.length ?? 0

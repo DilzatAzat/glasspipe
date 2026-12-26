@@ -1,189 +1,229 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowUpRight, FileCode2, Layers, Search } from 'lucide-react'
+import { ArrowLeft, Map as MapIcon, X } from 'lucide-react'
 import { BoardHeader } from './BoardHeader'
-import { OutlineSidebar } from './OutlineSidebar'
-import { FlowWorkspace } from './FlowWorkspace'
-import { Discovery, DiscoveryDetail } from './Discovery'
+import { CodePreview } from './CodePreview'
 import { GlobalSearch } from './GlobalSearch'
+import { Guide, MapView } from './MapView'
 import { NodeInspector } from './NodeInspector'
-import { hierarchy } from './hierarchy'
-import type { PipelineBoard, SearchHit, SnapshotPayload } from './pipeline'
+import { Welcome } from './Welcome'
+import { hierarchy, type Navigate } from './hierarchy'
+import { title, topology } from './model'
+import type { PipelineBoard, PipelineNode, SearchHit, SnapshotPayload } from './pipeline'
 import { switchedMessage, useBoards, type BoardActions } from './useBoards'
 
+interface Frame {
+  board: string
+  via?: string
+  open?: string[]
+}
 interface Selection {
   board?: string
   node?: string
-  discovery?: boolean
   hit?: SearchHit
-  sequence: number
+  serial: number
 }
-
-function Overview({
-  snapshot,
-  board,
-  goSearch,
-  discover,
-}: {
-  snapshot: SnapshotPayload
-  board?: PipelineBoard
-  goSearch: () => void
-  discover: () => void
-}) {
-  const states = board?.nodes.map((n) => snapshot.node_freshness[`${board.board_id}:${n.id}`]?.state) ?? []
-  const entries = snapshot.is_demo ? [] : (snapshot.cold_start?.entries ?? [])
-  const alerts = [states.filter((s) => s === 'stale').length, states.filter((s) => s === 'missing').length]
-  const anchored = board?.nodes.filter((n) => n.anchors?.length).length ?? 0
-  return (
-    <div className="overview">
-      <Layers size={22} />
-      <h2>{board ? '画布概览' : '项目概览'}</h2>
-      <p>
-        {board?.description ||
-          (board ? '选择一个模块，查看行为、源码与上下游。' : '选择一个入口或报错，在这里核对真实源码。')}
-      </p>
-      {board && (
-        <section>
-          <h3>
-            <FileCode2 size={15} />
-            源码锚点
-          </h3>
-          <p>
-            {anchored} / {board.nodes.length} 个节点关联源码
-          </p>
-          {alerts.some(Boolean) && (
-            <p className="notice">
-              {[alerts[0] && `${alerts[0]} 待核对`, alerts[1] && `${alerts[1]} 定位失效`]
-                .filter(Boolean)
-                .join(' / ')}
-            </p>
-          )}
-        </section>
-      )}
-      {!!entries.length && (
-        <section>
-          <h3>扫描入口</h3>
-          {entries.slice(0, 3).map((e) => (
-            <p key={e.id}>{e.label}</p>
-          ))}
-          <button className="link" onClick={discover}>
-            查看扫描发现 <ArrowUpRight size={14} />
-          </button>
-        </section>
-      )}
-      <button className="btn" onClick={goSearch}>
-        <Search size={16} />
-        搜索报错或功能 <kbd>⌘ K</kbd>
-      </button>
-    </div>
-  )
-}
-
-function ProjectWorkspace({ snapshot, actions }: { snapshot: SnapshotPayload; actions: BoardActions }) {
-  const graph = useMemo(() => hierarchy(snapshot), [snapshot])
+function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; actions: BoardActions }) {
+  const [tick, refresh] = useState(0)
+  useEffect(() => {
+    if (!s.live_activity) return
+    const timer = setInterval(() => refresh((t) => t + 1), 3000)
+    return () => clearInterval(timer)
+  }, [s.live_activity])
+  const graph = useMemo(() => hierarchy(s), [s, tick])
   const [drafts] = useState(() => new Map<string, string>())
-  const [selection, setSelection] = useState<Selection>({ sequence: 0 })
-  const [outline, setOutline] = useState(() => window.innerWidth > 1050)
-  const [search, setSearch] = useState(false)
-  const board = !selection.discovery ? (snapshot.boards[selection.board ?? ''] ?? graph.roots[0]) : undefined
-  const node = board?.board_id === selection.board ? board?.nodes.find((n) => n.id === selection.node) : undefined
-  const navigate = (id: string, nodeId?: string, hit?: SearchHit) =>
-    setSelection((prev) => ({ board: id, node: nodeId, hit, sequence: prev.sequence + 1 }))
-  const discover = () => setSelection((prev) => ({ discovery: true, sequence: prev.sequence + 1 }))
-  const openSearch = () => setSearch(true)
-  const choose = (hit: SearchHit) => {
-    setSearch(false)
-    if (hit.board_id && hit.node_id && snapshot.boards[hit.board_id]?.nodes.some((n) => n.id === hit.node_id))
-      navigate(hit.board_id, hit.node_id, hit)
-    else if (hit.anchor && !snapshot.is_demo)
-      setSelection((prev) => ({ discovery: true, hit, sequence: prev.sequence + 1 }))
+  const [stack, setStack] = useState<Frame[]>([]),
+    [menu, setMenu] = useState(''),
+    [list, toggle] = useState(false)
+  const [selection, select] = useState<Selection>({ serial: 0 })
+  const current = s.boards[stack.at(-1)?.board || '']
+  const board = current || graph.roots[0],
+    frames = current ? stack : board ? [{ board: board.board_id }] : []
+  const node =
+      board?.board_id === selection.board ? board?.nodes.find((n) => n.id === selection.node) : undefined,
+    hit = selection.hit
+  const inspect = (node?: string, hit?: SearchHit, id = board?.board_id) =>
+    select((old) => ({ board: id, node, hit, serial: old.serial + 1 }))
+  const close = () => inspect()
+  const go: Navigate = (id, nodeId, hit) => {
+    const b = s.boards[id]
+    setMenu('')
+    const trail = graph.trail(b)
+    setStack(
+      trail.map((item, i) => ({
+        board: item.board_id,
+        via: i ? graph.ownerOf(trail[i - 1], item)?.id : undefined,
+        open: item === b && nodeId ? openTo(item, nodeId) : undefined,
+      })),
+    )
+    inspect(nodeId, hit, id)
+  }
+  function back(length: number) {
+    setStack(frames.slice(0, length))
+    close()
   }
   useEffect(() => {
-    const shortcut = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement
-      const typing = target?.matches('input, textarea, select, [contenteditable=true]')
-      if (
-        ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') ||
-        (e.key === '/' && !typing && !e.ctrlKey && !e.metaKey)
-      ) {
+    const keys = (e: KeyboardEvent) => {
+      if (e.isComposing) return
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
-        setSearch(true)
-      } else if (e.key === 'Escape' && !search && !typing && (node || selection.hit) && !e.defaultPrevented) {
-        setSelection((prev) => ({ ...prev, node: undefined, hit: undefined }))
+        setMenu('search')
+      }
+      if (e.key === 'Escape') {
+        if (menu) setMenu('')
+        else if (node || hit) close()
+        else if (frames.length > 1) back(frames.length - 1)
       }
     }
-    window.addEventListener('keydown', shortcut)
-    return () => window.removeEventListener('keydown', shortcut)
-  }, [search, node, selection.hit])
+    window.addEventListener('keydown', keys)
+    return () => window.removeEventListener('keydown', keys)
+  })
+  function choose(h: SearchHit) {
+    setMenu('')
+    if (h.board_id && h.node_id) go(h.board_id, h.node_id, h)
+    else if (h.anchor) inspect(undefined, h)
+  }
+  function openTo(b: PipelineBoard, id?: string) {
+    const t = topology(b),
+      path = id ? t.path(id).slice(0, -1) : [t.decision]
+    return [...new Set([...t.roots.map((n) => n.id), ...path])]
+  }
+  function enter(n: PipelineNode) {
+    const child = graph.children.get(n)!,
+      existing = frames.findIndex((f) => f.board === child.board_id)
+    if (existing >= 0) return back(existing + 1)
+    setStack([...frames, { board: child.board_id, via: n.id }])
+    close()
+  }
+  const tree = board?.view_mode === 'tree',
+    t = board && topology(board)
+  const project =
+    board?.title.replace(/\s*[（(]v?\d+(?:\.\d+)*[）)]$/, '').replace(/\s*(系统)?架构(图)?$/, '') ||
+    s.project_name
+  const crumbs = frames.flatMap((f, i) => {
+    const parent = s.boards[frames[i - 1]?.board],
+      via = parent?.nodes.find((n) => n.id === f.via)
+    if (!i) return [{ text: '项目地图', level: 1 }]
+    const result = [{ text: via ? title(via) : s.boards[f.board]?.title, level: i + 1 }]
+    if (parent?.view_mode === 'tree' && via) {
+      const entry = topology(parent).entry
+      if (entry && title(entry) === '首页' && via !== entry) result.unshift({ text: title(entry), level: i })
+    }
+    return result
+  })
+  const [line, jump] = useState<number>()
   return (
-    <div className="app-shell">
+    <>
       <BoardHeader
-        graph={graph}
-        actions={actions}
-        navigate={navigate}
-        discover={discover}
-        search={openSearch}
-        toggle={() => setOutline(!outline)}
+        {...{ graph, actions, go, menu, setMenu, list }}
+        toggle={() => {
+          if (list && node && tree)
+            setStack([...frames.slice(0, -1), { ...frames.at(-1)!, open: openTo(board, node.id) }])
+          toggle(!list)
+        }}
       />
-      {actions.projectChanged && (
-        <div className="notice row" role="alert">
-          {switchedMessage}
-          <button className="link ml-auto" onClick={actions.dismissChange}>
-            知道了
-          </button>
-        </div>
-      )}
-      <div className="shell-grid" data-outline={outline}>
-        {outline && (
-          <OutlineSidebar
-            graph={graph}
-            path={graph.trail(board)}
-            selected={node?.id}
-            navigate={navigate}
-            discover={discover}
-          />
-        )}
-        {board ? (
-          <FlowWorkspace key={board.board_id} graph={graph} board={board} selected={node?.id} navigate={navigate} />
-        ) : (
-          <Discovery snapshot={snapshot} choose={choose} selected={selection.hit} rescan={actions.rescanProject} />
-        )}
-        <aside className="inspector" aria-label="详情工作台" key={selection.sequence}>
-          {node && board ? (
-            <NodeInspector
-              graph={graph}
-              board={board}
-              node={node}
-              drafts={drafts}
-              navigate={navigate}
-              actions={actions}
-              hit={selection.hit}
-            />
-          ) : selection.hit?.anchor && !board ? (
-            <DiscoveryDetail projectRequest={actions.projectRequest} hit={selection.hit} snapshot={snapshot} />
+      <div className="workspace">
+        {!board ? (
+          s.is_demo ? (
+            <main>示例 · 只读</main>
           ) : (
-            <Overview snapshot={snapshot} board={board} goSearch={openSearch} discover={discover} />
-          )}
-        </aside>
+            <Welcome snapshot={s} />
+          )
+        ) : (
+          <main key={board.board_id} className={tree ? 'tree' : 'system'}>
+            {(tree || frames.length > 1) && (
+              <nav className="crumbs">
+                <ArrowLeft size={16} />
+                {crumbs.map(({ text, level }, i) => (
+                  <button key={i} onClick={() => back(level)}>
+                    {text}
+                  </button>
+                ))}
+              </nav>
+            )}
+            <h1>{tree ? `${t.action}后，会发生什么？` : `${project} 是怎么工作的？`}</h1>
+            {!tree && (
+              <p className="intro">
+                {t.entry && t.edges.length ? `从${title(t.entry)}出发，沿箭头看各模块如何配合。` : ''}
+                点开模块，查看内部流程或提要求。
+              </p>
+            )}
+            <MapView
+              {...{ board, graph, list, enter }}
+              selected={node?.id}
+              details={(n) => inspect(n.id)}
+              open={frames.at(-1)?.open ?? openTo(board)}
+              setOpen={(open) => {
+                close()
+                setStack([...frames.slice(0, -1), { ...frames.at(-1)!, open }])
+              }}
+            />
+            {!tree && <Guide {...{ graph, board, go }} />}
+          </main>
+        )}
+        {node ? (
+          <NodeInspector
+            key={JSON.stringify([selection.serial, node.id, node.error_cases, node.planned])}
+            {...{ board, node, hit, actions, close, drafts }}
+            snapshot={s}
+          />
+        ) : (
+          !selection.node &&
+          hit?.anchor && (
+            <aside className="drawer">
+              <button className="close" onClick={close}>
+                <X />
+              </button>
+              <h3>{hit.snippet}</h3>
+              <CodePreview
+                key={`${selection.serial}:${line}`}
+                target={hit.anchor}
+                explicitLine={line ?? (hit.kind === 'discovered_entry' ? hit.anchor.line : undefined)}
+                onLine={jump}
+                projectRequest={actions.projectRequest}
+              />
+            </aside>
+          )
+        )}
       </div>
-      {search && (
+      <footer>
+        <MapIcon size={16} />
+        {tree
+          ? '高亮的是你选中的路径，不是线上运行记录。　 Esc 返回上一步'
+          : board
+            ? '实线表示业务关系，虚线表示部署或旁路。加号后的数字是展开后可看的直接选项数。'
+            : '项目地图保存在本机。'}
+        {actions.connection !== 'connected' && <strong>连接中断，正在重连…</strong>}
+      </footer>
+      {menu === 'search' && (
         <GlobalSearch
-          projectRequest={actions.projectRequest}
           graph={graph}
-          close={() => setSearch(false)}
-          choose={choose}
+          projectRequest={actions.projectRequest}
+          close={() => setMenu('')}
+          choose={(h) => {
+            jump(undefined)
+            choose(h)
+          }}
         />
       )}
-    </div>
+    </>
   )
 }
-
 export function App() {
-  const actions = useBoards()
-  if (!actions.snapshot)
-    return (
-      <p className="boot" role="status">
-        {actions.failed ? '暂时无法连接 Glasspipe 服务，正在重试。' : '正在读取项目地图…'}
-      </p>
-    )
-  return <ProjectWorkspace key={actions.snapshot.project_id} snapshot={actions.snapshot} actions={actions} />
+  const actions = useBoards(),
+    s = actions.snapshot
+  return (
+    <>
+      {actions.projectChanged && (
+        <button className="toast" onClick={actions.dismissChange}>
+          {switchedMessage}
+          <X />
+        </button>
+      )}
+      {s ? (
+        <Workspace key={s.project_id} snapshot={s} actions={actions} />
+      ) : (
+        <div className="loading">{actions.failed ? '无法连接项目服务，正在重试…' : '正在打开项目地图…'}</div>
+      )}
+    </>
+  )
 }
