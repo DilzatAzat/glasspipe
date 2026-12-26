@@ -1,34 +1,30 @@
 # TASK_BOARD — Glasspipe
 
-- **最后更新时间**：2026-12-26 19:45
-- **当前定位**：锚定真实源码的可下钻项目行为地图 + 人与 AI 共用的上下文与交接层（不做执行引擎、不做 Jira 式任务完成度看板、不做无锚点静态图）
-- **当前阶段**：V0.6 核心重构（一等项目隔离、行级防腐 `CodeAnchor`、按边驱动条件分支视图、全局搜索与零 LLM 冷启动）已完成验收并推送 GitHub
+- **最后更新时间**：2026-12-26 21:28
+- **核心定位**：面向开发者与团队内部工程师的**「可视化项目框架图 & AI 协同蓝图工作台」**——既能把已有代码还原成一眼看懂的全宽架构图与渐进展开业务树（快速理解项目 + 验收 AI 改动），也能在新项目动工前和 AI 一起梳理框架蓝图、指着模块派活落地。
+- **当前阶段**：V1.0 全宽正交路线图、渐进分支树、蓝图规划态与免搬运 AI 协同闭环开发中
 - **仓库路径**：`/Users/dilzay/projects/glasspipe`
 - **GitHub 远端**：`https://github.com/DilzatAzat/glasspipe`（每次里程碑合入 `main` 后自动推送 `origin/main`）
 - **接口契约**：[docs/CONTRACT.md](docs/CONTRACT.md)
 
 ## 当前正在做
-- 无（V0.6 已通过全栈构建、125 项服务端回归测试、46 项前端断言与真实 Chrome 跨三仓端到端验收，`http://localhost:5173` 在线运行中）
+- **Leader**：写入 V1.0 契约 [docs/CONTRACT.md](docs/CONTRACT.md)，创建隔离 worktree 并行派发：
+  - **T-1226-12（Claude Code / `v10-server`）**：新增 `planned`（规划中/待实现）蓝图节点状态；新增跨客户端 AI 待办指令队列 `requests.ts`（REST + MCP `list_requests / claim_request / complete_request` + `glasspipe_next` Prompt）；新增安全 `GET /api/diff` 改动对比接口；内置 `map_project`（已有项目自动出图）与 `design_blueprint`（新项目框架梳理）MCP Prompts 及 `get_cold_start_context` 工具；编写团队开箱即用的 `skills/glasspipe/SKILL.md` 与中文 `README.md`
+  - **T-1226-13（Codex / `v10-web`）**：按已确认的两张概念图重构前端——全宽空间正交系统地图（`《X 是怎么工作的？》`）+ 底部「试走真实路线 / AI 刚刚改了哪」引导条；`+N / −` 渐进式共享圆角树干分支图（`《X 后，会发生什么？》`，虚线挂旁路，彻底消灭“分支续接”和全屏灰白堆叠表单）；按需滑出右侧简洁抽屉（黑话清零、一行折叠源码与内联 `git diff`、精确单报错范围、`标记给 AI` 队列 + `复制要求` 双通道）；面向团队工程师的「已有项目出图 vs 新项目梳框架」零门槛空状态引导
 
 ## 下一步待办（按优先级）
-1. **基于 V0.6 真实多项目日常使用持续打磨细节**：
-   - 在 `EdgeKind` 中视需要补充显式 `guard` 旁路边类型替代标题关键词启发式分组
-   - 为离线已注册项目在 `ProjectSummary` 中补充 `is_offline` 状态展示
-2. **V0.7 双通道 MCP 租约交接与开源即插即用分发**：
-   - 带 30 分钟无活动自动回收租约的多客户端 MCP `Intent (open → claimed → review → done)` 领单与回写工具
-   - `npx glasspipe`（Stdio/HTTP 双模 MCP 桥接 + 一键注入 Claude Code / Codex / Cursor 规则）与开源 `README.md`
+1. **双端交叉审查（T-1226-14 / T-1226-15）**：核对 V1.0 前后端接口、蓝图态与已有项目态切换、视觉还原度与交互防错
+2. **合入验收与视觉对比**：在真实 Chrome 对 `skill-platform`、`tripo-developer-platform-audit` 及全新未建图项目截图对比概念稿，零报错后推送 `origin/main`
+3. **V1.1 后续规划**：`npx glasspipe` 单包 CLI 发布与团队一键共享只读静态架构 HTML 导出
 
 ## 已完成里程碑摘要
-- [x] **V0.6 核心定位重构与工程闭环（`T-1226-01` ~ `T-1226-07`）**：
-  - **多项目隔离与热切换**：`~/.glasspipe` 外置无侵入存储、左上角项目下拉热切换与接入本地路径、独立只读 `demo` 保护、并发请求固定项目上下文与 `409` 防串仓、`skill-platform`（40 节点）与 `AuditBot`（34 节点）分仓 100% 源码解析（`0 missing`）
-  - **行级 `CodeAnchor` 与零 LLM 防腐化**：`GET /api/file` 突破 400 行截断直跳大文件目标行窗口、同文件多处命中与跨分支共享引用影响提醒、批量 Git 漂移检测（`ok / stale / missing / unverified`）与人工核对 `POST .../verify`、局部增量修图 `upsert_nodes` 与 `check_drift` MCP 工具
-  - **按 `edges` 驱动的条件分支工作面与冷启动**：移除四态假工单状态灯与全项目 Agent 猜测兜底；统一三栏工作面按 `board.edges` 展示并列条件分叉、汇合与旁路保护；`⌘K` 全局搜报错/事件秒跳分支；零 LLM 去注释冷启动扫描真实路由、飞书事件、MCP 工具与报错字面量；精准范围短任务包交接
-- [x] **三端定位与架构深度会商**（`T-1225-09` ~ `T-1225-12`）
-- [x] **V0.1 ~ V0.5 基础迭代**（`6655cba` → `6fa9668`）
+- [x] **开源标杆深度调研与视觉概念原型确认（`T-1226-08` ~ `T-1226-11`）**：确立全宽正交地图 + 渐进分支树 + 团队理解/规划双场景定位
+- [x] **V0.6 多项目隔离与行级 `CodeAnchor` 地基**（`1fa708c`）：`~/.glasspipe` 无侵入分仓、行窗口读取、批量 Git 漂移检测、125 项服务端回归测试
+- [x] **V0.1 ~ V0.5 早期演进**（`6655cba` → `6fa9668`）
 
 ## 阻塞项
 - 无
 
 ## 有效约束
-- **无侵入与防串仓**：外部无 `.pipeline/boards.json` 的仓库统一存于 `~/.glasspipe/projects/<id>/`（带 `meta.json` 归属校验），绝不在外部仓库写未跟踪文件，绝不把内置示例写进真实项目
-- **证据驱动**：常态不画绿灯；纯 `Read`、无文件 `Bash` 与闲置进程不点亮模块；源码 `missing` 或只读 `demo` 禁止伪造代码改造指令
+- **零工程黑话**：界面严禁出现“锚点 / 待核对 / 定位失效 / 扫描发现 / 分支续接 / 存为备忘”等内部术语；未写代码的蓝图节点显示「规划中」而非报错
+- **无侵入与跨客户端通用**：外部仓库零 `.pipeline/` 污染；同时支持 Ghostty+tmux CLI（Claude Code / Codex / Antigravity）与桌面客户端（Cursor / Claude Desktop）
