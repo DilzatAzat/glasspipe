@@ -607,11 +607,20 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
   // ---------------------------------------------------------------------------
 
   server.on('upgrade', (req, socket, head) => {
+    let gone = false;
+    const onGone = () => {
+      gone = true;
+    };
+    // Keep an error listener on the raw upgrade socket so client TCP resets (e.g. Chrome
+    // aborting a rejected 403/404 upgrade or mid-navigation) never crash the daemon process.
+    socket.on('error', onGone);
+    socket.once('close', onGone);
     void (async () => {
       const url = new URL(req.url ?? '/', 'http://glasspipe.local');
       const refuse = (status: number, message: string, headers: Record<string, string> = {}) => {
-        if (socket.writable) {
-          socket.end(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\nCache-Control: no-store\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\r\n')}\r\n\r\n`);
+        if (socket.writable && !socket.destroyed) {
+          const extra = Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('');
+          socket.end(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\nCache-Control: no-store\r\n${extra}\r\n`);
         }
       };
       const decision = policy.check(req);
@@ -631,21 +640,12 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       }
       // The client may leave while a cold project loads: remember it, and release the lease
       // if it arrives after the socket is gone (handleProjectUpgrade releases otherwise).
-      let gone = false;
-      const onGone = () => {
-        gone = true;
-      };
-      socket.once('close', onGone);
-      socket.once('error', onGone);
       let lease: Lease;
       try {
         lease = await manager.acquire(id, 'ws');
       } catch (err) {
-        socket.off('close', onGone);
         const status = err instanceof ProjectError ? err.status : 400;
         return refuse(status, status === 503 ? 'Service Unavailable' : status === 404 ? 'Not Found' : 'Bad Request');
-      } finally {
-        socket.off('error', onGone);
       }
       socket.off('close', onGone);
       if (gone || socket.destroyed || state !== 'ready') {

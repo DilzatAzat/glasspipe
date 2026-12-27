@@ -446,7 +446,7 @@ export interface MacroPhase {
 
 2. **REST API (`daemon` mode; `?project` is UI URL only, APIs use `?project_id`)**:
    - Unified error format: `{ error: string, code: ErrorCode, project_id?: string, retryable?: boolean }`.
-     Standard codes: `PROJECT_REQUIRED` (400), `INVALID_SELECTOR` (400), `DEMO_READ_ONLY` (403), `ACCESS_DENIED` (403), `PROJECT_UNKNOWN` (404), `NOT_FOUND` (404), `PROJECT_MISMATCH` (409), `REQUEST_REVISION_CONFLICT` (409), `OWNER_CONFLICT` (409), `RUN_FINISHED` (409), `PROJECT_OFFLINE` (503), `DAEMON_DRAINING` (503).
+     Standard codes: `PROJECT_REQUIRED` (400), `INVALID_SELECTOR` (400), `INVALID_INPUT` (400), `DEMO_READ_ONLY` (403), `ACCESS_DENIED` (403), `PROJECT_UNKNOWN` (404), `NOT_FOUND` (404), `METHOD_NOT_ALLOWED` (405), `PROJECT_MISMATCH` (409), `REQUEST_REVISION_CONFLICT` (409), `REQUEST_STATE_CONFLICT` (409), `OWNER_CONFLICT` (409), `RUN_FINISHED` (409), `RUN_LIMIT` (409), `UNSUPPORTED_MEDIA_TYPE` (415), `INTERNAL` (500), `PROJECT_OFFLINE` (503), `DAEMON_STARTING` (503), `DAEMON_DRAINING` (503), `REGISTRY_CORRUPT` (503).
    - Reject empty (`?project_id=`) or duplicate (`?project_id=a&project_id=b`) query params with `400 INVALID_SELECTOR`.
    - `POST /api/projects/resolve`: `{ project_dir }` or `{ project_id }` → `201` (created) / `200` (existing):
      `{ project_id, project_name, project_dir, is_demo, created, url }` (`url` = `http://127.0.0.1:<port>/?project=<encoded>`). Never broadcasts a global switch.
