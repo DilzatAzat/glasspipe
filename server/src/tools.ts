@@ -4,18 +4,23 @@ import { z } from 'zod';
 import { autoLayout } from './layout.js';
 import { defaultBoardTitle } from './seed.js';
 import { summarizeChildBoard } from './rollup.js';
-import { anchorsFromModulePath, cleanAnchors, modulePathFromAnchors } from './anchors.js';
+import { anchorsFromModulePath, cleanAnchors, effectiveAnchors, modulePathFromAnchors } from './anchors.js';
 import { readGitState } from './freshness.js';
 import type { ProjectContext, ProjectManager } from './projects.js';
 import { StoreError, type MutationResult } from './store.js';
 import { cleanFiles } from './requests.js';
 import {
   AI_REQUEST_STATES,
+  BOARD_DIMENSIONS,
   BOARD_VIEW_MODES,
   EDGE_KINDS,
   NODE_KINDS,
   NODE_STATUSES,
+  STATE_EFFECTS,
+  boardDimension,
   type CodeAnchor,
+  type StateEffect,
+  type TraceStep,
   type HumanNote,
   type PipelineBoard,
   type PipelineEdge,
@@ -94,6 +99,96 @@ const edgeSchema = z.object({
   label: z.string().optional().describe('Condition or protocol, e.g. "404 私有或不存在" or "JSON-RPC".'),
   kind: edgeKind.optional(),
 });
+const dimension = z
+  .enum(BOARD_DIMENSIONS)
+  .nullable()
+  .describe('"journey" = 用户全流程 (what people do and see), "architecture" = 系统架构 (how the parts connect). null clears it (inferred from board_id).');
+const stateEffect = z
+  .enum(STATE_EFFECTS)
+  .nullable()
+  .describe('What the step does to the user\'s state: "navigate" (normal next step, default), "return" (back to a global state such as 首页 / 待命, set return_target), "inline" (toggles in place, e.g. theme), "silent" (quietly ignored). null clears it.');
+const returnTarget = z.string().max(40).nullable().describe('Where a "return" lands, e.g. "首页". "" or null clears it.');
+const traceSchema = z
+  .array(
+    z.object({
+      stage: z.string().trim().min(1).max(40).describe('Stage tag, e.g. 前端界面 / 飞书入口 / 接口路由 / 意图判断 / 核心服务 / 数据存储 / 外部服务 / 用户看到.'),
+      title: z.string().trim().min(1).max(200).describe('What happens at this step, in plain words.'),
+      detail: z.string().trim().max(500).optional().describe('HTTP route, card type, condition, table…'),
+      anchor_id: z.string().trim().min(1).optional().describe('Id of one of this node\'s anchors, so the step opens that code line. Omit for a step with no code of its own.'),
+    }),
+  )
+  .max(30)
+  .describe('Ordered behind-the-scenes steps (white-box timeline). [] clears it.');
+
+/** Board dimension patch: undefined keeps, null clears. */
+function applyDimension(board: PipelineBoard, value: 'journey' | 'architecture' | null | undefined): void {
+  if (value === undefined) return;
+  if (value === null) delete board.dimension;
+  else board.dimension = value;
+}
+
+/** Cleans trace steps: trimmed text, empty optional fields dropped. */
+function cleanTrace(steps: TraceStep[]): TraceStep[] {
+  return steps.map((t) => ({
+    stage: t.stage.trim(),
+    title: t.title.trim(),
+    ...(t.detail?.trim() ? { detail: t.detail.trim() } : {}),
+    ...(t.anchor_id?.trim() ? { anchor_id: t.anchor_id.trim() } : {}),
+  }));
+}
+
+/** Node fields for a full (re)write: only what was given. */
+function stateFields(input: { state_effect?: StateEffect | null; return_target?: string | null; trace?: TraceStep[] }) {
+  const rt = input.return_target?.trim();
+  return {
+    ...(input.state_effect ? { state_effect: input.state_effect } : {}),
+    ...(rt ? { return_target: rt } : {}),
+    ...(input.trace && input.trace.length > 0 ? { trace: cleanTrace(input.trace) } : {}),
+  };
+}
+
+/** Partial update of an existing node: undefined keeps, null / "" / [] clears. */
+function applyStateFields(node: PipelineNode, input: { state_effect?: StateEffect | null; return_target?: string | null; trace?: TraceStep[] }): void {
+  if (input.state_effect !== undefined) {
+    if (input.state_effect === null) delete node.state_effect;
+    else node.state_effect = input.state_effect;
+  }
+  if (input.return_target !== undefined) {
+    const rt = input.return_target?.trim();
+    if (rt) node.return_target = rt;
+    else delete node.return_target;
+  }
+  if (input.trace !== undefined) {
+    if (input.trace.length > 0) node.trace = cleanTrace(input.trace);
+    else delete node.trace;
+  }
+}
+
+/**
+ * Anchor ids are unique within a node, and every trace step's anchor_id names exactly one
+ * of the node's anchors (as they will be stored, i.e. after normalization). The same id
+ * on different nodes is fine. Throws inside the mutator, so the whole write is rolled back.
+ */
+function checkTraceAnchors(nodes: PipelineNode[], hint = ''): void {
+  for (const n of nodes) {
+    const stored = effectiveAnchors(n);
+    const count = new Map<string, number>();
+    for (const a of stored) if (a.id) count.set(a.id, (count.get(a.id) ?? 0) + 1);
+    const dup = [...count].filter(([, c]) => c > 1).map(([id]) => id);
+    if (dup.length > 0) {
+      throw new StoreError(`Node "${n.id}": anchor id${dup.length > 1 ? 's' : ''} ${dup.map((d) => `"${d}"`).join(', ')} used by more than one anchor. Give each anchor of a node its own id.`);
+    }
+    if (!n.trace?.length) continue;
+    for (const t of n.trace) {
+      if (t.anchor_id && !count.has(t.anchor_id)) {
+        throw new StoreError(
+          `Node "${n.id}": trace step "${t.title}" references anchor_id "${t.anchor_id}", which is not one of its anchors (${[...count.keys()].join(', ') || 'none with ids'}).${hint}`,
+        );
+      }
+    }
+  }
+}
+
 const humanNotes = z
   .array(
     z.object({
@@ -254,6 +349,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
         title: z.string().min(1).optional().describe('Display title. Keeps the existing title if omitted.'),
         description: z.string().optional().describe('Short summary of the system. Keeps the existing one if omitted.'),
         view_mode: viewMode.optional(),
+        dimension: dimension.optional(),
         parent_board_id: parentRef.optional().describe('Board this one drills down from. null clears it.'),
         parent_node_id: parentRef.optional().describe('Node on the parent board that links here. null clears it.'),
         nodes: z
@@ -271,6 +367,9 @@ export function createMcpServer(manager: ProjectManager): McpServer {
               trigger: trigger.optional(),
               outcome: outcome.optional(),
               error_cases: errorCases.optional(),
+              state_effect: stateEffect.optional(),
+              return_target: returnTarget.optional(),
+              trace: traceSchema.optional(),
               human_notes: humanNotes.optional(),
               assignee: z.string().nullable().optional(),
               current_task: currentTask.optional(),
@@ -316,6 +415,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           const existing = boards[args.board_id];
           const description = args.description ?? existing?.description;
           const view_mode = args.view_mode ?? existing?.view_mode;
+          const boardDim = args.dimension === undefined ? existing?.dimension : args.dimension ?? undefined;
           const parent_board_id = pick(args.parent_board_id, existing?.parent_board_id);
           const parent_node_id = pick(args.parent_node_id, existing?.parent_node_id);
           const positions = autoLayout(args.nodes, edges, view_mode);
@@ -324,6 +424,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
             title: args.title ?? existing?.title ?? defaultBoardTitle(args.board_id),
             ...(description !== undefined ? { description } : {}),
             ...(view_mode !== undefined ? { view_mode } : {}),
+            ...(boardDim ? { dimension: boardDim } : {}),
             ...(parent_board_id !== undefined ? { parent_board_id } : {}),
             ...(parent_node_id !== undefined ? { parent_node_id } : {}),
             synced_at_commit: head,
@@ -341,6 +442,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
               trigger: clearable(n.trigger ?? null),
               outcome: clearable(n.outcome ?? null),
               error_cases: n.error_cases ?? [],
+              ...stateFields(n),
               assignee: clearable(n.assignee ?? null),
               current_task: clearable(n.current_task ?? null),
               status: n.status ?? 'done',
@@ -352,6 +454,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
             edges,
             updated_at: now,
           };
+          checkTraceAnchors(boards[args.board_id].nodes);
         });
         return ok({ project_id: ctx.id, board_id: result.board_id, board: result.board, warnings: await anchorWarnings(ctx, result.board.nodes) });
       }),
@@ -436,7 +539,11 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           if (args.layer !== undefined) node.layer = clearable(args.layer);
           // A new module_path replaces the anchors it is derived from; otherwise the old
           // anchors would win on normalization and the change would be silently dropped.
-          if (args.module_path !== undefined) Object.assign(node, anchorFields(undefined, args.module_path));
+          if (args.module_path !== undefined) {
+            Object.assign(node, anchorFields(undefined, args.module_path));
+            // Paths from module_path carry no ids; never leave trace steps pointing at nothing.
+            checkTraceAnchors([node], ' Changing module_path replaces the anchors; use upsert_nodes to update anchors (with ids) and trace together.');
+          }
           if (args.kind !== undefined) node.kind = args.kind;
           if (args.child_board_id !== undefined) node.child_board_id = clearable(args.child_board_id);
           if (args.trigger !== undefined) node.trigger = clearable(args.trigger);
@@ -507,7 +614,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           const freshness = Object.fromEntries(
             board.nodes.map((n) => [n.id, ctx.freshness.node_freshness[`${board.board_id}:${n.id}`]?.state ?? 'unverified']),
           );
-          return ok({ ...project, board_id: args.board_id, available_boards: Object.keys(boards), board, freshness });
+          return ok({ ...project, board_id: args.board_id, dimension: boardDimension(board), available_boards: Object.keys(boards), board, freshness });
         }
         const node = requireNode(board, args.node_id);
         const childSummary = node.child_board_id
@@ -542,6 +649,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
         title: z.string().min(1).optional(),
         description: z.string().optional(),
         view_mode: viewMode.optional(),
+        dimension: dimension.optional(),
         parent_board_id: parentRef.optional(),
         parent_node_id: parentRef.optional(),
         nodes: z
@@ -559,6 +667,9 @@ export function createMcpServer(manager: ProjectManager): McpServer {
               trigger: trigger.optional(),
               outcome: outcome.optional(),
               error_cases: errorCases.optional(),
+              state_effect: stateEffect.optional(),
+              return_target: returnTarget.optional(),
+              trace: traceSchema.optional(),
               position: position.optional(),
               spec: spec.optional(),
             }),
@@ -591,6 +702,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           if (args.title !== undefined) board.title = args.title;
           if (args.description !== undefined) board.description = args.description;
           if (args.view_mode !== undefined) board.view_mode = args.view_mode;
+          applyDimension(board, args.dimension);
           if (args.parent_board_id !== undefined) board.parent_board_id = clearable(args.parent_board_id);
           if (args.parent_node_id !== undefined) board.parent_node_id = clearable(args.parent_node_id);
 
@@ -619,6 +731,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
                 position: input.position,
               }), anchorPatch);
               if (input.short_title !== undefined) prev.short_title = input.short_title;
+              applyStateFields(prev, input);
               // planned: explicit value wins; otherwise attaching real anchors ends the blueprint state.
               if (input.planned === true) prev.planned = true;
               else if (input.planned === false || (anchorPatch.anchors && anchorPatch.anchors.length > 0)) delete prev.planned;
@@ -638,6 +751,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
                 trigger: clearable(input.trigger ?? null),
                 outcome: clearable(input.outcome ?? null),
                 error_cases: input.error_cases ?? [],
+                ...stateFields(input),
                 status: 'done',
                 position: input.position ?? { x: 0, y: 0 },
                 spec: input.spec ?? {},
@@ -668,6 +782,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
             const layout = autoLayout([...pinned, ...created.map((n) => ({ id: n.id, layer: n.layer }))], board.edges, board.view_mode);
             for (const n of created) n.position = layout.get(n.id) ?? n.position;
           }
+          checkTraceAnchors(board.nodes.filter((n) => ids.has(n.id)));
           board.updated_at = now;
           boards[args.board_id] = board;
           return board.nodes.filter((n) => ids.has(n.id)).map((n) => n.id);
@@ -816,15 +931,15 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           project_dir: ctx.dir,
           is_demo: ctx.isDemo,
           head_commit: ctx.freshness.head_commit,
-          existing_boards: Object.values(boards).map((b) => ({ board_id: b.board_id, title: b.title, view_mode: b.view_mode ?? 'architecture', node_count: b.nodes.length })),
+          existing_boards: Object.values(boards).map((b) => ({ board_id: b.board_id, title: b.title, view_mode: b.view_mode ?? 'architecture', dimension: boardDimension(b), node_count: b.nodes.length })),
           scanned_at: cs?.scanned_at ?? null,
           file_count: cs?.file_count ?? 0,
           packages: cs?.packages ?? [],
           entries: (cs?.entries ?? []).slice(0, args.max_entries),
           error_literals: (cs?.error_literals ?? []).slice(0, args.max_error_literals),
           next_step: Object.keys(boards).length === 0
-            ? 'No map yet. Draw the root "live" architecture board (6-10 modules) with sync_pipeline, then 1-3 tree boards with upsert_nodes, then check_drift.'
-            : 'A map exists. Patch it with upsert_nodes instead of rewriting it; run check_drift afterwards.',
+            ? 'No map yet. Draw both dimensions: board "journey" (dimension "journey", view_mode "tree": what people do, Level 1 entries -> Level 2 pages/cards -> Level 3 results, with state_effect and trace) and board "live" (dimension "architecture": 6-10 modules). Then check_drift.'
+            : `A map exists (${[...new Set(Object.values(boards).map((b) => boardDimension(b)))].join(' + ')}). Patch it with upsert_nodes instead of rewriting it${boards.journey ? '' : '; the 用户全流程 board "journey" is still missing'}${boards.live ? '' : '; the 系统架构 board "live" is still missing'}. Run check_drift afterwards.`,
         });
       }),
   );
@@ -988,24 +1103,33 @@ export function createMcpServer(manager: ProjectManager): McpServer {
       const ctx = manager.active();
       const existing = ctx.store.boardIds();
       const hasLive = existing.includes('live');
+      const hasJourney = existing.includes('journey');
+      const write = (id: string, has: boolean) =>
+        has
+          ? `"${id}" 已经存在：用 upsert_nodes 按 id 增量修改和补充，保留已有节点、备注和下钻关系；不要用 sync_pipeline 整张覆盖，除非我明确说「重画」。`
+          : `用 sync_pipeline 新建 board_id "${id}"。`;
       return promptText([
-        `用 Glasspipe 画出这个项目的整体框架和核心流程。${focus ? `重点：${focus}。` : ''}`,
+        `用 Glasspipe 画出这个项目的两张总图：「用户全流程」（人怎么用，从入口到结果）和「系统架构」（各部分怎么连起来）。${focus ? `重点：${focus}。` : ''}`,
         projectLine(ctx),
         '',
         '步骤：',
         `1. 先调用 get_cold_start_context({ project_id: "${ctx.id}" })，拿到入口、报错线索、包结构和已有画布；只读需要的文件，不要全仓 grep。`,
-        hasLive
-          ? `2. 根图 "live" 已经存在（共 ${existing.length} 张画布）。用 upsert_nodes 按 id 增量修改和补充，保留已有节点、备注和下钻关系；不要用 sync_pipeline 整张覆盖，除非我明确说「重画」。`
-          : '2. 根图：用 sync_pipeline 写 board_id "live"（view_mode "architecture"），6–10 个业务模块。',
-        '   - 标题用人话（「网页端」「API 网关」「业务服务」「对象存储」），short_title 不超过 8 个字；spec.responsibility 一句话。',
+        `2. 用户全流程：board_id "journey"，dimension "journey"，view_mode "tree"。${write('journey', hasJourney)}`,
+        '   - 从人的第一个动作开始（「打开首页」「在飞书发消息」「运行命令」）。',
+        '   - 第一层：用户能直接做的入口动作（kind "page" / "action"），每个 spec.responsibility 写一句话说明它干什么。',
+        '   - 第二层：点进去看到的页面、弹窗或卡片；复杂的入口用 child_board_id 下钻到一张 view_mode "tree" 的子图（同样 dimension "journey"）。',
+        '   - 第三层：具体结果。成功用 kind "outcome"；每种用户能看到的失败用 kind "error"，error_cases 写原文与状态码，anchor_id 指向抛出处。',
+        '   - 状态语义 state_effect：回到全局状态（点 Logo 回首页、命令结束回待命）用 "return" 并写 return_target；原地切换（深浅色、展开收起）用 "inline"；被安静忽略（普通群聊消息）用 "silent"；普通下一步不用写。',
+        '   - 白盒链路 trace：关键步骤写 3–7 步幕后经过，[{ stage, title, detail?, anchor_id? }]，stage 用「前端界面 / 飞书入口 / 接口路由 / 意图判断 / 核心服务 / 数据存储 / 外部服务 / 用户看到」这类标签；anchor_id 必须是这个节点 anchors 里的 id。',
+        '   - 分叉边 kind "branch"，label 写条件（「私有或不存在」）；旁路或提前结束（「预览后修改链接 → 原预览失效」）用 kind "guard"。',
+        `3. 系统架构：board_id "live"，dimension "architecture"，view_mode "architecture"，6–10 个模块。${write('live', hasLive)}`,
+        '   - 标题用人话（「网页端」「API 网关」「业务服务」「数据库」「对象存储」「外部服务」「部署环境」），short_title 不超过 8 个字；spec.responsibility 一句话。',
         '   - layer 表示从左到右的位置：入口/客户端 → 网关/路由 → 核心服务 → 存储/外部/部署。',
         '   - 边用动词短语做 label（「发请求」「转交」「读写记录」「存文件」），kind 用 call；部署关系用 deploy。',
-        '   - 每个模块给真实的 anchors（path，必要时加 symbol）。不要把多个路径用 "+" 拼在一起。',
-        `3. 交互树：挑 1–3 条最核心的用户或事件流程，各用 upsert_nodes 写一张 view_mode "tree" 的子图，并在根图对应模块上设 child_board_id。${existing.length ? `新子图的 board_id 不要与已有的重复（已有：${existing.slice(0, 20).join(', ')}）；模块已有 child_board_id 时不要替换，改为在那张子图里补节点。` : ''}`,
-        '   - 结构：入口（page/action）→ 判断（branch）→ 成功（outcome）/ 每种报错（error，error_cases 写原文与状态码，anchor_id 指向抛出处）。',
-        '   - 分叉边 kind "branch"，label 写条件（「私有或不存在」）；旁路或提前结束（「预览后修改链接 → 原预览失效」）用 kind "guard"。',
-        '4. 最后调用 check_drift；有 missing 或 warnings 就修正 anchors 后只对这些节点再 upsert_nodes。',
-        '5. 不修改任何业务源码。完成后用两三句话告诉我：根图有哪些模块，画了哪几条流程。',
+        '4. 每个节点给真实的 anchors（path，必要时加 id 与 symbol/text）。不要把多个路径用 "+" 拼在一起。',
+        `5. 子图的 board_id 不要与已有的重复${existing.length ? `（已有：${existing.slice(0, 20).join(', ')}）` : ''}；模块已有 child_board_id 时不要替换，改为在那张子图里补节点。`,
+        '6. 最后调用 check_drift；有 missing 或 warnings 就修正 anchors 后只对这些节点再 upsert_nodes。',
+        '7. 不修改任何业务源码。完成后用两三句话告诉我：用户全流程有哪些入口，系统架构有哪些模块。',
       ]);
     },
   );
@@ -1014,30 +1138,56 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     'design_blueprint',
     {
       title: '先和 AI 梳理框架蓝图',
-      description: 'Plan a new project or feature as planned:true blueprint modules and branch trees before any code is written.',
+      description:
+        'Plan a new project or feature as planned:true blueprint nodes before any code is written. Draws whichever root is ' +
+        'missing (用户全流程 "journey", 系统架构 "live"); with both roots in place, the feature gets its own new journey tree.',
       argsSchema: {
         idea: z.string().describe('What to build, e.g. "飞书审批机器人" or "GitHub 导入功能".'),
-        board_id: z.string().optional().describe('Board to write; defaults to "live" for a new project, else a new id derived from the idea.'),
+        board_id: z
+          .string()
+          .optional()
+          .describe(
+            'Board id for the feature\'s own journey tree, used only when both roots exist. Must be a new id: not "journey" or "live", and not taken. Defaults to a free "plan-…" id derived from the idea.',
+          ),
       },
     },
     ({ idea, board_id }) => {
       const ctx = manager.active();
-      const hasMap = ctx.store.boardIds().length > 0;
-      const target = board_id || (hasMap ? freeBoardId(ctx, `plan-${ideaSlug(idea)}`) : 'live');
-      const clash = !!board_id && ctx.store.boardIds().includes(board_id);
+      const ids = ctx.store.boardIds();
+      const hasJourney = ids.includes('journey');
+      const hasLive = ids.includes('live');
+      const bothRoots = hasJourney && hasLive;
+      const wanted = board_id?.trim();
+      const reserved = wanted === 'journey' || wanted === 'live';
+      const taken = !!wanted && !reserved && ids.includes(wanted);
+      // A custom id only names the feature tree, and only a new one; anything else falls back.
+      const featureId = wanted && !reserved && !taken ? wanted : freeBoardId(ctx, `plan-${ideaSlug(idea)}`);
+      const notes: string[] = [];
+      if (wanted && reserved) notes.push(`你给的 board_id "${wanted}" 是保留的根画布，不能当功能子图用，改用 "${featureId}"。`);
+      if (wanted && taken) notes.push(`你给的 board_id "${wanted}" 已经被占用，不能覆盖，改用 "${featureId}"。`);
+      if (wanted && !bothRoots && !reserved && !taken) notes.push(`两张根画布还没齐，board_id "${wanted}" 暂不使用；先补齐根画布。`);
+
+      const journeyStep = hasJourney
+        ? bothRoots
+          ? `2. 先画「用户全流程」：这是新功能，用 upsert_nodes 新建 board_id "${featureId}"，dimension "journey"，view_mode "tree"。在 "journey" 上新增一个 planned: true 的入口节点，child_board_id 指向 "${featureId}"；不要替换已有节点的 child_board_id。`
+          : `2. 先画「用户全流程」：board "journey" 已存在，用 upsert_nodes 在上面新增这个功能的 planned: true 入口节点；需要更深的流程就新建 board_id "${featureId}"（dimension "journey"，view_mode "tree"）挂在入口节点的 child_board_id 上。不要改动已有节点。`
+        : `2. 先画「用户全流程」：还没有 "journey"，用 upsert_nodes 新建 board_id "journey"，dimension "journey"，view_mode "tree"。${hasLive ? '项目已有系统架构图，但这张是独立的根画布，不要挂在 "live" 下面。' : ''}`;
+      const liveStep = hasLive
+        ? '4. 再画「系统架构」："live" 已存在，用 upsert_nodes 增加这个功能需要的新模块（planned: true），不改动已有模块。'
+        : '4. 再画「系统架构」：还没有 "live"，用 upsert_nodes 新建 board_id "live"，dimension "architecture"，view_mode "architecture"，6–10 个模块，边用动词短语。';
       return promptText([
         `我想在 Glasspipe 里先梳理「${idea}」的框架和分支流程，先画蓝图，暂不写代码。`,
         projectLine(ctx),
+        ...notes,
         '',
         '请这样做：',
-        '1. 先用 3–5 个问题和我确认：谁在用、入口是什么、成功是什么样、会有哪些失败。问题要具体，一次问完。',
-        `2. 我回答后，用 upsert_nodes 写 board_id "${target}"：${hasMap ? '这是新功能，作为子图。在根图相关模块上挂接时，如果它已有 child_board_id，不要替换，改为在根图新增一个规划中的入口节点指向这张图。' : 'view_mode "architecture" 的根图，6–10 个模块。'}`,
-        ...(clash ? [`   - 注意：board_id "${board_id}" 已经存在，只能按 id 增量补充，不要覆盖已有节点。`] : []),
-        '   - 每个节点设 planned: true，不填 anchors（代码还不存在）。',
-        '   - 模块写 spec.responsibility、inputs、outputs；边用动词短语。',
-        '3. 再为最关键的 1–2 个流程各写一张 view_mode "tree" 的子图（planned: true，board_id 避开已有的）：入口 → 判断 → 成功 / 每种失败（error_cases 写好将来的提示原文）；旁路用 kind "guard"。',
-        '4. 画完让我在地图上看并调整。不要生成业务代码，不要创建文件。',
-        '5. 等我说开始实现，再逐个模块写代码；每完成一个，就用 upsert_nodes 给它补上真实 anchors（不传 planned），它会从「规划中」变成正常状态，然后跑 check_drift。',
+        '1. 先用 3–5 个问题和我确认：谁在用、从哪里开始（第一个动作）、成功是什么样、会有哪些失败、哪些操作会回到首页或原地生效。问题要具体，一次问完。',
+        journeyStep,
+        '3. 用户全流程的写法：第一层是用户能做的动作，第二层是看到的页面/弹窗/卡片，第三层是成功（outcome）和每种失败（error，error_cases 写好将来的提示原文）。回到首页/待命用 state_effect "return" + return_target，原地切换用 "inline"，安静忽略用 "silent"；旁路用边 kind "guard"。关键步骤写 trace（幕后经过的 3–7 步：stage + title + detail），先不填 anchor_id，代码还不存在。',
+        liveStep,
+        '5. 两张图里每个新节点都设 planned: true，不填 anchors。',
+        '6. 画完让我在地图上看并调整。不要生成业务代码，不要创建文件。',
+        '7. 等我说开始实现，再逐个节点写代码；每完成一个，就用 upsert_nodes 给它补上真实 anchors（每个 anchor 一个节点内不重复的 id），把 trace 的 anchor_id 指过去，不传 planned，它会从「规划中」变成正常状态，然后跑 check_drift。',
       ]);
     },
   );

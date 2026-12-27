@@ -1,5 +1,5 @@
 import { autoLayout, LAYOUT_X_GAP, LAYOUT_Y_GAP } from './layout.js';
-import type { BoardViewMode, NodeStatus, PipelineBoard, PipelineEdge, PipelineNode } from './types.js';
+import type { BoardDimension, BoardViewMode, NodeStatus, PipelineBoard, PipelineEdge, PipelineNode } from './types.js';
 
 /** Grid cell in the architecture layout, so pinned seed cards follow the spacing constants. */
 function at(col: number, row: number): { x: number; y: number } {
@@ -15,6 +15,7 @@ type SeedNode = Omit<PipelineNode, Defaulted | 'updated_at'> & Partial<Pick<Pipe
 
 interface BoardMeta {
   view_mode?: BoardViewMode;
+  dimension?: BoardDimension;
   parent_board_id?: string;
   parent_node_id?: string;
 }
@@ -35,6 +36,7 @@ function board(
     title,
     description,
     view_mode,
+    ...(meta.dimension ? { dimension: meta.dimension } : {}),
     parent_board_id: meta.parent_board_id ?? null,
     parent_node_id: meta.parent_node_id ?? null,
     updated_at: now,
@@ -176,6 +178,7 @@ function liveBoard(now: string): PipelineBoard {
       { source: 'canvas', target: 'ws-hub', label: 'WS subscribe' },
     ],
     now,
+    { dimension: 'architecture' },
   );
 }
 
@@ -299,7 +302,7 @@ function canvasFlowBoard(now: string): PipelineBoard {
       { source: 'br-board-still-there', target: 'err-board-removed', label: 'no' },
     ],
     now,
-    { view_mode: 'tree', parent_board_id: 'live', parent_node_id: 'canvas' },
+    { view_mode: 'tree', dimension: 'architecture', parent_board_id: 'live', parent_node_id: 'canvas' },
   );
 }
 
@@ -397,9 +400,206 @@ function ragReferenceBoard(now: string): PipelineBoard {
   );
 }
 
+/**
+ * 用户全流程 (docs/CONTRACT.md §5): what a person does with Glasspipe, from the first action
+ * to each visible result. Shows the three state effects and white-box traces.
+ */
+function journeyBoard(now: string): PipelineBoard {
+  return board(
+    'journey',
+    'Glasspipe 怎么用',
+    '从打开网页到看懂项目、让 AI 改代码的全部流程。',
+    [
+      {
+        id: 'open-map',
+        title: '打开项目地图',
+        kind: 'page',
+        status: 'done',
+        trigger: '浏览器打开 localhost:5173',
+        spec: { responsibility: '先看到「用户全流程」，一键切到「系统架构」' },
+        anchors: [{ id: 'app', path: 'web/src/App.tsx' }],
+      },
+      {
+        id: 'ask-map',
+        title: '让 AI 画框架图',
+        short_title: '让 AI 画图',
+        kind: 'action',
+        status: 'done',
+        trigger: '在 AI 对话里说「用 Glasspipe 画出这个项目的整体框架和核心流程」',
+        spec: { responsibility: 'AI 读代码，画出用户全流程和系统架构两张图' },
+        child_board_id: 'journey-map-flow',
+        anchors: [{ id: 'prompt', path: 'server/src/tools.ts', text: "'map_project'" }],
+      },
+      {
+        id: 'search',
+        title: '粘贴报错原文',
+        short_title: '搜报错',
+        kind: 'action',
+        status: 'done',
+        trigger: '按 ⌘K，粘贴用户看到的报错',
+        spec: { responsibility: '直接跳到报错在流程里的位置和代码行' },
+        anchors: [{ id: 'search-api', path: 'server/src/search.ts', symbol: 'search' }],
+        trace: [
+          { stage: '前端界面', title: '⌘K 打开搜索框，输入报错原文' },
+          { stage: '接口路由', title: '请求全局搜索接口', detail: 'GET /api/search?q=…' },
+          { stage: '核心服务', title: '在报错原文、节点标题和幕后步骤里找匹配', anchor_id: 'search-api' },
+          { stage: '用户看到', title: '结果列表：原文 + 所在流程 + 文件行号' },
+        ],
+      },
+      {
+        id: 'mark-change',
+        title: '在图上标一处修改',
+        short_title: '标给 AI 改',
+        kind: 'action',
+        status: 'done',
+        trigger: '点中一条报错，写一句要求，点「标记给 AI」',
+        spec: { responsibility: '要求排进待办，任何接了 MCP 的 AI 都能领走' },
+        anchors: [{ id: 'queue', path: 'server/src/requests.ts', symbol: 'RequestStore' }],
+        trace: [
+          { stage: '前端界面', title: '选范围（这一条报错 / 整个步骤）并写要求' },
+          { stage: '接口路由', title: '新建修改请求', detail: 'POST /api/requests' },
+          { stage: '数据存储', title: '写入本机待办队列，记下当时的代码版本', detail: '~/.glasspipe/projects/<id>/requests.json', anchor_id: 'queue' },
+          { stage: '外部服务', title: 'AI 用 claim_request 领取，改完 complete_request 回报' },
+          { stage: '用户看到', title: '图上亮起「AI 已改完回报 · 等你确认」' },
+        ],
+      },
+      {
+        id: 'logo-home',
+        title: '点左上角 Logo',
+        short_title: '点 Logo',
+        kind: 'action',
+        status: 'done',
+        state_effect: 'return',
+        return_target: '首页',
+        spec: { responsibility: '无论在第几层，都回到项目地图首页' },
+        anchors: [{ id: 'header', path: 'web/src/BoardHeader.tsx' }],
+      },
+      {
+        id: 'toggle-list',
+        title: '切换文字列表',
+        kind: 'action',
+        status: 'done',
+        state_effect: 'inline',
+        spec: { responsibility: '图形和文字列表原地切换，适合小屏和读屏' },
+        anchors: [{ id: 'header-list', path: 'web/src/BoardHeader.tsx' }],
+      },
+      {
+        id: 'demo-write',
+        title: '在示例项目里提修改',
+        short_title: '示例里提修改',
+        kind: 'outcome',
+        status: 'done',
+        state_effect: 'silent',
+        outcome: '示例只读，不会写入任何内容',
+        spec: { responsibility: '切到自己的本地项目才能标修改' },
+        anchors: [{ id: 'readonly', path: 'server/src/projects.ts', symbol: 'writableContext' }],
+      },
+    ],
+    [
+      { source: 'open-map', target: 'ask-map', label: '还没有图', kind: 'branch' },
+      { source: 'open-map', target: 'search', label: '找一条报错', kind: 'branch' },
+      { source: 'open-map', target: 'mark-change', label: '想改一处', kind: 'branch' },
+      { source: 'open-map', target: 'logo-home', label: '迷路了', kind: 'guard' },
+      { source: 'open-map', target: 'toggle-list', label: '换个看法', kind: 'guard' },
+      { source: 'mark-change', target: 'demo-write', label: '当前是示例项目', kind: 'guard' },
+    ],
+    now,
+    { view_mode: 'tree', dimension: 'journey' },
+  );
+}
+
+/** Level 2 / 3 below "让 AI 画框架图": what happens after the sentence, and how it can fail. */
+function journeyMapFlowBoard(now: string): PipelineBoard {
+  return board(
+    'journey-map-flow',
+    '让 AI 画框架图',
+    'AI 收到一句话之后，从读代码到图出现在网页上的过程。',
+    [
+      {
+        id: 'say',
+        title: '对 AI 说一句话',
+        kind: 'action',
+        status: 'done',
+        trigger: '「用 Glasspipe 画出这个项目的整体框架和核心流程」',
+        anchors: [{ id: 'prompt', path: 'server/src/tools.ts', text: "'map_project'" }],
+      },
+      {
+        id: 'check-mcp',
+        title: '检查 AI 是否连上 Glasspipe',
+        short_title: '检查连接',
+        kind: 'branch',
+        status: 'done',
+        anchors: [{ id: 'mcp', path: 'server/src/mcpHttp.ts', symbol: 'McpHttpHandler' }],
+      },
+      {
+        id: 'map-drawn',
+        title: '两张图出现在网页上',
+        short_title: '图画好了',
+        kind: 'outcome',
+        status: 'done',
+        outcome: '用户全流程和系统架构实时出现，不用刷新',
+        anchors: [
+          { id: 'cold', path: 'server/src/tools.ts', text: "'get_cold_start_context'" },
+          { id: 'store', path: 'server/src/store.ts', symbol: 'BoardStore' },
+          { id: 'ws', path: 'server/src/wsHub.ts', symbol: 'WsHub' },
+        ],
+        trace: [
+          { stage: '外部服务', title: 'AI 先取项目入口与报错线索', detail: 'get_cold_start_context', anchor_id: 'cold' },
+          { stage: '核心服务', title: 'AI 读关键文件，写两张图', detail: 'sync_pipeline / upsert_nodes' },
+          { stage: '数据存储', title: '原子写入画布文件', detail: '~/.glasspipe/projects/<id>/boards.json', anchor_id: 'store' },
+          { stage: '核心服务', title: '核对每张卡对得上代码', detail: 'check_drift' },
+          { stage: '前端界面', title: 'WebSocket 推送 board_updated，网页实时更新', anchor_id: 'ws' },
+        ],
+      },
+      {
+        id: 'not-connected',
+        title: 'AI 没连上 Glasspipe',
+        short_title: '没连上',
+        kind: 'error',
+        status: 'done',
+        error_cases: [
+          {
+            condition: 'AI 工具里没有 glasspipe MCP',
+            message: '找不到 glasspipe 工具',
+            suggestion: '运行 claude mcp add --transport http glasspipe http://localhost:3100/mcp',
+          },
+        ],
+        anchors: [{ id: 'welcome', path: 'web/src/Welcome.tsx' }],
+      },
+      {
+        id: 'demo-readonly',
+        title: '当前是示例项目',
+        short_title: '示例只读',
+        kind: 'error',
+        status: 'done',
+        error_cases: [
+          {
+            condition: '在内置示例上写图',
+            code: '403',
+            message: 'Demo project is read-only',
+            suggestion: '在左上角切到你的本地项目',
+            anchor_id: 'readonly',
+          },
+        ],
+        anchors: [{ id: 'readonly', path: 'server/src/projects.ts', text: 'Demo project is read-only' }],
+      },
+    ],
+    [
+      { source: 'say', target: 'check-mcp', label: 'AI 收到' },
+      { source: 'check-mcp', target: 'map-drawn', label: '已连接', kind: 'branch' },
+      { source: 'check-mcp', target: 'not-connected', label: '未连接', kind: 'branch' },
+      { source: 'check-mcp', target: 'demo-readonly', label: '项目是示例', kind: 'branch' },
+    ],
+    now,
+    { view_mode: 'tree', dimension: 'journey', parent_board_id: 'journey', parent_node_id: 'ask-map' },
+  );
+}
+
 /** Boards written on first boot so the UI has something to show. */
 export function createSeedBoards(now: string): Record<string, PipelineBoard> {
   return {
+    journey: journeyBoard(now),
+    'journey-map-flow': journeyMapFlowBoard(now),
     live: liveBoard(now),
     'live-canvas-flow': canvasFlowBoard(now),
     'ref-rag-agent': ragReferenceBoard(now),
