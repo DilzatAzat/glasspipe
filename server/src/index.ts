@@ -172,7 +172,7 @@ async function main(): Promise<void> {
       }
       if (action === 'spans' && req.method === 'POST') {
         const writable = manager.writableContext(ctx);
-        const input = validateSpan(await readBody(req));
+        const input = validateSpan(await readBody(req), manager.projectRoots(writable));
         const { span, run } = await writable.runs.recordSpan(runId, input, writable.store.boardsView());
         manager.runsChanged(writable);
         return sendJson(res, 201, { span, run: manager.enrichRun(writable, run), runs: manager.runsOf(writable) });

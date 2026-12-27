@@ -2,7 +2,8 @@ import { isInside } from './paths.js';
 import { open, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { LiveActionKind } from './types.js';
+import { classifyCommand as macroKind, classifySimple, commandWords, parseShell } from './shell.js';
+import type { LiveActionKind, MacroPhaseKind } from './types.js';
 
 /**
  * Reads recent tool calls from local Claude Code and Codex session logs (JSONL).
@@ -32,6 +33,11 @@ export interface SessionEvent {
   summary: string;
   files: string[];
   timestamp: string;
+  /**
+   * Internal: macro kind of the full shell command (commands only), classified before the
+   * summary is redacted and cut. Kept out of live_activity; only session runs read it.
+   */
+  kind?: MacroPhaseKind;
 }
 
 interface Candidate {
@@ -89,15 +95,20 @@ function fileList(files: string[], fallback: string | undefined): string {
   return files.length === 1 ? files[0] : `${files[0]} 等 ${files.length} 个文件`;
 }
 
-/** Drops leading `cd <dir> &&` and `set -e` so the summary starts at the real command. */
+/**
+ * Drops leading `cd <dir> &&` and `set -e` so the summary starts at the real command. A
+ * multi-line script keeps its other lines (joined with " ; "), so the summary does not
+ * pretend the first line was all that ran; clip() then cuts it to SUMMARY_MAX.
+ */
 function commandForSummary(cmd: string): string {
+  const lines: string[] = [];
   for (const line of stripHeredocs(cmd).split('\n')) {
     const rest = line
       .replace(/^\s*(?:(?:set\s+-[a-z]+|cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+))\s*(?:&&|;|$)\s*)+/, '')
       .trim();
-    if (rest) return rest;
+    if (rest) lines.push(rest);
   }
-  return cmd.trim();
+  return lines.length ? lines.join(' ; ') : cmd.trim();
 }
 
 // ---------------------------------------------------------------------------
@@ -141,9 +152,13 @@ const CD_SEGMENT = /(^|&&|;|\n|\|\|)\s*cd\s+(?:"[^"]+"|'[^']+'|[^\s;&|]+)/g;
 /** Paths inside these folders are tooling noise, not project files. */
 const NOISE_SEGMENTS = /(^|\/)(node_modules|\.git|dist|build|coverage|\.next|\.turbo|\.cache)(\/|$)/;
 
-/** Removes heredoc bodies (`<<'EOF' ... EOF`), which are script text, not file references. */
+/**
+ * Removes heredoc bodies (`<<'EOF' ... EOF`), which are script text, not file references.
+ * Only the body lines go: the rest of the line that opens the heredoc (`| npm test`,
+ * `> src/out.ts`) stays.
+ */
 function stripHeredocs(cmd: string): string {
-  return cmd.replace(/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, ' ');
+  return cmd.replace(/(<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2[^\n]*)\n[\s\S]*?\n[ \t]*\3[ \t]*(?=\n|$)/g, '$1');
 }
 
 /**
@@ -205,16 +220,19 @@ function patchFiles(patch: string): { files: string[]; onlyAdds: boolean } {
   return { files, onlyAdds: onlyAdds && files.length > 0 };
 }
 
-function classifyCommand(cmd: string): LiveActionKind {
-  const word = commandForSummary(cmd)
-    .replace(/^(?:[A-Z_][A-Z0-9_]*=\S*\s+)+/, '')
-    .split(/\s+/)[0];
-  const exe = path.basename(word ?? '');
+/**
+ * Live action of a shell command, from the macro kind of the whole line: only a line that
+ * just reads is a read or search; any write, build, test or other command in it makes it
+ * an edit or a command. `cat > f` is an edit, `cat a && npm test` a command.
+ */
+function classifyCommand(cmd: string, kind: MacroPhaseKind): LiveActionKind {
+  if (kind === 'implement') return 'edit';
+  if (kind !== 'explore') return 'command';
+  // The first command that reads (`cd x && cat a` -> cat), not a set-up step before it.
+  const first = parseShell(cmd).find((c) => classifySimple(c) === 'explore');
+  const exe = path.basename(commandWords(first?.words ?? [])[0] ?? '');
   if (['rg', 'grep', 'ag', 'ack', 'find', 'fd', 'git-grep'].includes(exe)) return 'search';
-  if (exe === 'sed' && /\s-i\b/.test(cmd)) return 'edit';
-  if (['cat', 'sed', 'head', 'tail', 'nl', 'less', 'more', 'bat', 'wc', 'ls', 'tree', 'stat', 'file'].includes(exe)) {
-    return 'read';
-  }
+  if (['cat', 'sed', 'head', 'tail', 'nl', 'less', 'more', 'bat', 'wc', 'ls', 'tree', 'stat', 'file'].includes(exe)) return 'read';
   return 'command';
 }
 
@@ -224,6 +242,8 @@ function classifyCommand(cmd: string): LiveActionKind {
 
 interface Described {
   action: LiveActionKind;
+  /** Macro kind of a full shell command; omitted for tool calls. */
+  kind?: MacroPhaseKind;
   /** Paths named directly by the tool; kept even if they no longer exist. */
   explicit: string[];
   /** Paths guessed from a command line; kept only if they exist. */
@@ -261,9 +281,11 @@ function describeCommand(cmd: string, cwd: string | null): Described {
       label: (f) => `${patch.onlyAdds ? '写入' : '编辑'} ${fileList(f, patch.files[0])}`,
     };
   }
-  const action = classifyCommand(cmd);
+  // Classified once from the full, unredacted command; only the kind leaves this function.
+  const kind = macroKind(cmd);
   return {
-    action,
+    action: classifyCommand(cmd, kind),
+    kind,
     explicit: [],
     guessed: pathTokens(cmd),
     base: effectiveCwd(cmd, cwd),
@@ -374,7 +396,7 @@ async function toEvent(
     if (rel && !NOISE_SEGMENTS.test(rel) && !files.has(rel) && (await exists(abs))) files.add(rel);
   }
   const list = [...files].slice(0, MAX_FILES_PER_EVENT);
-  return { id, agent, action: d.action, tool, summary: clip(redact(d.label(list))), files: list, timestamp };
+  return { id, agent, action: d.action, tool, summary: clip(redact(d.label(list))), files: list, timestamp, ...(d.kind ? { kind: d.kind } : {}) };
 }
 
 // ---------------------------------------------------------------------------

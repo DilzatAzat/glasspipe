@@ -1077,7 +1077,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     (args) =>
       guarded(async () => {
         const ctx = await pinWritable(args.project_id);
-        const request = await ctx.requests.complete(args.request_id, args.summary.trim(), cleanFiles(args.files_changed), args.expected_revision);
+        const request = await ctx.requests.complete(args.request_id, args.summary.trim(), cleanFiles(args.files_changed, manager.projectRoots(ctx)), args.expected_revision);
         manager.requestsChanged(ctx);
         return ok({ project_id: ctx.id, request, next: 'Waiting for the engineer to confirm on the map.' });
       }),
@@ -1143,7 +1143,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
         const ctx = await pinWritable(args.project_id);
         const { run_id, project_id: _p, ...body } = args;
         if (run_id.startsWith('session-')) throw new StoreError(SESSION_READ_ONLY);
-        const { span, run } = await ctx.runs.recordSpan(run_id, validateSpan(body), ctx.store.boardsView());
+        const { span, run } = await ctx.runs.recordSpan(run_id, validateSpan(body, manager.projectRoots(ctx)), ctx.store.boardsView());
         manager.runsChanged(ctx);
         return ok({ project_id: ctx.id, run_id: run.id, span, step_count: run.spans.length });
       }),

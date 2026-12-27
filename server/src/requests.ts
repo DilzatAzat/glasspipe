@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { writeJsonAtomic } from './atomic.js';
-import { cleanRepoPath } from './paths.js';
+import { cleanRepoPath, pathProblemMessage } from './paths.js';
 import { effectiveAnchors } from './anchors.js';
 import { Mutex } from './mutex.js';
 import { StoreError } from './store.js';
@@ -126,17 +126,19 @@ function newestFirst(list: AiRequest[]): AiRequest[] {
 }
 
 /** Clean list of repo-relative file paths reported by an agent. */
-export function cleanFiles(files: unknown): string[] | undefined {
+/**
+ * `roots`: the project directory (and its real path), so absolute paths inside it become
+ * relative; any other absolute path is refused.
+ */
+export function cleanFiles(files: unknown, roots: string[] = []): string[] | undefined {
   if (files === undefined || files === null) return undefined;
   if (!Array.isArray(files)) throw new RequestError(400, '"files_changed" must be an array of paths');
   const out = new Set<string>();
   for (const f of files) {
     if (typeof f !== 'string') throw new RequestError(400, '"files_changed" must be an array of paths');
     // Same rules as run steps: no NUL, nothing outside the project, at most 400 characters.
-    const c = cleanRepoPath(f);
-    if ('problem' in c) {
-      throw new RequestError(400, c.problem === 'traversal' ? `"files_changed" entry "${f}" must stay inside the project (no "..")` : c.problem === 'nul' ? '"files_changed" entries must not contain NUL' : '"files_changed" entries must be at most 400 characters');
-    }
+    const c = cleanRepoPath(f, 400, roots);
+    if ('problem' in c) throw new RequestError(400, pathProblemMessage('files_changed', f, c.problem));
     if (c.path) out.add(c.path);
     if (out.size >= MAX_FILES) break;
   }

@@ -4,7 +4,7 @@ import type { BoardViewMode, Position } from './types.js';
  * Fallback card positions. The web app lays boards out itself from edges and layers and
  * ignores `position`; the field is kept so older clients and boards.json stay valid. Nodes
  * that already have a position keep it; the rest get a plain grid: one column per layer
- * (or per tree depth), one row per node in that column.
+ * (or per tree depth), the first free row of that column.
  */
 
 export const LAYOUT_X_GAP = 390;
@@ -45,7 +45,11 @@ export function autoLayout(nodes: LayoutNode[], edges: LayoutEdge[], viewMode: B
     const layers = [...new Set(nodes.map((n) => n.layer ?? ''))];
     for (const n of nodes) column.set(n.id, layers.indexOf(n.layer ?? ''));
   }
-  const rows = new Map<number, number>();
+  // Cards that already have a position keep it and occupy their grid cell, so a node added
+  // later (upsert_nodes) takes the next free row of its column instead of landing on them.
+  const taken = new Set<string>();
+  const cell = (p: Position) => `${Math.round(p.x / LAYOUT_X_GAP)}:${Math.round(p.y / LAYOUT_Y_GAP)}`;
+  for (const n of nodes) if (n.position) taken.add(cell(n.position));
   const out = new Map<string, Position>();
   for (const n of nodes) {
     if (n.position) {
@@ -53,9 +57,11 @@ export function autoLayout(nodes: LayoutNode[], edges: LayoutEdge[], viewMode: B
       continue;
     }
     const col = column.get(n.id) ?? 0;
-    const row = rows.get(col) ?? 0;
-    rows.set(col, row + 1);
-    out.set(n.id, { x: col * LAYOUT_X_GAP, y: row * LAYOUT_Y_GAP });
+    let row = 0;
+    while (taken.has(`${col}:${row}`)) row += 1;
+    const pos = { x: col * LAYOUT_X_GAP, y: row * LAYOUT_Y_GAP };
+    taken.add(cell(pos));
+    out.set(n.id, pos);
   }
   return out;
 }

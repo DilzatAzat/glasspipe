@@ -9,6 +9,7 @@ import type {
   DetectedAgentProcess,
   LiveActivity,
   LiveAgentEvent,
+  MacroPhaseKind,
   NodeLiveActivity,
   PipelineBoard,
   RecentCommit,
@@ -498,9 +499,9 @@ function recentWindow(scan: ActivityScan): RecentCommit[] {
   );
 }
 
-/** Session events with is_live computed against `now`. */
+/** Session events with is_live computed against `now`. The internal command kind stays out. */
 function liveEvents(scan: ActivityScan, now: number): LiveAgentEvent[] {
-  return scan.session_events.map((e) => ({ ...e, is_live: now - Date.parse(e.timestamp) < LIVE_WINDOW_MS }));
+  return scan.session_events.map(({ kind: _kind, ...e }) => ({ ...e, is_live: now - Date.parse(e.timestamp) < LIVE_WINDOW_MS }));
 }
 
 /**
@@ -636,6 +637,29 @@ export class ActivityWatcher {
 
   current(): LiveActivity | null {
     return this.activity;
+  }
+
+  /**
+   * Git facts of the project's own working tree from the last scan: HEAD (short hash of the
+   * latest commit) and the files dirty there (not in other worktrees). Null before the first
+   * scan, or when the project is not a git repository.
+   */
+  fileFacts(): { head: string; dirty: string[] } | null {
+    const scan = this.scan;
+    const head = scan?.recent_commits[0]?.hash;
+    if (!scan || !head) return null;
+    const dirty = scan.dirty_files.filter((f) => scan.dirty_locations.get(f)?.has(scan.project_real));
+    return { head, dirty };
+  }
+
+  /**
+   * Event id -> macro kind of its full shell command, from the last scan. Internal: session
+   * runs use it to classify steps; it is never part of live_activity.
+   */
+  commandKinds(): Map<string, MacroPhaseKind> {
+    const out = new Map<string, MacroPhaseKind>();
+    for (const e of this.scan?.session_events ?? []) if (e.kind) out.set(e.id, e.kind);
+    return out;
   }
 
   /**

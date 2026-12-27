@@ -78,17 +78,21 @@ export function git(cwd: string, args: string[], opts: Omit<ProcOptions, 'cwd'> 
 }
 
 /**
- * Paths from `git status --porcelain -z`. Renames and copies contribute their new path.
- * Paths are relative to the repository top, whatever directory git ran in.
+ * Paths from `git status --porcelain -z`. Each record is `XY<space>path`; when either status
+ * column is R (renamed) or C (copied) the next NUL field is the original path, which is
+ * skipped (` R new\0old\0` for a rename in the working tree, `R  new\0old\0` when staged).
+ * Only complete records count: the text after the last NUL is dropped (output cut at
+ * `maxBytes`). Paths are relative to the repository top, whatever directory git ran in.
  */
 export function parseStatusZ(out: string): string[] {
   const files: string[] = [];
   const parts = out.split('\0');
+  parts.pop(); // "" after the final NUL, or an incomplete record
   for (let i = 0; i < parts.length; i++) {
     const entry = parts[i];
-    if (entry.length < 4) continue;
+    if (entry.length < 4 || entry[2] !== ' ') continue;
     files.push(entry.slice(3));
-    if (entry[0] === 'R' || entry[0] === 'C') i += 1; // skip the original path
+    if ('RC'.includes(entry[0]) || 'RC'.includes(entry[1])) i += 1; // skip the original path
   }
   return files;
 }

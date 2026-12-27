@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { writeJsonAtomic } from './atomic.js';
 import { NodeIndex } from './nodeindex.js';
-import { cleanRepoPath } from './paths.js';
+import { cleanRepoPath, pathProblemMessage } from './paths.js';
 import { Mutex } from './mutex.js';
 import { redact } from './sessions.js';
 import { StoreError } from './store.js';
@@ -14,6 +15,7 @@ import {
   type HarnessRun,
   type LiveActivity,
   type LiveAgentEvent,
+  type MacroPhaseKind,
   type PipelineBoard,
   type RunSource,
   type RunSpan,
@@ -138,16 +140,14 @@ function ref(value: unknown, field: string): string | null | undefined {
  * Repo-relative file paths: backslashes -> "/", leading "./" and surrounding "/" removed.
  * Rejects NUL, "..", and anything redact() would change (a token pasted as a path).
  */
-function files(value: unknown): string[] | undefined {
+function files(value: unknown, roots: string[] = []): string[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) throw new RunError(400, '"files" must be an array of repo-relative paths');
   const out = new Set<string>();
   for (const f of value) {
     if (typeof f !== 'string') throw new RunError(400, '"files" must be an array of repo-relative paths');
-    const c = cleanRepoPath(f);
-    if ('problem' in c) {
-      throw new RunError(400, c.problem === 'traversal' ? `"files" entry "${f}" must stay inside the project (no "..")` : c.problem === 'nul' ? '"files" entries must not contain NUL' : '"files" entries must be at most 400 characters');
-    }
+    const c = cleanRepoPath(f, 400, roots);
+    if ('problem' in c) throw new RunError(400, pathProblemMessage('files', f, c.problem));
     const p = c.path;
     if (!p) continue;
     if (redact(p) !== p) throw new RunError(400, '"files" entry looks like it contains a secret; pass repo-relative paths only');
@@ -182,7 +182,8 @@ export function validateNewRun(body: Record<string, unknown>, defaultSource: New
   };
 }
 
-export function validateSpan(body: Record<string, unknown>): SpanInput {
+/** `roots`: the project directory (and its real path), so absolute paths inside it become relative. */
+export function validateSpan(body: Record<string, unknown>, roots: string[] = []): SpanInput {
   return {
     span_id: identifier(body.span_id, 'span_id'),
     stage: text(body.stage, 'stage', MAX_LABEL, false),
@@ -195,7 +196,7 @@ export function validateSpan(body: Record<string, unknown>): SpanInput {
     status: body.status === undefined ? undefined : oneOf(body.status, 'status', SPAN_STATUSES),
     board_id: ref(body.board_id, 'board_id'),
     node_id: ref(body.node_id, 'node_id'),
-    files: files(body.files),
+    files: files(body.files, roots),
     duration_ms: duration(body.duration_ms, 'duration_ms'),
     cost_label: body.cost_label === null ? null : text(body.cost_label, 'cost_label', MAX_LABEL, false),
   };
@@ -539,6 +540,7 @@ export function synthesizeSessionRuns(
   projectId: string,
   activity: LiveActivity | null | undefined,
   boards: Readonly<Record<string, PipelineBoard>>,
+  commandKinds: ReadonlyMap<string, MacroPhaseKind> = new Map(),
 ): HarnessRun[] {
   const events = activity?.live_events ?? [];
   if (events.length === 0) return [];
@@ -562,8 +564,11 @@ export function synthesizeSessionRuns(
       const sep = key ? key.indexOf(':') : -1;
       const match = key ? { board_id: key.slice(0, sep), node_id: key.slice(sep + 1) } : matchNode(boards, e.files);
       const next = ordered[i + 1];
+      const hint = commandKinds.get(e.id);
       return {
-        id: `SP-${String(i + 1).padStart(2, '0')}`,
+        // Stable across polls: the 25-event window slides, so a position-based "SP-01"
+        // would name a different call on the next poll. seq still gives the order.
+        id: sessionSpanId(e.id),
         seq: i + 1,
         stage: ACTION_STAGE[e.action] ?? '工具调用',
         tool_kind: toolKind(e),
@@ -580,6 +585,7 @@ export function synthesizeSessionRuns(
         cost_label: null,
         started_at: e.timestamp,
         ended_at: next ? next.timestamp : e.is_live ? null : e.timestamp,
+        ...(hint ? { kind_hint: hint } : {}),
       };
     });
     const first = ordered[0];
@@ -605,6 +611,14 @@ export function synthesizeSessionRuns(
     });
   }
   return runs;
+}
+
+/**
+ * Span id for a session tool call, derived from its stable event id ("claude:toolu_01…",
+ * "codex:call_…"): "SS-" + 12 hex characters of its SHA-1. Never reused for another call.
+ */
+export function sessionSpanId(eventId: string): string {
+  return `SS-${createHash('sha1').update(eventId).digest('hex').slice(0, 12)}`;
 }
 
 /** Persisted and session runs together, newest first. */

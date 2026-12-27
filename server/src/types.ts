@@ -433,6 +433,11 @@ export interface RunSpan {
   cost_label?: string | null;
   started_at: string;
   ended_at?: string | null;
+  /**
+   * Internal, local session steps only: the macro kind of the full command, classified when
+   * the session log was read. Stripped before any response or broadcast.
+   */
+  kind_hint?: MacroPhaseKind;
 }
 
 /** One execution of a harness, agent session or pipeline. */

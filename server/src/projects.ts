@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { writeJsonAtomic } from './atomic.js';
 import os from 'node:os';
 import path from 'node:path';
@@ -55,7 +55,7 @@ export interface ProjectContext {
   freshness: FreshnessResult;
   /** Store revision `freshness` was computed for. */
   freshRev: number;
-  /** Dirty files + latest commit the last watcher-triggered freshness ran for. */
+  /** File signature (HEAD + this tree's dirty files with mtime/size) `freshness` was computed for. */
   gitSig?: string;
   /** Highest store revision already sent to clients (board_updated or snapshot). */
   publishedRev: number;
@@ -382,34 +382,60 @@ export class ProjectManager {
     if (ctx !== this.activeCtx) return;
     // Dirty files and new commits change freshness too; publish inside the derive queue so
     // this activity_updated can never overtake a newer board_updated.
-    // Freshness depends on the boards (tracked by revision) and on git: dirty files and HEAD.
-    // Most watcher changes are only new session events, so the four git calls run only when
-    // the working tree or the latest commit moved, or the boards changed since last time.
-    const sig = JSON.stringify([activity.dirty_files, activity.recent_commits[0]?.hash ?? null]);
+    // Freshness depends on the boards (tracked by revision) and on the files in this working
+    // tree. Most watcher changes are only new session events, so freshness is recomputed only
+    // when the file facts moved: a dirty file was written again (mtime / size), created or
+    // deleted, HEAD changed, or the boards changed since the last computation.
     await ctx.derive.run(async () => {
-      if (sig !== ctx.gitSig || ctx.freshRev !== ctx.store.revision) {
-        await this.computeLatest(ctx);
-        ctx.gitSig = sig;
-      }
+      const sig = await this.fileSignature(ctx);
+      if (sig === null || sig !== ctx.gitSig || ctx.freshRev !== ctx.store.revision) await this.computeLatest(ctx);
       if (ctx === this.activeCtx && ctx.watcher) this.events.onActivity(ctx, activity);
     });
   }
 
   /**
+   * Facts freshness depends on besides the boards: HEAD and, for every file dirty in this
+   * project's working tree, whether it exists and its mtime and size (a second write to an
+   * already dirty file changes them). From the watcher's last scan plus one stat per dirty
+   * file; no git calls. Null when unknown (no scan yet, not a git repository): recompute.
+   */
+  private async fileSignature(ctx: ProjectContext): Promise<string | null> {
+    const facts = ctx.watcher?.fileFacts();
+    if (!facts || !ctx.dir) return null;
+    const dir = ctx.dir;
+    const files = await Promise.all(
+      facts.dirty.map(async (f) => {
+        try {
+          const st = await stat(path.join(dir, f));
+          return [f, st.mtimeMs, st.size];
+        } catch {
+          return [f, null, null];
+        }
+      }),
+    );
+    return JSON.stringify([facts.head, files]);
+  }
+
+  /**
    * Computes freshness until it matches the store revision it started from: a write that
    * lands during the computation makes it start over, so a stale result is never kept.
+   * The file signature is taken before each attempt and stored with the result, so a forced
+   * refresh (rescan, check_drift, re-activation) also replaces the watcher's last signature,
+   * and a file change during the computation is seen by the next watcher poll.
    * Must run inside ctx.derive.
    */
   private async computeLatest(ctx: ProjectContext): Promise<Record<string, PipelineBoard>> {
     for (let attempt = 1; ; attempt++) {
       const rev = ctx.store.revision;
       const boards = ctx.store.snapshot().boards;
+      const sig = await this.fileSignature(ctx);
       const freshness = await computeFreshness(boards, ctx.files, ctx.dir);
       // Under a steady stream of writes, keep a consistent (boards, freshness) pair for `rev`
       // after a few tries; the newer write's own commit() publishes its revision.
       if (ctx.store.revision !== rev && attempt < MAX_DERIVE_ATTEMPTS) continue;
       ctx.freshness = freshness;
       ctx.freshRev = rev;
+      ctx.gitSig = sig ?? undefined;
       return boards;
     }
   }
@@ -681,9 +707,21 @@ export class ProjectManager {
 
   /** Persisted runs plus runs synthesized from this project's local AI sessions, newest first. */
   runsOf(ctx: ProjectContext): HarnessRun[] {
-    const session = ctx.isDemo ? [] : synthesizeSessionRuns(ctx.id, ctx.watcher?.current() ?? null, ctx.store.boardsView());
+    const session = ctx.isDemo ? [] : synthesizeSessionRuns(ctx.id, ctx.watcher?.current() ?? null, ctx.store.boardsView(), ctx.watcher?.commandKinds());
     const boards = ctx.store.boardsView();
     return mergeRuns(ctx.runs.list(), session).map((r) => enrichRunMacro(r, boards));
+  }
+
+  /** Project directory and its real path, for turning absolute reported paths into repo paths. */
+  projectRoots(ctx: ProjectContext): string[] {
+    if (!ctx.dir) return [];
+    let real = ctx.dir;
+    try {
+      real = realpathSync(ctx.dir);
+    } catch {
+      // offline directory: the raw path only
+    }
+    return [...new Set([path.resolve(ctx.dir), real])];
   }
 
   /** Recently touched files that no anchor covers (see unmappedHotFiles). */

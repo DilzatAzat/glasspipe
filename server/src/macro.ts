@@ -32,220 +32,12 @@ const MAX_NAMED_MODULES = 2;
 // Classifying steps
 // ---------------------------------------------------------------------------
 
-/** First real command word of a shell line: skips `cd x &&`, env assignments, sudo/npx/env. */
-function commandWords(cmd: string): string[] {
-  const line = cmd
-    .replace(/^\s*执行\s+/, '')
-    .replace(/^(?:\s*(?:cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)|set\s+-[a-z]+)\s*(?:&&|;)\s*)+/, '')
-    .replace(/^(?:[A-Z_][A-Z0-9_]*=\S*\s+)+/, '')
-    .trim();
-  const words = line.split(/\s+/).filter(Boolean);
-  while (words.length && ['sudo', 'env', 'time', 'npx', 'pnpm', 'yarn', 'bunx', 'uv', 'poetry'].includes(words[0]) && words.length > 1) {
-    // Keep the package manager when its own command or options follow (pnpm -C web build).
-    if (['pnpm', 'yarn'].includes(words[0]) && /^(run|test|build|lint|typecheck|exec|-)/.test(words[1] ?? '')) break;
-    words.shift();
-  }
-  return words.map((w) => w.replace(/^["']|["']$/g, ''));
-}
+import { classifyCommand, isBuildOrTest } from './shell.js';
+export { classifyCommand, splitCommands } from './shell.js';
 
-/** git global options that take the next word as their value (`git -C dir status`). */
-const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--super-prefix', '--config-env']);
-/** npm / pnpm / yarn options before the command that take a value (`npm --prefix server run build`). */
-const PM_VALUE_OPTS = new Set(['--prefix', '-C', '--dir', '--cwd', '--filter', '-F', '--workspace', '-w']);
-
-/**
- * Index of the first word after `start` that is not a global option. Options in `valueOpts`
- * consume the following word too; `--opt=value` and other flags (`--no-pager`, `--bare`,
- * `-p`) consume only themselves.
- */
-function skipOptions(words: string[], start: number, valueOpts: Set<string>): number {
-  let i = start;
-  while (i < words.length && words[i].startsWith('-')) {
-    const w = words[i];
-    i += !w.includes('=') && valueOpts.has(w) ? 2 : 1;
-  }
-  return i;
-}
-
-const READ_ONLY_EXE = new Set([
-  'rg', 'grep', 'ag', 'ack', 'sed', 'cat', 'ls', 'head', 'tail', 'find', 'fd', 'nl', 'less', 'more', 'bat', 'wc',
-  'tree', 'stat', 'file', 'jq', 'awk', 'diff', 'cut', 'sort', 'uniq', 'realpath', 'pwd', 'which', 'echo',
-]);
-const READ_ONLY_GIT = new Set(['status', 'log', 'diff', 'show', 'blame', 'branch', 'rev-parse', 'ls-files', 'grep', 'remote', 'describe']);
-const REVIEW_GIT = new Set(['add', 'commit', 'push', 'tag', 'merge', 'rebase', 'cherry-pick', 'worktree', 'checkout', 'switch', 'stash']);
-
-/** Commands that only set things up (directories, env, output) and say nothing about the work. */
-const NEUTRAL_EXE = new Set(['mkdir', 'echo', 'printf', 'true', 'false', ':', 'export', 'set', 'unset', 'cd', 'pushd', 'popd', 'sleep', 'clear', 'touch', 'chmod', 'rm', 'trap', 'wait', 'exit', 'source', '.', 'date', 'whoami', 'uname', 'printenv', 'id', 'hostname', 'basename', 'dirname', 'tput', 'type', 'command']);
-
-/** Weight of a kind when several segments of one command line disagree. */
-const SEGMENT_WEIGHT: Record<MacroPhaseKind | 'neutral', number> = {
-  implement: 6,
-  verify: 5,
-  review: 4,
-  execute: 3,
-  explore: 2,
-  other: 1,
-  neutral: 0,
-};
-
-/**
- * Splits a shell line into simple commands: on `&&`, `||`, `;`, `|`, `&` and newlines
- * outside quotes, with heredoc bodies removed, `$(…)` / backtick contents added as their
- * own commands, and `for … do X done` / `while … do X done` / `if … then X fi` reduced to
- * their inner commands.
- */
-export function splitCommands(line: string): string[] {
-  const text = line
-    .replace(/^\s*执行\s+/, '')
-    // heredoc bodies are script text, not commands
-    .replace(/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, ' ');
-  const out: string[] = [];
-  const subs: string[] = [];
-  let cur = '';
-  let quote: string | null = null;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (quote) {
-      if (c === '\\' && quote === '"') {
-        cur += c + (text[i + 1] ?? '');
-        i += 1;
-        continue;
-      }
-      if (c === quote) quote = null;
-      cur += c;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      quote = c;
-      cur += c;
-      continue;
-    }
-    if (c === '$' && text[i + 1] === '(') {
-      // $( … ) with nesting
-      let depth = 1;
-      let j = i + 2;
-      for (; j < text.length && depth > 0; j++) {
-        if (text[j] === '(') depth += 1;
-        else if (text[j] === ')') depth -= 1;
-      }
-      subs.push(text.slice(i + 2, j - 1));
-      cur += 'SUBST';
-      i = j - 1;
-      continue;
-    }
-    if (c === '`') {
-      const j = text.indexOf('`', i + 1);
-      if (j > i) {
-        subs.push(text.slice(i + 1, j));
-        cur += 'SUBST';
-        i = j;
-        continue;
-      }
-    }
-    const two = text.slice(i, i + 2);
-    if (two === '&&' || two === '||') {
-      out.push(cur);
-      cur = '';
-      i += 1;
-      continue;
-    }
-    if (c === ';' || c === '|' || c === '\n' || (c === '&' && text[i + 1] !== '>' && text[i - 1] !== '>')) {
-      out.push(cur);
-      cur = '';
-      continue;
-    }
-    cur += c;
-  }
-  out.push(cur);
-  const commands: string[] = [];
-  for (let seg of [...out, ...subs.flatMap(splitCommands)]) {
-    seg = seg.trim();
-    // Loop / branch keywords: keep the command they introduce.
-    // Whole words only: "find" must not lose its "fi", "door" its "do". A leading "(" / "{"
-    // (subshell, group) and a trailing ")" / "}" are dropped too.
-    seg = seg
-      .replace(/^(?:(?:do|then|else|elif)\b|[{(])\s*/, '')
-      .replace(/^(?:done|fi|esac)\b\s*/, '')
-      .replace(/\s*[)}]$/, '')
-      .trim();
-    if (!seg || /^(for|while|until|if|case|select)\b/.test(seg)) continue; // the loop header itself
-    if (/^(done|fi|esac|then|do|else)$/.test(seg)) continue;
-    commands.push(seg);
-  }
-  return commands;
-}
-
-/** True for `> /tmp/…`, `>> /dev/null`, `tee /tmp/…`: output written outside the project. */
-function writesScratch(cmd: string): boolean {
-  return /(^|\s)(\d?>>?|tee(\s+-a)?\s)\s*["']?(\/tmp\/|\/dev\/null|\/private\/tmp\/|\/var\/folders\/|\$TMPDIR)/.test(cmd);
-}
-
-/**
- * Kind of one shell line. Each simple command is classified on its own and the line takes
- * the weightiest kind (implement > verify > review > execute > explore). Set-up commands
- * (mkdir, echo, export, a `cat > /tmp/x` scratch file…) are neutral: a line made only of
- * them is "other", which then follows its neighbouring steps.
- */
-export function classifyCommand(cmd: string): MacroPhaseKind {
-  let best: MacroPhaseKind | 'neutral' = 'neutral';
-  for (const part of splitCommands(cmd)) {
-    const k = classifySimple(part);
-    if (SEGMENT_WEIGHT[k] > SEGMENT_WEIGHT[best]) best = k;
-  }
-  return best === 'neutral' ? 'other' : best;
-}
-
-/** Kind of one simple command (no `&&`, `|`, `;`). */
-function classifySimple(cmd: string): MacroPhaseKind | 'neutral' {
-  // Only a redirect (`< list.txt` after `done`) or only variable assignments: no command.
-  if (/^\s*\d?[<>]/.test(cmd) || /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s*)+$/.test(cmd)) return 'neutral';
-  const w = commandWords(cmd);
-  const exe = (w[0] ?? '').split('/').pop() ?? '';
-  const sub = w[1] ?? '';
-  const rest = w.slice(1).join(' ');
-  if (!exe || exe.startsWith('SUBST')) return 'neutral';
-  // `cat > file` / `tee file` write a file: scratch output outside the project is set-up,
-  // a file inside the project is a change.
-  if (exe === 'cat' || exe === 'tee' || exe === 'printf' || exe === 'echo') {
-    if (writesScratch(cmd)) return 'neutral';
-    if (exe === 'tee' || /(^|\s)\d?>>?\s*\S/.test(cmd)) return 'implement';
-  }
-  // A script piped in on stdin (`python3 -`, `node -`, usually a heredoc): what it does is in
-  // the script, which session summaries cut off. Neutral, so it follows its neighbours.
-  if (/^(python3?|node|tsx|bash|sh|zsh|ruby|perl)$/.test(exe) && w.slice(1).every((x) => /^-/.test(x)) && w.includes('-')) return 'neutral';
-  if (NEUTRAL_EXE.has(exe)) return 'neutral';
-  if (exe === 'sed' && /(^|\s)-i\b/.test(rest)) return 'implement';
-  if (exe === 'git') {
-    const gitSub = w[skipOptions(w, 1, GIT_VALUE_OPTS)] ?? '';
-    if (READ_ONLY_GIT.has(gitSub)) return 'explore';
-    if (REVIEW_GIT.has(gitSub)) return 'review';
-    if (gitSub === 'apply') return 'implement';
-    return 'execute';
-  }
-  if (READ_ONLY_EXE.has(exe)) return 'explore';
-  // Build / test / check commands.
-  if (/^(tsc|vitest|jest|mocha|pytest|playwright|eslint|prettier|ruff|mypy|cargo|go|gradle|mvn|make|tox|deno|bun)$/.test(exe)) {
-    if (exe === 'cargo' || exe === 'go') return /^(build|test|check|vet|clippy)$/.test(sub) ? 'verify' : 'execute';
-    if (exe === 'make' || exe === 'gradle' || exe === 'mvn') return /test|build|check|lint|verify|compile/.test(rest) || !sub ? 'verify' : 'execute';
-    if (exe === 'deno' || exe === 'bun') return /^(test|check|lint)$/.test(sub) ? 'verify' : 'execute';
-    return 'verify';
-  }
-  if (/^(npm|pnpm|yarn)$/.test(exe)) {
-    // npm --prefix server run build, npm --prefix=server test, pnpm -C web build, yarn --cwd x lint
-    const at = skipOptions(w, 1, PM_VALUE_OPTS);
-    const cmd0 = w[at] ?? '';
-    const script = cmd0 === 'run' || cmd0 === 'run-script' ? (w[skipOptions(w, at + 1, PM_VALUE_OPTS)] ?? '') : cmd0;
-    return /^(build|test|typecheck|check|lint|e2e|verify|tsc|t)(:|$)/.test(script) ? 'verify' : 'execute';
-  }
-  if (/^(node|python3?|tsx|ts-node)$/.test(exe)) {
-    // Test harnesses: *-it.mjs, *.test.*, *.spec.*, test_*.py, e2e scripts, smoke checks.
-    if (/(-it|\.it|\.test|\.spec|_test|test_|e2e|smoke|check)[\w.-]*\.(m?[jt]s|cjs|py)\b|(^|\/)(tests?|e2e)\//.test(rest)) return 'verify';
-    if (/\s-m\s+(pytest|unittest)\b/.test(` ${rest}`)) return 'verify';
-    if (/^(-e|-c|--eval|-I)$/.test(sub)) return 'explore';
-    return 'execute';
-  }
-  if (/^(curl|wget|http|httpie)$/.test(exe)) return 'verify';
-  return 'execute';
+/** Spaces, tabs and newlines in a dynamic label folded into single spaces. */
+function flat(text: string | null | undefined): string {
+  return (text ?? '').replace(/\s+/g, ' ').trim();
 }
 
 /** Raw command behind a session step: the redacted label kept in input_summary. */
@@ -255,6 +47,9 @@ function rawCommand(span: RunSpan): string {
 
 /** Macro kind of one step. */
 export function spanKind(span: RunSpan): MacroPhaseKind {
+  // Local session steps carry the kind of their full command line, classified when the
+  // session log was read (the summary kept in input_summary is cut to one line).
+  if (span.kind_hint) return span.kind_hint;
   const stage = span.stage ?? '';
   if (span.tool_kind === 'cli') {
     const k = classifyCommand(rawCommand(span) || span.tool_name);
@@ -321,10 +116,11 @@ interface ModuleRef {
 
 /**
  * Modules a step touches, and the files no anchor covers:
- * 1. A step linked to a node (explicitly, or by the watcher) touches that node.
- * 2. Otherwise each file touches the most specific nodes whose anchors cover it.
- * 3. A step that reached no node that way falls back to the nodes anchored in the nearest
- *    directory of its uncovered files, marked inferred.
+ * 1. A step linked to a node that still exists (explicitly, or by the watcher) touches that
+ *    node only.
+ * 2. Otherwise (no link, or the linked node was deleted since) each file touches the most
+ *    specific nodes whose anchors cover it, and each file no anchor covers falls back on its
+ *    own to the nodes anchored in its nearest directory, marked inferred.
  * Uncovered files are returned either way, so the phase can say they are not on the map.
  */
 function modulesOf(span: RunSpan, boards: Readonly<Record<string, PipelineBoard>>, index: NodeIndex): { refs: ModuleRef[]; unmapped: string[] } {
@@ -337,19 +133,18 @@ function modulesOf(span: RunSpan, boards: Readonly<Record<string, PipelineBoard>
     const prev = out.get(key);
     // A real anchor match beats an inferred one for the same node.
     if (prev && !prev.inferred) return;
-    out.set(key, { board_id: board.board_id, node_id: node.id, title: (node.short_title || node.title).trim(), dimension: boardDimension(board), inferred });
+    out.set(key, { board_id: board.board_id, node_id: node.id, title: flat(node.short_title || node.title), dimension: boardDimension(board), inferred });
   };
-  const linked = !!(span.board_id && span.node_id && boards[span.board_id]);
-  if (linked) add(boards[span.board_id!], span.node_id!, false);
+  if (span.board_id && span.node_id && boards[span.board_id]) add(boards[span.board_id], span.node_id, false);
+  // Linked only when the link reached a node: a link to a deleted node falls back to the files.
+  const linked = out.size > 0;
   for (const f of span.files ?? []) {
     const exact = index.lookup(f);
     if (exact.length > 0) {
-      // A linked step stays on its node; an unlinked one lights every node covering the file.
       if (!linked) for (const [b, n] of exact) add(b, n, false);
     } else unmapped.push(f);
   }
-  // Directory fallback only when nothing else placed the step on the map.
-  if (out.size === 0) for (const f of unmapped) for (const [b, n] of index.nearest(f)) add(b, n, true);
+  if (!linked) for (const f of unmapped) for (const [b, n] of index.nearest(f)) add(b, n, true);
   return { refs: [...out.values()], unmapped };
 }
 
@@ -377,12 +172,21 @@ function sortModules(list: TouchedModule[]): TouchedModule[] {
   );
 }
 
-/** 「A」「B」等 3 个模块 — the same module name from both views is named once. */
+/** Modules counted by identity (board, node), as the web app counts them. */
+function moduleCount(modules: TouchedModule[]): number {
+  return new Set(modules.map((m) => `${m.board_id}:${m.node_id}`)).size;
+}
+
+/**
+ * 「A」「B」等 3 个模块. Names are deduplicated by title (the same module name in both views is
+ * said once); the count is by identity.
+ */
 function moduleNames(modules: TouchedModule[]): { text: string; count: number } {
   const names = [...new Set(sortModules(modules).map((m) => m.title).filter(Boolean))];
+  const count = moduleCount(modules);
   if (names.length === 0) return { text: '', count: 0 };
   const shown = names.slice(0, MAX_NAMED_MODULES).map((n) => `「${n}」`).join('');
-  return { text: names.length > MAX_NAMED_MODULES ? `${shown}等 ${names.length} 个模块` : `${shown}${names.length > 1 ? `${names.length} 个模块` : '模块'}`, count: names.length };
+  return { text: names.length > MAX_NAMED_MODULES ? `${shown}等 ${count} 个模块` : `${shown}${count > 1 ? `${count} 个模块` : '模块'}`, count };
 }
 
 // ---------------------------------------------------------------------------
@@ -472,11 +276,13 @@ function squeeze(groups: Group[], max: number, pickKind: (a: Group, b: Group) =>
 /** How much a kind says about the work: changes outrank checks outrank reading. */
 const KIND_WEIGHT: Record<MacroPhaseKind, number> = { implement: 5, verify: 4, review: 3, execute: 2, explore: 1, other: 0 };
 
+type KindOf = (span: RunSpan) => MacroPhaseKind;
+
 /** Kind of a merged chunk: the kind with most steps; ties go to the weightier kind. */
-function dominantKind(spans: RunSpan[]): MacroPhaseKind {
+function dominantKind(spans: RunSpan[], kindOf: KindOf): MacroPhaseKind {
   const counts = new Map<MacroPhaseKind, number>();
   for (const s of spans) {
-    const k = spanKind(s);
+    const k = kindOf(s);
     if (k !== 'other') counts.set(k, (counts.get(k) ?? 0) + 1);
   }
   if (counts.size === 0) return 'other';
@@ -504,8 +310,8 @@ function joinRuns(groups: Group[]): Group[] {
  * 4. With still more than MAX_SESSION_PHASES phases, the shortest phase folds into its
  *    shorter neighbour (keeping the merged chunk's dominant kind) until the limit is met.
  */
-function sessionGroups(spans: RunSpan[]): Group[] {
-  const kinds = spans.map(spanKind);
+function sessionGroups(spans: RunSpan[], kindOf: KindOf): Group[] {
+  const kinds = spans.map(kindOf);
   for (let i = 0; i < kinds.length; i++) if (kinds[i] === 'other' && i > 0) kinds[i] = kinds[i - 1];
   for (let i = kinds.length - 2; i >= 0; i--) if (kinds[i] === 'other') kinds[i] = kinds[i + 1];
   // Step 2: explore between the first and last implement step of each implement stretch.
@@ -543,7 +349,7 @@ function sessionGroups(spans: RunSpan[]): Group[] {
     const into = !left ? m + 1 : !right ? m - 1 : left.spans.length <= right.spans.length ? m - 1 : m + 1;
     const lo = Math.min(m, into);
     const merged = [...groups[lo].spans, ...groups[lo + 1].spans];
-    groups.splice(lo, 2, { kind: dominantKind(merged), spans: merged });
+    groups.splice(lo, 2, { kind: dominantKind(merged, kindOf), spans: merged });
     groups = joinRuns(groups);
   }
   return groups;
@@ -557,26 +363,27 @@ function sessionGroups(spans: RunSpan[]): Group[] {
  * - Steps without any stage: grouped by kind like a session (without the read-between-edits
  *   rule), so a harness that reports no stages still gets readable phases.
  */
-function stageGroups(spans: RunSpan[]): Group[] {
-  const kindOf = (g: Group) => dominantKind(g.spans);
-  if (spans.every((s) => !s.stage?.trim())) {
+function stageGroups(spans: RunSpan[], kindOf: KindOf): Group[] {
+  const merge = (a: Group, b: Group) => dominantKind([...a.spans, ...b.spans], kindOf);
+  if (spans.every((s) => !flat(s.stage))) {
     const groups: Group[] = [];
     for (const span of spans) {
-      const k = spanKind(span);
+      const k = kindOf(span);
       const last = groups[groups.length - 1];
       if (last && (last.kind === k || k === 'other')) last.spans.push(span);
       else groups.push({ kind: k, spans: [span] });
     }
-    return squeeze(joinRuns(groups), MAX_STAGE_PHASES, (a, b) => dominantKind([...a.spans, ...b.spans]));
+    return squeeze(joinRuns(groups), MAX_STAGE_PHASES, merge);
   }
   let groups: Group[] = [];
   for (const span of spans) {
-    const stage = span.stage?.trim() || '';
+    // Stage names are folded to one line: they become phase titles and summary text.
+    const stage = flat(span.stage);
     const last = groups[groups.length - 1];
     if (last && (last.stage ?? '') === stage) last.spans.push(span);
-    else groups.push({ kind: spanKind(span), stage, spans: [span] });
+    else groups.push({ kind: kindOf(span), stage, spans: [span] });
   }
-  for (const g of groups) g.kind = kindOf(g);
+  for (const g of groups) g.kind = dominantKind(g.spans, kindOf);
   // Same-kind neighbours merge only while there are too many phases, smallest pair first,
   // so "飞书入口 → 读取文档 → 读取表格" can become one look-up phase but distinct stages
   // within the limit stay as reported.
@@ -592,7 +399,7 @@ function stageGroups(spans: RunSpan[]): Group[] {
     const big = a.spans.length >= b.spans.length ? a : b;
     groups.splice(pick, 2, { kind: a.kind, stage: big.stage, spans: [...a.spans, ...b.spans] });
   }
-  return squeeze(groups, MAX_STAGE_PHASES, (a, b) => dominantKind([...a.spans, ...b.spans]));
+  return squeeze(groups, MAX_STAGE_PHASES, merge);
 }
 
 const VERBS: Record<MacroPhaseKind, [string, string]> = {
@@ -604,10 +411,6 @@ const VERBS: Record<MacroPhaseKind, [string, string]> = {
   execute: ['正在处理', '处理了'],
   other: ['正在处理', '处理了'],
 };
-
-function fileCount(spans: RunSpan[]): number {
-  return new Set(spans.flatMap((s) => s.files ?? [])).size;
-}
 
 /** Short verbs for the compact phase line: [running, finished]. */
 const SHORT_VERBS: Record<MacroPhaseKind, [string, string]> = {
@@ -628,25 +431,67 @@ function fit(text: string, max: number): string {
   return chars.length <= max ? text : `${chars.slice(0, max - 1).join('')}…`;
 }
 
-function moduleCount(modules: TouchedModule[]): number {
-  return new Set(modules.map((m) => m.title).filter(Boolean)).size;
+// ---------------------------------------------------------------------------
+// Facts per step
+// ---------------------------------------------------------------------------
+
+/** What a check step checked: the project build / tests, the map itself, or something else. */
+type CheckKind = 'build' | 'self' | 'other';
+
+/**
+ * Evidence from one raw step, before any grouping: its kind, whether it was attempted (not
+ * skipped), the modules and off-map files it touched. Conclusions are drawn from these, never
+ * from the merged phases (a merged phase's kind and step count say nothing about each step).
+ */
+interface Step {
+  span: RunSpan;
+  kind: MacroPhaseKind;
+  attempted: boolean;
+  check: CheckKind | null;
+  refs: ModuleRef[];
+  unmapped: string[];
+}
+
+function checkKind(span: RunSpan, kind: MacroPhaseKind): CheckKind | null {
+  if (kind !== 'verify') return null;
+  const names = `${span.stage ?? ''} ${span.tool_name}`;
+  if (/自检|drift/i.test(names)) return 'self';
+  if (span.tool_kind === 'cli' && isBuildOrTest(rawCommand(span) || span.tool_name)) return 'build';
+  if (/测试|构建|单测|质检|门禁|\b(test|build|lint|typecheck|tsc)\b/i.test(names)) return 'build';
+  return 'other';
+}
+
+function stepFacts(spans: RunSpan[], boards: Readonly<Record<string, PipelineBoard>>, index: NodeIndex): Step[] {
+  return spans.map((span) => {
+    const kind = spanKind(span);
+    const attempted = span.status !== 'skipped';
+    // A skipped step touched nothing: no modules, no files.
+    const { refs, unmapped } = attempted ? modulesOf(span, boards, index) : { refs: [], unmapped: [] };
+    return { span, kind, attempted, check: checkKind(span, kind), refs, unmapped };
+  });
+}
+
+function fileCount(steps: Step[]): number {
+  return new Set(steps.filter((s) => s.attempted).flatMap((s) => s.span.files ?? [])).size;
 }
 
 /**
  * One short line for a narrow phase card: verb and counts only, never module names (the
  * card lists them as chips). At most PHASE_SUMMARY_MAX characters, e.g. "查看 2 个模块 · 4 个文件",
- * "修改 2 个模块", "运行 2 次测试 · 1 次失败", "正在查看 3 个文件".
+ * "修改 2 个模块", "运行 2 次检查 · 1 次失败", "正在查看 3 个文件".
  */
-function phaseSummary(kind: MacroPhaseKind, spans: RunSpan[], modules: TouchedModule[], status: SpanStatus): string {
-  const n = spans.length;
-  if (status === 'skipped') return `跳过 ${n} 步`;
+function phaseSummary(kind: MacroPhaseKind, steps: Step[], modules: TouchedModule[], status: SpanStatus): string {
+  if (status === 'skipped') return `跳过 ${steps.length} 步`;
+  const tried = steps.filter((s) => s.attempted);
+  const n = tried.length;
   const running = status === 'running';
-  const failures = spans.filter((s) => s.status === 'error').length;
-  const tail = status === 'error' ? ` · ${failures || 1} 次失败` : status === 'retry' ? ' · 有重试' : '';
+  const failures = tried.filter((s) => s.span.status === 'error').length;
+  const skipped = steps.length - n;
+  const tail = status === 'error' ? ` · ${failures || 1} 次失败` : status === 'retry' ? ' · 有重试' : skipped > 0 ? ` · 跳过 ${skipped} 步` : '';
   if (kind === 'verify') return fit(`${running ? '正在运行' : '运行'} ${n} 次检查${tail}`, PHASE_SUMMARY_MAX);
   const verb = SHORT_VERBS[kind][running ? 0 : 1];
   const mods = moduleCount(modules);
-  const files = fileCount(spans);
+  const files = fileCount(steps);
   const parts: string[] = [];
   if (mods > 0) parts.push(`${verb} ${mods} 个模块`);
   if (files > 0) parts.push(mods > 0 ? `${files} 个文件` : `${verb} ${files} 个文件`);
@@ -659,28 +504,33 @@ function phaseSummary(kind: MacroPhaseKind, spans: RunSpan[], modules: TouchedMo
 
 /**
  * Full sentence for a tooltip: the modules by name, files not on the map, failures.
- * E.g. "查看了「项目管理」「HTTP / WS」2 个模块（4 个文件），另有 1 个文件未上图".
+ * E.g. "查看了「项目管理」「HTTP / WS」2 个模块（4 个文件），其中 1 个文件未上图".
  */
-function phaseDetail(kind: MacroPhaseKind, spans: RunSpan[], modules: TouchedModule[], status: SpanStatus, unmapped: number): string {
-  const n = spans.length;
-  if (status === 'skipped') return `跳过了 ${n} 步操作`;
+function phaseDetail(kind: MacroPhaseKind, steps: Step[], modules: TouchedModule[], status: SpanStatus, unmapped: number): string {
+  if (status === 'skipped') return `跳过了 ${steps.length} 步操作`;
+  const n = steps.filter((s) => s.attempted).length;
   const running = status === 'running';
   const verb = VERBS[kind][running ? 0 : 1];
   const names = moduleNames(modules);
-  const files = fileCount(spans);
+  const files = fileCount(steps);
   const fileText = files > 0 ? `（${files} 个文件）` : '';
   const guessed = modules.some((m) => m.inferred) ? '，按所在目录推断' : '';
-  const off = unmapped > 0 ? `，另有 ${unmapped} 个文件未上图` : '';
+  const off = unmapped > 0 ? `，其中 ${unmapped} 个文件未上图` : '';
   const failed = status === 'error' ? '，有步骤失败' : status === 'retry' ? '，经过重试' : '';
+  const skipped = steps.length > n ? `，跳过 ${steps.length - n} 步` : '';
   let head: string;
   if (names.count > 0) head = `${verb}${names.text}${fileText}${guessed}`;
-  else if (kind === 'verify') head = `${running ? '正在运行' : '运行了'} ${n} 次构建或测试`;
+  else if (kind === 'verify') {
+    const checks = steps.filter((s) => s.attempted && s.check);
+    const noun = checks.length && checks.every((s) => s.check === 'build') ? '构建或测试' : checks.length && checks.every((s) => s.check === 'self') ? '自检' : '检查';
+    head = `${running ? '正在运行' : '运行了'} ${n} 次${noun}`;
+  }
   else if (files > 0) head = `${verb} ${files} 个文件`;
   else head = running ? `${verb}（已进行 ${n} 步）` : `${status === 'ok' ? '完成了' : '执行了'} ${n} 步操作`;
-  return `${head}${names.count > 0 ? off : ''}${failed}`;
+  return `${head}${off}${failed}${skipped}`;
 }
 
-function buildPhases(groups: Group[], boards: Readonly<Record<string, PipelineBoard>>, index: NodeIndex, session: boolean): {
+function buildPhases(groups: Group[], facts: Map<RunSpan, Step>, session: boolean): {
   phases: MacroPhase[];
   modules: Map<string, TouchedModule>;
   unmapped: Set<string>;
@@ -690,13 +540,12 @@ function buildPhases(groups: Group[], boards: Readonly<Record<string, PipelineBo
   const phases = groups.map((g, i): MacroPhase => {
     const local = new Map<string, TouchedModule>();
     const unmapped = new Set<string>();
-    for (const span of g.spans) {
-      const kind = spanKind(span);
-      const { refs, unmapped: off } = modulesOf(span, boards, index);
-      const act = activityOf(span, kind);
-      mergeModules(local, refs, act);
-      mergeModules(all, refs, act);
-      for (const f of off) {
+    const steps = g.spans.map((s) => facts.get(s)!);
+    for (const step of steps) {
+      const act = activityOf(step.span, step.kind);
+      mergeModules(local, step.refs, act);
+      mergeModules(all, step.refs, act);
+      for (const f of step.unmapped) {
         unmapped.add(f);
         allUnmapped.add(f);
       }
@@ -705,14 +554,14 @@ function buildPhases(groups: Group[], boards: Readonly<Record<string, PipelineBo
     const modules = sortModules([...local.values()]);
     const durations = g.spans.map(spanDuration).filter((d): d is number => d != null);
     const costs = g.spans.map((s) => s.cost_label).filter((c): c is string => !!c);
-    const title = session ? SESSION_TITLES[g.kind] : g.stage || SESSION_TITLES[g.kind];
+    const title = session ? SESSION_TITLES[g.kind] : flat(g.stage) || SESSION_TITLES[g.kind];
     return {
       id: `PH-${String(i + 1).padStart(2, '0')}`,
       seq: i + 1,
       kind: g.kind,
       title,
-      summary: phaseSummary(g.kind, g.spans, modules, status),
-      detail: phaseDetail(g.kind, g.spans, modules, status, unmapped.size),
+      summary: phaseSummary(g.kind, steps, modules, status),
+      detail: phaseDetail(g.kind, steps, modules, status, unmapped.size),
       status,
       modules,
       span_ids: g.spans.map((s) => s.id),
@@ -727,76 +576,121 @@ function buildPhases(groups: Group[], boards: Readonly<Record<string, PipelineBo
 function namesFitting(modules: TouchedModule[], room: number): string {
   const names = [...new Set(sortModules(modules).map((m) => m.title).filter(Boolean))];
   if (names.length === 0) return '';
+  const count = moduleCount(modules);
   for (const k of [Math.min(2, names.length), 1]) {
     const shown = names.slice(0, k).map((n) => `「${n}」`).join('');
-    const text = names.length > k ? `${shown}等 ${names.length} 个模块` : shown;
+    const text = names.length > k ? `${shown}等 ${count} 个模块` : shown;
     if ([...text].length <= room) return text;
   }
   // Even one full name does not fit: shorten it rather than drop it.
-  const more = names.length > 1 ? `等 ${names.length} 个模块` : '';
+  const more = names.length > 1 ? `等 ${count} 个模块` : '';
   const left = room - [...more].length - 2;
-  return left >= 4 ? `「${fit(names[0], left)}」${more}` : `${names.length} 个模块`;
+  return left >= 4 ? `「${fit(names[0], left)}」${more}` : `${count} 个模块`;
+}
+
+/**
+ * What the checks of a finished run show. Reported runs (api/mcp) carry each step's own
+ * result; local session steps only say that a command ran, never whether it passed.
+ */
+function checkVerdict(steps: Step[], session: boolean): { text: string; failed: boolean; noun: string } {
+  const ran = steps.filter((s) => s.check && s.attempted);
+  const skipped = steps.filter((s) => s.check && !s.attempted);
+  const pool = ran.length ? ran : skipped;
+  if (pool.length === 0) return { text: '', failed: false, noun: '' };
+  const noun = pool.every((s) => s.check === 'self') ? '自检' : !session && pool.some((s) => s.check === 'build') ? '构建与测试' : '检查';
+  if (ran.length === 0) return { text: `，${noun}已跳过`, failed: false, noun };
+  const last = ran[ran.length - 1].span.status;
+  if (last === 'error') return { text: `，${noun}未通过`, failed: true, noun };
+  if (session) return { text: `，运行了${noun}`, failed: false, noun };
+  if (ran.some((s) => s.span.status === 'error' || s.span.status === 'retry')) return { text: `，${noun}重跑后通过`, failed: false, noun };
+  return { text: `，${noun}通过`, failed: false, noun };
 }
 
 /**
  * One line that says what the run did or is doing, without repeating the phase cards
- * (at most RUN_SUMMARY_MAX characters):
- *   running:  正在修改「项目管理」等 2 个模块（第 2/3 阶段）
+ * (at most RUN_SUMMARY_MAX characters). Built from the raw steps, not the merged phases:
+ *   running:  正在修改「项目管理」等 2 个模块（第 2 阶段）
  *   ok:       修改了「项目管理」「HTTP / WS」，构建与测试通过
+ *   session:  修改了「项目管理」，运行了检查（no exit codes in session logs）
  *   explore:  调研了「网页端」等 2 个模块，未改动代码
  *   error:    在「接口调用」出错：「找不到仓库或路径 (404)」
  *   cancelled: 已取消：修改了「项目管理」
  */
-function runSummary(run: HarnessRun, phases: MacroPhase[], modules: TouchedModule[], unmapped: number): string {
+function runSummary(run: HarnessRun, phases: MacroPhase[], steps: Step[], modules: TouchedModule[], unmapped: number): string {
   if (phases.length === 0) return run.status === 'running' ? '已开始，等待第一步' : '没有记录步骤';
-  const lastOf = (k: MacroPhaseKind) => [...phases].reverse().find((p) => p.kind === k);
-  const changed = phases.filter((p) => p.kind === 'implement');
-  const changedModules = changed.flatMap((p) => p.modules);
-  const verify = lastOf('verify');
+  const session = run.source === 'session';
+  const tried = steps.filter((s) => s.attempted);
   const say = (head: string, mods: TouchedModule[], tail = '') => {
     const room = RUN_SUMMARY_MAX - [...head].length - [...tail].length;
     const names = namesFitting(mods, room);
     return fit(`${head}${names}${tail}`, RUN_SUMMARY_MAX);
   };
+  /** The run's modules reached by these steps, in the run's order. */
+  const modsOf = (list: Step[]) => {
+    const keys = new Set(list.flatMap((s) => s.refs.map((r) => `${r.board_id}:${r.node_id}`)));
+    return modules.filter((m) => keys.has(`${m.board_id}:${m.node_id}`));
+  };
+  const edits = tried.filter((s) => s.kind === 'implement');
 
   if (run.status === 'running') {
-    const current = phases[phases.length - 1];
-    const step = phases.length > 1 ? `（第 ${phases.length}/${phases.length} 阶段）` : '';
-    if (current.modules.length > 0) return say(SHORT_VERBS[current.kind][0], current.modules, step);
+    // The phase still running (an edit can still run while a later read has finished).
+    const current = phases.find((p) => p.status === 'running') ?? phases[phases.length - 1];
+    const step = phases.length > 1 ? `（第 ${current.seq} 阶段）` : '';
+    const verb = SHORT_VERBS[current.kind][0];
+    if (current.modules.length > 0) return say(verb, current.modules, step);
     // The current phase has no module yet: name what the run has changed (or looked at) so far.
-    if (changedModules.length > 0) return say(`${SHORT_VERBS[current.kind][0]}，已修改`, changedModules, step);
-    if (modules.length > 0) return say(`${SHORT_VERBS[current.kind][0]}，已涉及`, modules, step);
-    return fit(`${current.kind === 'verify' ? '正在构建与测试' : SHORT_VERBS[current.kind][0] + '项目代码'}${step}`, RUN_SUMMARY_MAX);
+    const changed = modsOf(edits);
+    if (changed.length > 0) return say(`${verb}，已修改`, changed, step);
+    if (modules.length > 0) return say(`${verb}，已涉及`, modules, step);
+    return fit(`${current.kind === 'verify' ? '正在运行检查' : `${verb}项目代码`}${step}`, RUN_SUMMARY_MAX);
   }
 
   if (run.status === 'error') {
     const failed = [...phases].reverse().find((p) => p.status === 'error') ?? phases[phases.length - 1];
-    const where = `在「${fit(failed.title, 10)}」出错`;
+    const where = `在「${fit(flat(failed.title), 10)}」出错`;
     return failed.modules.length > 0 ? say(`${where}：`, failed.modules) : where;
   }
 
   const prefix = run.status === 'cancelled' ? '已取消：' : '';
-  const verdict = verify ? (verify.status === 'ok' ? '，构建与测试通过' : verify.status === 'error' ? '，测试未通过' : '，测试有重试') : '';
+  if (tried.length === 0) return `${prefix}所有步骤均已跳过`;
+  const verdict = checkVerdict(steps, session);
   const offMap = unmapped > 0 && modules.length === 0 ? `，${unmapped} 个文件未上图` : '';
-  if (changed.length > 0) {
-    if (changedModules.length > 0) return say(`${prefix}修改了`, changedModules, verdict);
-    return fit(`${prefix}修改了 ${new Set(changed.flatMap((p) => p.span_ids)).size} 处代码${verdict}${offMap}`, RUN_SUMMARY_MAX);
+
+  if (edits.length > 0) {
+    const changed = modsOf(edits);
+    if (changed.length > 0) return say(`${prefix}修改了`, changed, verdict.text);
+    const files = new Set(edits.flatMap((s) => s.span.files ?? [])).size;
+    return fit(`${prefix}修改了 ${files > 0 ? `${files} 个文件` : `${edits.length} 处代码`}${verdict.text}${offMap}`, RUN_SUMMARY_MAX);
   }
-  const explored = phases.filter((p) => p.kind === 'explore').flatMap((p) => p.modules);
-  if (phases.every((p) => p.kind === 'explore' || p.kind === 'other')) {
-    if (explored.length > 0) return say(`${prefix}调研了`, explored, '，未改动代码');
-    return fit(`${prefix}调研了项目代码，未改动代码${offMap}`, RUN_SUMMARY_MAX);
+  // No edit attempted. "未改动代码" only when every attempted step was a read: an unknown
+  // command or a set-up step (rm, touch…) is no evidence either way.
+  if (tried.every((s) => s.kind === 'explore' || s.kind === 'other')) {
+    const onlyReads = tried.every((s) => s.kind === 'explore');
+    const tail = onlyReads ? '，未改动代码' : '';
+    const read = modsOf(tried);
+    if (read.length > 0) return say(`${prefix}调研了`, read, tail);
+    return fit(`${prefix}调研了项目代码${tail}${offMap}`, RUN_SUMMARY_MAX);
   }
-  // Checks, reviews or other work without edits.
-  if (run.source !== 'session') {
-    // A reported pipeline: its own stage names are the most telling words.
-    const passed = run.status === 'ok' ? `${phases.length} 个阶段全部通过` : `完成 ${phases.length} 个阶段`;
-    return modules.length > 0 ? say(`${prefix}${passed}，涉及`, modules) : fit(`${prefix}${passed}：${phases[0].title} → ${phases[phases.length - 1].title}`, RUN_SUMMARY_MAX);
+  if (!session) {
+    // A reported pipeline: every step states its own result.
+    const errors = phases.filter((p) => p.status === 'error').length;
+    const skipped = phases.filter((p) => p.status === 'skipped').length;
+    const clean = run.status === 'ok' && steps.every((s) => s.span.status !== 'error' && s.span.status !== 'skipped');
+    const head = clean
+      ? `${phases.length} 个阶段全部通过`
+      : verdict.failed
+        ? `${verdict.noun}未通过`
+        : `完成 ${phases.length} 个阶段${errors ? `，${errors} 个出错` : ''}${skipped ? `，跳过 ${skipped} 个` : ''}`;
+    return modules.length > 0 ? say(`${prefix}${head}，涉及`, modules) : fit(`${prefix}${head}${offMap}`, RUN_SUMMARY_MAX);
   }
-  const main = verify ?? phases[phases.length - 1];
-  if (main.kind === 'verify') return fit(`${prefix}${main.status === 'ok' ? '构建与测试通过' : '构建与测试未通过'}`, RUN_SUMMARY_MAX);
-  if (modules.length > 0) return say(`${prefix}${SHORT_VERBS[main.kind][1]}了`, modules, verdict);
-  return fit(`${prefix}${main.title}${verdict}${offMap}`, RUN_SUMMARY_MAX);
+  // A local session without edits: checks ran (results unknown) or other commands.
+  if (verdict.noun) {
+    const head = verdict.failed ? `${prefix}${verdict.noun}未通过` : `${prefix}运行了${verdict.noun}`;
+    return modules.length > 0 ? say(`${head}，涉及`, modules) : fit(`${head}${offMap}`, RUN_SUMMARY_MAX);
+  }
+  const main = tried[tried.length - 1].kind;
+  if (modules.length > 0) return say(`${prefix}${SHORT_VERBS[main][1]}了`, modules);
+  return fit(`${prefix}运行了 ${tried.length} 条命令${offMap}`, RUN_SUMMARY_MAX);
 }
 
 // ---------------------------------------------------------------------------
@@ -841,22 +735,26 @@ export function sessionSpanTitle(span: RunSpan): string {
 
 /**
  * Copy of `run` with phases, touched_modules and macro_summary filled in (and, for session
- * runs, plain step titles). Does not mutate its input.
+ * runs, plain step titles). Does not mutate its input. The internal `kind_hint` of session
+ * steps is used here and never returned.
  */
 export function enrichRunMacro(run: HarnessRun, boards: Readonly<Record<string, PipelineBoard>>): HarnessRun {
   const spans = [...run.spans].sort((a, b) => a.seq - b.seq);
   const session = run.source === 'session';
   const index = new NodeIndex(boards);
-  const groups = spans.length === 0 ? [] : session ? sessionGroups(spans) : stageGroups(spans);
-  const { phases, modules, unmapped } = buildPhases(groups, boards, index, session);
+  const steps = stepFacts(spans, boards, index);
+  const facts = new Map(steps.map((s) => [s.span, s]));
+  const kindOf: KindOf = (s) => facts.get(s)!.kind;
+  const groups = spans.length === 0 ? [] : session ? sessionGroups(spans, kindOf) : stageGroups(spans, kindOf);
+  const { phases, modules, unmapped } = buildPhases(groups, facts, session);
   const touched = sortModules([...modules.values()]);
-  const outSpans = session ? run.spans.map((s) => ({ ...s, title: sessionSpanTitle(s) })) : run.spans;
+  const outSpans = run.spans.map(({ kind_hint: _hint, ...s }) => (session ? { ...s, title: sessionSpanTitle({ ...s, kind_hint: _hint }) } : s));
   return {
     ...run,
     spans: outSpans,
     phases,
     touched_modules: touched,
-    macro_summary: runSummary(run, phases, touched, unmapped.size),
+    macro_summary: runSummary(run, phases, steps, touched, unmapped.size),
   };
 }
 
