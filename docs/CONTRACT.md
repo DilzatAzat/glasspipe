@@ -32,7 +32,7 @@ export type EdgeKind = 'flow' | 'branch' | 'merge' | 'call' | 'contains' | 'depl
 
 ### 1.3 Cross-Client AI Request Queue (`AiRequest`)
 ```ts
-export type AiRequestState = 'open' | 'claimed' | 'done';
+export type AiRequestState = 'open' | 'claimed' | 'review' | 'done';
 
 export interface AiRequest {
   id: string;                      // Short human-friendly ID, e.g. "REQ-01", "REQ-02"
@@ -41,9 +41,9 @@ export interface AiRequest {
   board_title: string;
   node_id: string;
   node_title: string;
-  /** Stable index or error condition when scoped to one specific ErrorCase; null when scoped to whole node. */
+  /** Stable index when scoped to one specific ErrorCase; null when scoped to whole node. */
   error_case_index: number | null;
-  /** Human-readable scope label, e.g. "只改这条 404 提示" | "实现该规划模块" | "整个步骤：检查链接". */
+  /** Human-readable scope label, e.g. "只改这条 404 提示" | "实现该规划模块" | "整个步骤". */
   scope_label: string;
   /** Exact user-facing error message when scoped to an ErrorCase. */
   target_message?: string | null;
@@ -53,6 +53,12 @@ export interface AiRequest {
   state: AiRequestState;
   claimed_by?: string | null;      // e.g. "claude" | "codex" | "cursor"
   result_summary?: string | null;  // Summary written by AI via complete_request
+  /** Git HEAD commit captured when the request was created/claimed so review diffs survive post-commit upsert_nodes. */
+  base_commit?: string | null;
+  /** Repo-relative paths reported by AI on complete_request. */
+  files_changed?: string[];
+  /** Monotonic revision starting at 1, incremented on every mutation. */
+  revision: number;
   created_at: string;
   updated_at: string;
 }
@@ -78,7 +84,7 @@ export interface SnapshotPayload {
 1. **AI Request Queue REST API** (all accept `?project_id=<id>` and return `409` if mismatched with active project; `403` on `demo`):
    - `GET /api/requests[?project_id=...]` -> `{ project_id, requests: AiRequest[] }`
    - `POST /api/requests[?project_id=...]` with `{ board_id, node_id, error_case_index?: number | null, scope_label: string, target_message?: string | null, instruction: string }` -> `201 Created`: `{ request: AiRequest, requests: AiRequest[] }`
-   - `PATCH /api/requests/:requestId[?project_id=...]` with `{ state?: AiRequestState, claimed_by?: string | null, result_summary?: string | null, instruction?: string }` -> `200 OK`: `{ request: AiRequest, requests: AiRequest[] }`
+   - `PATCH /api/requests/:requestId[?project_id=...]` with `{ state?: 'open' | 'done', instruction?: string, expected_revision?: number }` -> `200 OK`: `{ request: AiRequest, requests: AiRequest[] }` (`409` on stale `expected_revision` or disallowed state transition; reopening to `'open'` clears `claimed_by`, `result_summary`, and `files_changed`)
    - `DELETE /api/requests/:requestId[?project_id=...]` -> `200 OK`: `{ deleted: true, requests: AiRequest[] }`
 
 2. **Safe Git Diff Endpoint (`GET /api/diff`)**:
@@ -105,10 +111,10 @@ export interface SnapshotPayload {
      - Root `live` architecture board (`6–10` clean functional blocks with human-readable titles, responsibilities, call/deploy `edges` with concise action verbs like `发请求`, `读写记录`, `存文件`, and verified `CodeAnchor[]`).
      - `1–3` key `view_mode: 'tree'` child boards for core user/event flows (`入口 → 判断 → 成功/报错结果`, using `kind: 'guard'` for side-actions), followed by `check_drift` self-verification.
    - **`design_blueprint` (NEW MCP Prompt)**: guides an Agent helping an engineer **plan a new project or feature** to sketch clean `planned: true` architecture modules and interactive branch trees (`view_mode: 'tree'`) first so the engineer can review and adjust the visual framework before code generation!
-2. **AI Request Queue MCP Tools & Prompt**:
-   - **`list_requests({ state?: 'open' | 'claimed' | 'done' })`**: lists queued map requests on the active project.
-   - **`claim_request({ request_id?: string, agent?: string })`**: atomically claims a specific `open` request (or the oldest `open` request when `request_id` is omitted; rejects with clear message if already `claimed` by another client), returning full node context, exact target error/branch, `anchors` with `focus_line` & `shared_nodes`, and instruction!
-   - **`complete_request({ request_id: string, summary: string })`**: attaches `result_summary` and transitions `claimed` (or `open`) -> `claimed` with `result_summary` ready for review OR `'done'`? **Rule**: keep `AiRequestState` simple (`'open' | 'claimed' | 'review' | 'done'` — let's include `'review'` in `AiRequestState = 'open' | 'claimed' | 'review' | 'done'`!): `complete_request` sets `state: 'review'` + `result_summary`, lighting up `"AI 已改完回报 · 等你确认"` on the map; the engineer clicks `"确认通过"` (`PATCH` -> `'done'`) or `"还要再改"` (`PATCH` -> `'open'`)!
+2. **AI Request Queue MCP Tools & Prompt** (all MCP tools accept optional `project_id?: string` to pin operations across multi-step sessions even if the active browser project changes):
+   - **`list_requests({ project_id?, state?: 'open' | 'claimed' | 'review' | 'done' })`**: lists queued map requests (all unfinished `open/claimed/review` requests are always returned; `done` history fills up to 50).
+   - **`claim_request({ project_id?, request_id?: string, agent?: string })`**: atomically claims a specific `open` request (or the oldest `open` request when `request_id` is omitted; rejects if already `claimed`), records current git `HEAD` as `base_commit`, matches target error by `target_message`, and returns `project_id`, `project_dir`, full node context, `anchors` with `focus_line` & `shared_nodes`, and `instruction`.
+   - **`complete_request({ project_id?, request_id: string, summary: string, files_changed?: string[], expected_revision?: number })`**: sets `state: 'review'`, `result_summary`, and `files_changed`, lighting up `"AI 已改完回报 · 等你确认"` on the map; the engineer clicks `"确认通过"` (`PATCH` -> `'done'`) or `"还要再改"` (`PATCH` -> `'open'`).
    - **`glasspipe_next` (NEW MCP Prompt)**: 1-command prompt so users in Claude Code / Cursor / Codex can invoke `/glasspipe:glasspipe_next` (or say *"处理我在地图标的那处"*) to claim, execute, update affected nodes via `upsert_nodes`, and call `complete_request`!
 3. **MCP Client Presence Tracking**:
    - In `mcpHttp.ts` / `tools.ts`, capture `server.server.getClientVersion()` (or initialize request `clientInfo.name`) on MCP session initialization so `mcp_connected` and `mcp_clients` accurately reflect connected AI tools!

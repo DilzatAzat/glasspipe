@@ -3,9 +3,9 @@
 # prints the URLs, and stops both on Ctrl+C.
 #
 # Usage: ./start.sh [target_project_dir]
-#   target_project_dir  Project to observe. Boards are stored in
-#                       <target_project_dir>/.pipeline/boards.json.
-#                       Defaults to $PIPELINE_PROJECT_DIR, else this repo.
+#   target_project_dir  Project to observe. Maps are stored non-destructively in
+#                       ~/.glasspipe/projects/<project_id>/ (or <target>/.pipeline/boards.json
+#                       if already present). Defaults to $PIPELINE_PROJECT_DIR, else this repo.
 # Env: PORT (3100), WEB_PORT (5173), PIPELINE_DATA_FILE (overrides the data file path).
 set -euo pipefail
 
@@ -40,7 +40,14 @@ if [ -n "${PIPELINE_DATA_FILE:-}" ]; then
 fi
 
 TARGET_DIR="${PIPELINE_PROJECT_DIR:-$ROOT}"
-DATA_FILE="${PIPELINE_DATA_FILE:-$TARGET_DIR/.pipeline/boards.json}"
+STATE_ROOT="${PIPELINE_STATE_DIR:-$HOME/.glasspipe}"
+if [ -n "${PIPELINE_DATA_FILE:-}" ]; then
+  DATA_FILE="$PIPELINE_DATA_FILE"
+elif [ -f "$TARGET_DIR/.pipeline/boards.json" ]; then
+  DATA_FILE="$TARGET_DIR/.pipeline/boards.json"
+else
+  DATA_FILE="$STATE_ROOT/projects/$(basename "$TARGET_DIR" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')/boards.json"
+fi
 
 cd "$ROOT"
 
