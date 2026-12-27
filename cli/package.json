@@ -1,0 +1,34 @@
+{
+  "name": "glasspipe",
+  "version": "1.3.0",
+  "type": "module",
+  "bin": {
+    "glasspipe": "./bin/glasspipe.mjs"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  },
+  "bundleDependencies": [
+    "@modelcontextprotocol/sdk",
+    "ws",
+    "zod"
+  ],
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.9.3"
+  }
+}
