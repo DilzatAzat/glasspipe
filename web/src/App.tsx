@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, Boxes, Map as MapIcon, Route, X } from 'lucide-react'
+import { Activity, ArrowLeft, Boxes, Map as MapIcon, Play, Route, X } from 'lucide-react'
 import { BoardHeader } from './BoardHeader'
 import { CodePreview, CopyButton } from './CodePreview'
 import { GlobalSearch } from './GlobalSearch'
+import { HarnessView } from './HarnessView'
 import { Guide, MapView } from './MapView'
 import { NodeInspector } from './NodeInspector'
 import { Welcome } from './Welcome'
@@ -11,11 +12,13 @@ import { title, topology } from './model'
 import {
   BOARD_DIMENSIONS,
   type BoardDimension,
+  type HarnessRun,
   type PipelineBoard,
   type PipelineNode,
   type SearchHit,
   type SnapshotPayload,
 } from './pipeline'
+import { boardRunOverlay, sortRuns } from './runs'
 import { switchedMessage, useBoards, type BoardActions } from './useBoards'
 
 const dimensions = {
@@ -56,42 +59,73 @@ interface Selection {
   hit?: SearchHit
   serial: number
 }
+type WorkspaceView = BoardDimension | 'runs'
+
 function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; actions: BoardActions }) {
   const [tick, refresh] = useState(0)
+  const runs = useMemo(() => sortRuns(s.runs), [s.runs])
+  const hasRunningRun = runs.some((r) => r.status === 'running')
   useEffect(() => {
-    if (!s.live_activity) return
+    if (!s.live_activity && !hasRunningRun) return
     const timer = setInterval(() => refresh((t) => t + 1), 3000)
     return () => clearInterval(timer)
-  }, [s.live_activity])
+  }, [s.live_activity, hasRunningRun])
   const graph = useMemo(() => hierarchy(s), [s, tick])
   const [drafts] = useState(() => new Map<string, string>())
   const [stack, setStack] = useState<Frame[]>([]),
     [menu, setMenu] = useState(''),
     [list, toggle] = useState(false)
   const [selection, select] = useState<Selection>({ serial: 0 })
-  const [requested, setRequested] = useState<BoardDimension>()
+  const [requested, setRequested] = useState<WorkspaceView>()
+  const [selectedRunId, setSelectedRunId] = useState<string>()
+  const [overlayRunId, setOverlayRunId] = useState<string>()
+  const overlayRun = overlayRunId ? runs.find((r) => r.id === overlayRunId) : undefined
+  const isRunsView = requested === 'runs'
   const current =
     stack.length && stack.every((f) => s.boards[f.board]) ? s.boards[stack.at(-1)!.board] : undefined
   const root = current ? s.boards[stack[0].board] : undefined
-  const dimension = root
+  const dimension: BoardDimension = root
     ? graph.isJourney(root)
       ? 'journey'
       : 'architecture'
-    : (requested ?? (graph.journeyRoot ? 'journey' : 'architecture'))
+    : requested && requested !== 'runs'
+      ? requested
+      : graph.journeyRoot || !graph.archRoot
+        ? 'journey'
+        : 'architecture'
+  const activeTab: WorkspaceView = isRunsView ? 'runs' : dimension
   const journey = dimension === 'journey'
-  const board = current ?? (journey ? graph.journeyRoot : graph.archRoot),
+  const board = isRunsView ? undefined : (current ?? (journey ? graph.journeyRoot : graph.archRoot)),
     frames = current ? stack : board ? [{ board: board.board_id }] : []
   const node =
-      board?.board_id === selection.board ? board?.nodes.find((n) => n.id === selection.node) : undefined,
-    hit = selection.hit
+      !isRunsView && board?.board_id === selection.board
+        ? board?.nodes.find((n) => n.id === selection.node)
+        : undefined,
+    hit = !isRunsView ? selection.hit : undefined
   const inspect = (node?: string, hit?: SearchHit, id = board?.board_id) =>
     select((old) => ({ board: id, node, hit, serial: old.serial + 1 }))
   const close = () => inspect()
-  function switchTo(next: BoardDimension) {
+  function switchTo(next: WorkspaceView) {
     setRequested(next)
-    setStack([])
+    if (next !== 'runs') setStack([])
+    else if (overlayRun) setSelectedRunId(overlayRun.id)
     setMenu('')
     close()
+  }
+  function openToRun(b: PipelineBoard, run: HarnessRun, focusNodeId?: string) {
+    const t = topology(b)
+    const ids = new Set<string>(t.roots.map((n) => n.id))
+    for (const sp of run.spans) {
+      if (sp.board_id === b.board_id && sp.node_id && t.nodes.has(sp.node_id)) {
+        for (const id of t.path(sp.node_id).slice(0, -1)) ids.add(id)
+      }
+    }
+    if (focusNodeId && t.nodes.has(focusNodeId)) {
+      for (const id of t.path(focusNodeId).slice(0, -1)) ids.add(id)
+    } else if (ids.size === t.roots.length && b !== graph.journeyRoot && t.decision) {
+      ids.add(t.decision)
+    }
+    return [...ids]
   }
   const go: Navigate = (id, nodeId, hit) => {
     const b = s.boards[id]
@@ -106,6 +140,29 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
       })),
     )
     inspect(nodeId, hit, id)
+  }
+  function highlightRun(run: HarnessRun, boardId: string, nodeId?: string) {
+    const b = s.boards[boardId]
+    if (!b) return
+    setOverlayRunId(run.id)
+    setSelectedRunId(run.id)
+    setMenu('')
+    const trail = graph.trail(b)
+    setRequested(undefined)
+    setStack(
+      trail.map((item, i) => ({
+        board: item.board_id,
+        via: i ? graph.ownerOf(trail[i - 1], item)?.id : undefined,
+        open: item === b ? openToRun(item, run, nodeId) : undefined,
+      })),
+    )
+    inspect(nodeId, undefined, boardId)
+  }
+  function openRunTimeline(runId: string) {
+    setSelectedRunId(runId)
+    setRequested('runs')
+    setMenu('')
+    close()
   }
   function back(length: number) {
     setStack(frames.slice(0, length))
@@ -122,6 +179,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
         if (menu) setMenu('')
         else if (node || hit) close()
         else if (frames.length > 1) back(frames.length - 1)
+        else if (!isRunsView && overlayRun) setOverlayRunId(undefined)
       }
     }
     window.addEventListener('keydown', keys)
@@ -147,6 +205,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
   }
   const tree = board?.view_mode === 'tree',
     t = board && topology(board)
+  const runOverlay = useMemo(() => boardRunOverlay(board, overlayRun), [board, overlayRun])
   const journeyHome = journey && frames.length === 1
   const crumbs = frames.flatMap((f, i) => {
     const parent = s.boards[frames[i - 1]?.board],
@@ -160,48 +219,103 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     return result
   })
   const [line, jump] = useState<number>()
+  const dimensionSwitcher = (
+    <div className="map-nav">
+      <div role="group" aria-label="视图维度" className="dimensions">
+        {BOARD_DIMENSIONS.map((d) => {
+          const { icon: Icon, name } = dimensions[d]
+          return (
+            <button key={d} aria-pressed={activeTab === d} onClick={() => switchTo(d)}>
+              <Icon size={16} />
+              {name}
+            </button>
+          )
+        })}
+        <button aria-pressed={activeTab === 'runs'} onClick={() => switchTo('runs')}>
+          <Activity size={16} />
+          运行白盒
+          {hasRunningRun && <span className="run-dot running" aria-label="有运行中任务" />}
+          {runs.length > 0 && <span className="tab-count">{runs.length}</span>}
+        </button>
+      </div>
+      {!isRunsView && frames.length > 1 && (
+        <nav className="crumbs">
+          <ArrowLeft size={16} />
+          {crumbs.map(({ text, level }, i) => (
+            <button key={i} onClick={() => back(level)}>
+              {text}
+            </button>
+          ))}
+        </nav>
+      )}
+    </div>
+  )
   return (
     <>
       <BoardHeader
         {...{ graph, actions, go, menu, setMenu, list }}
         toggle={() => {
-          if (list && node && tree)
+          if (list && node && tree && board)
             setStack([...frames.slice(0, -1), { ...frames.at(-1)!, open: openTo(board, node.id) }])
           toggle(!list)
         }}
       />
       <div className="workspace">
-        {!graph.home ? (
-          s.is_demo ? (
-            <main>示例 · 只读</main>
-          ) : (
-            <Welcome snapshot={s} />
-          )
+        {isRunsView ? (
+          <main className="harness-main">
+            {dimensionSwitcher}
+            <HarnessView
+              snapshot={s}
+              actions={actions}
+              selectedRunId={selectedRunId}
+              onSelectRun={setSelectedRunId}
+              onHighlightRun={highlightRun}
+            />
+          </main>
+        ) : !graph.home ? (
+          <div className="welcome-wrap">
+            {dimensionSwitcher}
+            {s.is_demo ? <main className="empty">示例 · 只读</main> : <Welcome snapshot={s} />}
+          </div>
         ) : (
           <main className={`${tree ? 'tree' : 'system'} ${journey ? 'journey' : ''}`}>
-            <div className="map-nav">
-              <div role="group" aria-label="地图维度" className="dimensions">
-                {BOARD_DIMENSIONS.map((d) => {
-                  const { icon: Icon, name } = dimensions[d]
-                  return (
-                    <button key={d} aria-pressed={dimension === d} onClick={() => switchTo(d)}>
-                      <Icon size={16} />
-                      {name}
-                    </button>
-                  )
-                })}
+            {dimensionSwitcher}
+            {overlayRun && (
+              <div className="replay-bar" role="status">
+                <div className="replay-info">
+                  {overlayRun.status === 'running' ? (
+                    <span className="run-dot running" aria-hidden="true" />
+                  ) : (
+                    <Play size={14} className="replay-play" aria-hidden="true" />
+                  )}
+                  <span className="replay-label">运行回放：</span>
+                  <strong>{overlayRun.title}</strong>
+                  <span className="replay-meta">
+                    · {overlayRun.harness} · {overlayRun.spans.length} 步
+                    {board &&
+                      (runOverlay.size > 0
+                        ? ` · 当前图命中 ${runOverlay.size} 处`
+                        : ' · 当前图无命中节点')}
+                  </span>
+                </div>
+                <div className="replay-actions">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => openRunTimeline(overlayRun.id)}
+                  >
+                    查看完整时间轴
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setOverlayRunId(undefined)}
+                  >
+                    退出回放
+                  </button>
+                </div>
               </div>
-              {frames.length > 1 && (
-                <nav className="crumbs">
-                  <ArrowLeft size={16} />
-                  {crumbs.map(({ text, level }, i) => (
-                    <button key={i} onClick={() => back(level)}>
-                      {text}
-                    </button>
-                  ))}
-                </nav>
-              )}
-            </div>
+            )}
             {!board || !t ? (
               <MissingMap dimension={dimension} project={s.project_name} />
             ) : (
@@ -221,7 +335,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
                 )}
                 <MapView
                   key={board.board_id}
-                  {...{ board, graph, list, enter, journey }}
+                  {...{ board, graph, list, enter, journey, runOverlay }}
                   selected={node?.id}
                   details={(n) => inspect(n.id)}
                   open={frames.at(-1)?.open ?? openTo(board)}
@@ -238,7 +352,8 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
         {node && board ? (
           <NodeInspector
             key={JSON.stringify([selection.serial, node.id, node.error_cases, node.planned])}
-            {...{ board, node, hit, actions, close, drafts }}
+            {...{ board, node, hit, actions, close, drafts, overlayRun }}
+            onOpenRun={openRunTimeline}
             snapshot={s}
           />
         ) : (
@@ -262,11 +377,15 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
       </div>
       <footer>
         <MapIcon size={16} />
-        {tree
-          ? '高亮的是你选中的路径，不是线上运行记录。　 Esc 返回上一步'
-          : board
-            ? '实线表示业务关系，虚线表示部署或旁路。加号后的数字是展开后可看的直接选项数。'
-            : '项目地图保存在本机。'}
+        {isRunsView
+          ? '运行白盒按执行顺序展示每一步工具调用、分支判断与输入输出（自动脱敏）。'
+          : overlayRun
+            ? `正在叠加回放「${overlayRun.title}」的运行轨迹。　${frames.length > 1 ? 'Esc 返回上一步' : 'Esc 退出回放'}`
+            : tree
+              ? '高亮的是你选中的路径，不是线上运行记录。　 Esc 返回上一步'
+              : board
+                ? '实线表示业务关系，虚线表示部署或旁路。加号后的数字是展开后可看的直接选项数。'
+                : '项目地图保存在本机。'}
         {actions.connection !== 'connected' && <strong>连接中断，正在重连…</strong>}
       </footer>
       {menu === 'search' && (

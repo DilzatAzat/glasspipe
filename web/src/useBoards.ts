@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { AiRequest, LiveActivity, PipelineBoard, SnapshotPayload } from './pipeline'
+import type { AiRequest, HarnessRun, LiveActivity, PipelineBoard, SnapshotPayload } from './pipeline'
 
 export const api = (import.meta.env.VITE_API_URL || 'http://localhost:3100')
   .replace(/\/+$/, '')
@@ -7,7 +7,7 @@ export const api = (import.meta.env.VITE_API_URL || 'http://localhost:3100')
 const socketUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:3100/ws'
 
 type SocketMessage = Partial<SnapshotPayload> & {
-  type: 'snapshot' | 'activity_updated' | 'board_updated' | 'requests_updated' | 'pong'
+  type: 'snapshot' | 'activity_updated' | 'board_updated' | 'requests_updated' | 'runs_updated' | 'pong'
   timestamp?: string
   activity?: LiveActivity | null
   board?: PipelineBoard
@@ -84,6 +84,7 @@ function snapshotOf(data: Partial<SnapshotPayload>): SnapshotPayload {
   return {
     version: 1,
     requests: data.requests ?? [],
+    runs: data.runs ?? [],
     mcp_connected: data.mcp_connected ?? false,
     mcp_clients: data.mcp_clients ?? [],
     project_id: data.project_id ?? data.project_dir ?? data.project_name ?? '',
@@ -124,6 +125,7 @@ function applyUpdate(prev: SnapshotPayload, message: SocketMessage): SnapshotPay
   return {
     ...prev,
     requests: message.requests ?? prev.requests,
+    runs: message.runs ?? prev.runs ?? [],
     mcp_clients: message.mcp_clients ?? prev.mcp_clients,
     mcp_connected: message.mcp_connected ?? prev.mcp_connected,
     boards: boards ? normalize(boards) : prev.boards,
@@ -258,7 +260,9 @@ export function useBoards() {
         }
         if (
           !message ||
-          !['snapshot', 'board_updated', 'activity_updated', 'requests_updated'].includes(message.type)
+          !['snapshot', 'board_updated', 'activity_updated', 'requests_updated', 'runs_updated'].includes(
+            message.type,
+          )
         )
           return
         const sent = Date.parse(message.timestamp ?? '')
@@ -346,6 +350,18 @@ export function useBoards() {
     })
     return request
   }
+
+  async function deleteRun(runId: string) {
+    const { runs } = await projectRequest<{ deleted: true; runs?: HarnessRun[] }>(
+      `/api/runs/${encodeURIComponent(runId)}`,
+      { method: 'DELETE' },
+    )
+    setSnapshot((prev) => {
+      if (!prev || prev.project_id !== projectId) return prev
+      return { ...prev, runs: runs ?? (prev.runs ?? []).filter((r) => r.id !== runId) }
+    })
+  }
+
   return {
     snapshot,
     projectRequest,
@@ -356,5 +372,6 @@ export function useBoards() {
     switchProject,
     rescanProject,
     saveRequest,
+    deleteRun,
   }
 }

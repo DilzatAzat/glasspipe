@@ -1,13 +1,18 @@
 import { useEffect, useState } from 'react'
 import {
   Activity,
+  ArrowRight,
+  ChevronDown,
   ChevronRight,
   CircleAlert,
   CircleCheck,
+  Clock,
   CodeXml,
+  Coins,
   Copy,
   Crosshair,
   FileDiff,
+  GitBranch,
   PencilRuler,
   X,
   Zap,
@@ -15,8 +20,10 @@ import {
 import type {
   AiRequest,
   FileDiffResponse,
+  HarnessRun,
   PipelineBoard,
   PipelineNode,
+  RunSpan,
   SearchHit,
   SnapshotPayload,
   TraceStep,
@@ -26,6 +33,14 @@ import { errorIndex, location, previewKey, targetFor, targets, type Evidence, ty
 import { latestEdit } from './hierarchy'
 import { planned, title } from './model'
 import { CodePreview } from './CodePreview'
+import {
+  SPAN_STATUS_LABELS,
+  TOOL_KIND_LABELS,
+  formatDuration,
+  formatRelativeTime,
+  sortRuns,
+  sortSpans,
+} from './runs'
 
 type Read = BoardActions['projectRequest']
 function validCommit(value?: string | null) {
@@ -153,6 +168,8 @@ interface Props {
   actions: BoardActions
   close: () => void
   drafts: Map<string, string>
+  overlayRun?: HarnessRun
+  onOpenRun?: (runId: string) => void
 }
 export function NodeInspector(props: Props) {
   const { board, node, hit, snapshot, close } = props
@@ -232,6 +249,119 @@ export function NodeInspector(props: Props) {
   )
 }
 
+function RuntimeSpanItem({ span }: { span: RunSpan }) {
+  const [ioOpen, setIoOpen] = useState(span.status === 'error')
+  const hasIo = !!(span.input_summary || span.output_summary)
+  const duration = formatDuration(span.duration_ms)
+  const kindLabel = TOOL_KIND_LABELS[span.tool_kind] ?? TOOL_KIND_LABELS.other
+  const statusLabel = SPAN_STATUS_LABELS[span.status] ?? span.status
+  return (
+    <li className={`runtime-card status-${span.status}`}>
+      <div className="runtime-card-head">
+        <span className={`runtime-seq status-${span.status}`}>#{span.seq}</span>
+        <span className={`tool-pill tool-${span.tool_kind}`}>{kindLabel}</span>
+        <code className="tool-name" title={span.tool_name}>
+          {span.tool_name}
+        </code>
+        <span className={`status-pill status-${span.status}`}>{statusLabel}</span>
+      </div>
+      <strong className="runtime-card-title">{span.title}</strong>
+      {(duration || span.cost_label || span.stage) && (
+        <div className="runtime-card-meta">
+          {span.stage && <span>{span.stage}</span>}
+          {duration && (
+            <span>
+              <Clock size={12} />
+              {duration}
+            </span>
+          )}
+          {span.cost_label && (
+            <span>
+              <Coins size={12} />
+              {span.cost_label}
+            </span>
+          )}
+        </div>
+      )}
+      {span.decision_reason && (
+        <div className="span-decision compact">
+          <GitBranch size={13} aria-hidden="true" />
+          <span>
+            <strong>分支判断：</strong>
+            {span.decision_reason}
+          </span>
+        </div>
+      )}
+      {hasIo && (
+        <div className="span-io compact">
+          <button
+            type="button"
+            className="span-io-toggle"
+            aria-expanded={ioOpen}
+            onClick={() => setIoOpen((open) => !open)}
+          >
+            {ioOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            {ioOpen ? '收起输入 / 输出' : '查看输入 / 输出'}
+          </button>
+          {ioOpen && (
+            <div className="span-io-body">
+              {span.input_summary && (
+                <div className="span-io-block">
+                  <span className="span-io-label">输入</span>
+                  <pre>{span.input_summary}</pre>
+                </div>
+              )}
+              {span.output_summary && (
+                <div className="span-io-block">
+                  <span className="span-io-label">输出</span>
+                  <pre>{span.output_summary}</pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </li>
+  )
+}
+
+function RuntimeSection({
+  run,
+  spans,
+  isOverlay,
+  onOpenRun,
+}: {
+  run: HarnessRun
+  spans: RunSpan[]
+  isOverlay: boolean
+  onOpenRun?: (runId: string) => void
+}) {
+  const rel = formatRelativeTime(run.updated_at || run.started_at)
+  return (
+    <section className="runtime-section" aria-label={isOverlay ? '本次运行实录' : '最近一次运行实录'}>
+      <div className="runtime-head">
+        <div>
+          <h3>{isOverlay ? '本次运行实录' : `最近一次运行：${run.title}`}</h3>
+          <small>
+            {isOverlay ? `${run.harness} · ${run.title}` : [run.harness, rel].filter(Boolean).join(' · ')}
+          </small>
+        </div>
+        {onOpenRun && (
+          <button type="button" className="runtime-jump" onClick={() => onOpenRun(run.id)}>
+            完整时间轴
+            <ArrowRight size={13} />
+          </button>
+        )}
+      </div>
+      <ul>
+        {spans.map((span) => (
+          <RuntimeSpanItem key={`${run.id}:${span.id}`} span={span} />
+        ))}
+      </ul>
+    </section>
+  )
+}
+
 function TraceTimeline({
   steps,
   links,
@@ -281,6 +411,8 @@ function Work({
   change,
   plan,
   drafts,
+  overlayRun,
+  onOpenRun,
 }: Props & { index?: number | null; change: (i: number | null) => void; plan: boolean }) {
   const key = `${board.board_id}:${node.id}`,
     fresh = s.node_freshness[key],
@@ -363,6 +495,10 @@ function Work({
     s.live_activity?.dirty_files?.includes(file?.path || '')
   const canDiff = !s.is_demo && !!changed && paths.length > 0
   const canSend = index !== undefined && !!text.trim() && !busy
+  const runtimeRun = overlayRun ?? sortRuns(s.runs)[0]
+  const runtimeSpans = runtimeRun
+    ? sortSpans(runtimeRun.spans).filter((sp) => sp.board_id === board.board_id && sp.node_id === node.id)
+    : []
   function update(value: string) {
     write(value)
     drafts.set(draftKey, value)
@@ -418,6 +554,14 @@ function Work({
   }
   return (
     <>
+      {runtimeRun && runtimeSpans.length > 0 && (
+        <RuntimeSection
+          run={runtimeRun}
+          spans={runtimeSpans}
+          isOverlay={!!overlayRun}
+          onOpenRun={onOpenRun}
+        />
+      )}
       {!!node.trace?.length && (
         <TraceTimeline
           steps={node.trace}
