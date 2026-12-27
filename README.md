@@ -8,45 +8,43 @@
 
 ---
 
-## 30 秒启动
+## 安装与启动（V1.3）
 
-需要 Node.js 20.19+（或 22.12+）和 git。
-
-```bash
-git clone https://github.com/DilzatAzat/glasspipe.git
-cd glasspipe
-./start.sh /path/to/your/project
-```
-
-浏览器打开 <http://localhost:5173>。第一次运行会自动安装依赖。
-
-- 地图存在 `~/.glasspipe/projects/<项目>/`，**不会往你的项目里写任何文件**。
-- 左上角可以切换项目，或者输入另一个本地目录接入；「Glasspipe 示例（只读）」可以随便点。
-- 服务默认只监听本机（`127.0.0.1:3100`），没有登录，不要暴露到公网。
-
-## 接上你的 AI（一行命令）
-
-Glasspipe 启动后，在你的 AI 工具里加上它的 MCP 地址：
-
-| 工具 | 命令 |
-|---|---|
-| Claude Code | `claude mcp add --transport http glasspipe http://localhost:3100/mcp` |
-| Codex | `codex mcp add glasspipe --url http://localhost:3100/mcp` |
-| Cursor | 在 `.cursor/mcp.json` 写入 `{ "mcpServers": { "glasspipe": { "url": "http://localhost:3100/mcp" } } }` |
-| 其他支持 MCP 的工具 | Streamable HTTP 地址：`http://localhost:3100/mcp` |
-
-连上之后，网页上会显示「已连接 Claude Code」之类的状态。
-
-再装上 Skill，让 AI 知道怎么画一张好图、改完代码要顺手更新地图：
+需要 Node.js 20.19+（或 22.12+）和 Git。浏览器最低版本为 Chrome 116+ / Safari 17.4+。从本地发行包安装，文件名按实际下载位置替换：
 
 ```bash
-# Claude Code
-mkdir -p ~/.claude/skills && cp -R skills/glasspipe ~/.claude/skills/
-# Codex
-mkdir -p ~/.agents/skills && cp -R skills/glasspipe ~/.agents/skills/
+npm install -g /path/to/glasspipe-1.3.0.tgz
+cd /path/to/your/project
+glasspipe                          # 打开当前目录的项目地图
+glasspipe "/path/to/another repo"  # 在另一页打开另一个项目
+glasspipe status                   # 查看运行状态，不启动服务
 ```
 
-Cursor 等其他工具：把 [`skills/glasspipe/SKILL.md`](skills/glasspipe/SKILL.md) 的内容加进项目规则。
+网页、REST、WebSocket 和 MCP 共用一个本机服务，默认地址 `http://127.0.0.1:3100`。CLI 会按需启动或复用服务，并返回带项目编号的 `/?project=<id>` 链接。左上角切换项目只影响当前标签页；中键或 Cmd/Ctrl 点击可另开一页。需要指定端口时首次启动用 `glasspipe --port 3200`，脚本用 `glasspipe --no-open --json` 获取实际 `url` 和 `project_id`。
+
+地图保存在 `~/.glasspipe/projects/<项目编号>/`，不写入业务仓库。内置示例只读。服务仅供本机使用，不要暴露到公网。`glasspipe stop` 会停止所有标签页共用的服务，关闭单个页面不需要运行它。
+
+## 接上你的 AI
+
+```bash
+glasspipe setup --dry-run                     # 先看探测到的客户端和将要修改的文件
+glasspipe setup                               # 确认后安装用户级 MCP 和 Skill
+# 也可以只配置指定客户端：
+glasspipe setup --client codex,claude,cursor,agy
+```
+
+配置前先退出相关客户端。setup 只添加缺失的 Glasspipe 配置，不改其他 MCP 服务；内容相同不重复写入。遇到同名自定义配置、旧版 Antigravity 冲突或损坏文件时，先核对计划里列出的文件。`--yes` 只代替确认，不强制覆盖。无交互终端时默认只显示计划；自动化可用 `--yes --json`。成功写入后保留回执路径，用 `glasspipe setup --undo /absolute/path/to/receipt.json` 撤销；后来改过的文件会跳过。
+
+| 客户端 | 用户级 MCP 配置 | Skill 所在目录 |
+|---|---|---|
+| Codex | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` |
+| Claude Code | `~/.claude.json` | `~/.claude/skills/glasspipe/` |
+| Cursor | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/`（可复用 Codex 的共享 Skill） |
+| Antigravity | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` |
+
+重启客户端，检查工具列表中是否有 `resolve_project`。手动接入时，使用 `glasspipe` 的绝对路径作为 stdio 命令，参数为 `mcp`（即 `glasspipe mcp`）；它会按需唤醒服务。自定义端口可用 `glasspipe mcp --port 3200`，或在客户端环境中设置 `GLASSPIPE_PORT=3200`，命令行参数优先。已有 Streamable HTTP 客户端可继续使用运行中服务的 `/mcp`，固定单个项目可用 `/mcp?project_id=<编码后的编号>`。仅连接服务还不代表已选择项目。
+
+**先确认目录，再操作地图。** AI 第一步调用 `resolve_project({ project_dir: "<工作区绝对路径>" })` 或 `get_cold_start_context({ project_dir: "<工作区绝对路径>" })`，核对返回的目录，保存 `project_id`。此任务的后续工具和提示词都传同一个 `project_id`，不根据当前浏览器标签页猜测。多根工作区先确认目录；目录离线、编号不匹配或写入结果不明时先核对，不自动重发写入。详见 [Skill](skills/glasspipe/SKILL.md)。
 
 ## 四种用法
 
@@ -85,19 +83,23 @@ AI 会先问你几个问题（谁在用、从哪开始、成功是什么样、�
 
 没接 MCP 时，同一个位置会给出「复制修改要求给 AI」，粘贴到任何 AI 对话里都能用。
 
-### ④ 看 AI 和自动化脚本这次到底做了什么（运行白盒）
+### ④ 看 AI 和自动化脚本这次到底做了什么（工作白盒）
 
-切到顶部的「运行白盒」：左边是一次次运行，右边是这次运行的每一步。调用了哪个工具（MCP、接口、命令行、浏览器、大模型、文件、飞书、数据库）、输入输出是什么、为什么走这一步、成功还是重试、花了多久多少钱。点「在图上定位」会回到流程图，把这次运行经过的步骤按顺序点亮。
+切到顶部的「工作白盒」：左边是一次次运行，右边是这次运行的每一步。调用了哪个工具（MCP、接口、命令行、浏览器、大模型、文件、飞书、数据库）、输入输出是什么、为什么走这一步、成功还是重试、花了多久多少钱。点「在图上定位」会回到流程图，把这次运行经过的步骤按顺序点亮。
 
 - **本机的 Claude Code / Codex**：不用做任何配置。Glasspipe 读本机会话记录，自动把它在这个项目里的工具调用排成一条运行记录（只读）。
-- **你自己的测试脚本、E2E、流水线**：接了 MCP 的 AI 用 `start_run` → `record_span` → `finish_run` 上报；其他脚本用 HTTP：
+- **你自己的测试脚本、E2E、流水线**：接了 MCP 的 AI 在 `start_run` → `record_span` → `finish_run` 每一步都传 `project_id`；其他脚本用 HTTP（以下示例使用 Bash 和 jq）：
 
 ```bash
-RUN=$(curl -s -X POST localhost:3100/api/runs -H 'Content-Type: application/json' \
-  -d '{"harness":"AuditBot E2E","title":"导入回归"}' | jq -r .run.id)
-curl -s -X POST localhost:3100/api/runs/$RUN/spans -H 'Content-Type: application/json' \
+set -euo pipefail
+INFO=$(glasspipe --no-open --json)
+BASE=$(jq -er '.url | split("/?")[0]' <<<"$INFO")
+PROJECT=$(jq -er '.project_id | @uri' <<<"$INFO")
+RUN=$(curl -fsS -X POST "$BASE/api/runs?project_id=$PROJECT" -H 'Content-Type: application/json' \
+  -d '{"harness":"AuditBot E2E","title":"导入回归"}' | jq -er '.run.id | @uri')
+curl -fsS -X POST "$BASE/api/runs/$RUN/spans?project_id=$PROJECT" -H 'Content-Type: application/json' \
   -d '{"tool_kind":"http","tool_name":"POST /v3/task","title":"提交导入任务","files":["src/routes/github.ts"]}'
-curl -s -X POST localhost:3100/api/runs/$RUN/finish -H 'Content-Type: application/json' -d '{"status":"ok"}'
+curl -fsS -X POST "$BASE/api/runs/$RUN/finish?project_id=$PROJECT" -H 'Content-Type: application/json' -d '{"status":"ok"}'
 ```
 
 带上 `files`，这一步会自动关联到代码覆盖这些文件的那张卡片。文字里的密钥、Token 会在保存前打码；每个项目最多保留 30 条运行记录，存在 `~/.glasspipe/projects/<项目>/runs.json`，不写进你的仓库。
@@ -111,33 +113,35 @@ curl -s -X POST localhost:3100/api/runs/$RUN/finish -H 'Content-Type: applicatio
 | Prompt | `map_project` | 为已有代码画架构图和核心流程 |
 | Prompt | `design_blueprint` | 动工前画规划中的蓝图 |
 | Prompt | `glasspipe_next` | 领取并处理地图上标记的修改 |
+| Tool | `resolve_project` | 根据工作区绝对路径取得项目编号和专属链接 |
 | Tool | `get_cold_start_context` | 项目入口、报错原文、包结构，免全仓搜索 |
 | Tool | `sync_pipeline` / `upsert_nodes` | 整张写入 / 按 id 增量修改画布 |
 | Tool | `check_drift` | 哪些卡片和代码对不上了 |
 | Tool | `get_pipeline_context` | 读某张图或某个节点的完整上下文 |
 | Tool | `list_requests` / `claim_request` / `complete_request` | 地图上标记的修改：查看、领取（同一条只会被一个 AI 领走）、回报 |
-| Tool | `start_run` / `record_span` / `finish_run` / `list_runs` | 运行白盒：上报一次运行的每一步（工具、输入输出、决策原因、耗时、成本），或者读回来 |
+| Tool | `start_run` / `record_span` / `finish_run` / `list_runs` | 工作白盒：上报一次运行的每一步（工具、输入输出、决策原因、耗时、成本），或者读回来 |
 
-浏览器和其他工具用的 REST 接口：`GET /api/boards`、`/api/search`、`/api/file`、`/api/diff`、`/api/requests`、`/api/runs`。完整定义见 [`docs/CONTRACT.md`](docs/CONTRACT.md)。
+项目接口每次都带编码后的项目编号，例如 `GET /api/boards?project_id=<id>`、`GET /api/search?project_id=<id>&q=...`、`POST /api/requests?project_id=<id>`。订阅用 `/ws?project_id=<id>`。完整定义见 [接口契约 §7](docs/CONTRACT.md)。
 
 ## 常用设置
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `PORT` | `3100` | 服务端口（MCP、REST、WebSocket） |
-| `PIPELINE_STATE_DIR` | `~/.glasspipe` | 地图和修改请求存放的位置 |
-| `PIPELINE_EXTRA_PROJECTS` | 空 | 启动时一起登记的其他项目目录，用 `:` 分隔 |
+| `PORT` | `3100` | 本机网页、MCP、REST 和 WebSocket 共用端口 |
+| `PIPELINE_STATE_DIR` | `~/.glasspipe` | 地图、修改请求、运行记录及安装回执 |
 | `PIPELINE_WATCH` | `1` | 设为 `0` 关闭本地改动和 AI 活动监测 |
-| `HOST` | `127.0.0.1` | 监听地址；改成 `0.0.0.0` 会暴露到网络，请自行加防护 |
 
-如果项目里已经有 `.pipeline/boards.json`，Glasspipe 会直接使用它，方便团队把地图提交进仓库共享。
+如果仓库中已有 `.pipeline/boards.json`，首次迁移仅从中读取并导入用户状态目录，后续修改不写回仓库。
 
-## 开发
+## 本地开发
 
 ```bash
-npm run install:all   # 安装 server/ 和 web/ 的依赖
-npm run dev           # 等同于 ./start.sh
-npm run build         # 构建 server 和 web
+git clone https://github.com/DilzatAzat/glasspipe.git
+cd glasspipe
+npm run install:all
+./start.sh /path/to/your/project    # 本地开发入口
+npm run build:release               # 构建单端口发行版
+npm run pack:cli                    # 生成可安装的 CLI 包
 ```
 
-目录：`server/`（MCP + REST + WebSocket 服务）、`web/`（网页）、`skills/glasspipe/`（AI Skill）、`docs/CONTRACT.md`（前后端与 AI 共用的接口契约）。
+`VITE_API_URL` 和 `VITE_WS_URL` 仅供 Vite 开发时覆盖同源代理。开发时若另起 Vite，代理目标为本机服务；将实际开发页面的完整来源加入 `GLASSPIPE_DEV_ORIGINS`，不要使用通配符。`cli/` 负责命令行、客户端配置和 stdio 转发，`server/` 提供本机服务，`web/` 是网页。

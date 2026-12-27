@@ -4,11 +4,14 @@
   "private": true,
   "description": "Live pipeline board for multi-agent work: MCP server + realtime canvas",
   "scripts": {
-    "install:all": "npm install --prefix server && if [ -f web/package.json ]; then npm install --prefix web; else echo 'web/ not found, skipping'; fi",
+    "install:all": "npm install --prefix server && if [ -f web/package.json ]; then npm install --prefix web; else echo 'web/ not found, skipping'; fi && npm install --prefix cli",
     "dev": "./start.sh",
     "dev:server": "npm run dev --prefix server",
     "dev:web": "npm run dev --prefix web",
     "build": "npm run build --prefix server && if [ -f web/package.json ]; then npm run build --prefix web; else echo 'web/ not found, skipping'; fi",
-    "start:server": "npm start --prefix server"
+    "start:server": "npm start --prefix server",
+    "build:release": "node scripts/build-release.mjs",
+    "pack:cli": "npm run build:release && npm pack --prefix cli ./cli",
+    "test:v13": "node scripts/test-v13.mjs"
   }
 }

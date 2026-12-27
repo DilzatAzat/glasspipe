@@ -9,13 +9,15 @@ Glasspipe is a local map of a project in two views:
 - **用户全流程** (`board_id: "journey"`, `dimension: "journey"`, `view_mode: "tree"`): "这个项目怎么用？" From the first thing a person does to every result they can see. Opens by default.
 - **系统架构** (`board_id: "live"`, `dimension: "architecture"`): "这个项目是怎么工作的？" How the frontend, gateway, services, storage, external APIs and deployment connect.
 
-Branch trees below either view answer "点了这个之后，会发生什么？", and a node's `trace` shows the steps that happen behind the scenes. Every card points at real code, so the map can tell when it is out of date. Engineers read it in the browser (`http://localhost:5173`); you write it through the `glasspipe` MCP server.
+Branch trees below either view answer "点了这个之后，会发生什么？", and a node's `trace` shows the steps that happen behind the scenes. Every card points at real code, so the map can tell when it is out of date. Engineers read it in the browser (the returned `/?project=<id>` URL, default origin `http://127.0.0.1:3100`); you write it through the `glasspipe` MCP server.
 
 If the `glasspipe` MCP tools are not available, tell the user to connect it (see "Setup" at the end) and stop. Do not invent another file format.
 
 ## Always pin the project
 
-Every Glasspipe tool takes an optional `project_id`. Get it once at the start of a task (from `get_cold_start_context` or `claim_request`) and pass it on **every** later call of that task. The engineer may switch projects in the browser while you work; without `project_id` your writes would follow the browser to the other project. If a call fails with an unknown `project_id`, stop and ask; do not drop the argument to make it work.
+1. Start each task with `resolve_project({ project_dir: "<工作区绝对路径>" })` or `get_cold_start_context({ project_dir: "<工作区绝对路径>" })`. Use the actual absolute workspace path. If multiple roots are possible, ask which one. Check the returned directory and retain `project_id` and `url`. If `index_state` is `loading`, wait and read again with that ID; do not assume the project is empty.
+2. Send this `project_id` on **every subsequent tool call and prompt**, including reads, writes, claims, completion and every step of a run. Keep separate IDs for concurrent tasks. Browser tabs and MCP connections do not select a global project. Do not infer the ID from a folder name, active tab or previous request.
+3. On an unknown, offline or mismatched project, stop and confirm the workspace. Never omit the ID to work around an error. After a restart, reconnect and read the same project's state before deciding whether a write is still needed. Never replay an uncertain mutation automatically.
 
 ## When to use which entry point
 
@@ -29,12 +31,12 @@ Every Glasspipe tool takes an optional `project_id`. Get it once at the start of
 
 ## Map an existing project
 
-1. Call `get_cold_start_context` first and keep its `project_id`. It returns the packages, entry points (routes, events, CLI and MCP tools, pages) with `file:line`, user-facing error messages, and the boards that already exist. Read the files it points to; do not grep the whole repo.
+1. Read the initial context above, or call `get_cold_start_context({ project_id })` if you only resolved the directory. It returns the packages, entry points (routes, events, CLI and MCP tools, pages) with `file:line`, user-facing error messages, and the boards that already exist. Read the files it points to; do not grep the whole repo.
 2. Draw both root boards. For each: no board yet → `sync_pipeline`; board exists → patch with `upsert_nodes` (merge by id, keeps notes and drill-down links). Replace a whole board only when the engineer explicitly asks to redraw it.
    - **用户全流程**: `board_id: "journey"`, `dimension: "journey"`, `view_mode: "tree"`. Level 1: what a person can do first (`打开首页`, `在飞书发消息`, `运行 xx 命令`). Level 2: the pages, modals or cards they reach. Level 3: each success and each visible failure. See **States and traces** below.
    - **系统架构**: `board_id: "live"`, `dimension: "architecture"`, `view_mode: "architecture"`, 6–10 modules.
 3. Give the 1–3 flows users care about most (the main upload, import, login, message handling…) their own `view_mode: "tree"` child board with `upsert_nodes` and link it with `child_board_id` from the journey node (or the architecture module). Child boards take the dimension of the board they hang from. Use board ids that do not exist yet; if a node already has a `child_board_id`, add nodes to that board instead of replacing the link.
-4. Run `check_drift`. Fix every `missing` node and every warning by correcting its anchors, then `upsert_nodes` only those nodes again.
+4. Run `check_drift({ project_id })`. Fix every `missing` node and every warning by correcting its anchors, then `upsert_nodes` only those nodes again.
 5. Do not change application code. Tell the user in two or three sentences which entries the journey has and which modules the architecture has.
 
 ## Modeling taste (what a good map looks like)
@@ -77,7 +79,7 @@ Use this before code exists, so the engineer can see and adjust the framework fi
    - Use `state_effect` and the future error messages in `error_cases`; sketch `trace` steps without `anchor_id`.
 3. Then the 系统架构: no `"live"` yet → create it (`dimension: "architecture"`, `view_mode: "architecture"`, 6–10 planned modules); it exists → add the new modules as planned nodes without touching existing ones.
 4. Stop and let the engineer review the map. Do not write code or create files until they say to start.
-5. While implementing, after each node works: `upsert_nodes` it with real `anchors` (with ids), point its `trace` steps at them with `anchor_id`, and leave out `planned`. It turns from "规划中" into a normal card. Run `check_drift`.
+5. While implementing, after each node works: `upsert_nodes` it with real `anchors` (with ids), point its `trace` steps at them with `anchor_id`, and leave out `planned`. It turns from "规划中" into a normal card. Run `check_drift({ project_id })`.
 
 ## Handle a marked change (`claim_request → complete_request`)
 
@@ -86,15 +88,15 @@ Engineers click a card or one error on the map, write what they want, and press 
 1. `claim_request({ project_id })` takes the oldest open request (or pass `request_id`). It is atomic: if it says the request is already claimed, tell the user and stop. Pass `agent` with your name if your client name is not obvious. Keep the returned `project_id`, `request.id` and `request.revision`. If `warnings` is not empty (for example the target error message is gone), tell the engineer instead of guessing.
 2. Do exactly the scope you got back. When `scope.target_message` is set, change only what produces that message. Every node in `anchors[].shared_nodes` uses the same code: keep its behavior unchanged, or say clearly that it changes too.
 3. Open the code at each anchor's `focus_line`, make the change, run the project's tests or build.
-4. Update the affected nodes with `upsert_nodes` (anchors, `error_cases`, titles), with the same `project_id`. For a `planned` node you just implemented, add its real anchors. Run `check_drift`.
+4. Update the affected nodes with `upsert_nodes` (anchors, `error_cases`, titles), with the same `project_id`. For a `planned` node you just implemented, add its real anchors. Run `check_drift({ project_id })`.
 5. `complete_request({ project_id, request_id, expected_revision: request.revision, summary, files_changed })`. The summary says what changed, where (`file:line`) and what is left; `files_changed` lists the files you edited so the engineer can open their diffs. The engineer reviews against the commit recorded when you claimed (`base_commit`), so committing your work before reporting is fine. This puts the request in "review" and lights it up on the map. If it says the request changed since you claimed it, it was sent back or reclaimed: claim it again.
 6. Never mark a request `done` yourself. The engineer confirms it on the map, or sends it back to `open` with a new instruction.
 
-`list_requests({ state })` shows the queue (`open`, `claimed`, `review`, `done`).
+`list_requests({ project_id, state })` shows the queue (`open`, `claimed`, `review`, `done`).
 
-## Report a run (运行白盒)
+## Report a run (工作白盒)
 
-The map shows the rails; a run shows one train going down them: every tool call in order, with its input, output, why it was chosen, status, duration and cost. Engineers watch it live in the 「运行白盒」 tab and replay it on the map.
+The map shows the rails; a run shows one train going down them: every tool call in order, with its input, output, why it was chosen, status, duration and cost. Engineers watch it live in the 「工作白盒」 tab and replay it on the map.
 
 - Your own Claude Code / Codex tool calls in this repo are captured automatically as read-only `session` runs. You do not need to report them.
 - For a named run (a harness, an E2E suite, a pipeline, a long multi-step task):
@@ -103,13 +105,13 @@ The map shows the rails; a run shows one train going down them: every tool call 
   3. A slow step: record it with `status: "running"`, then call `record_span` again with the same `span_id` and `status: "ok"`, `"retry"` or `"error"`. It is updated in place.
   4. `finish_run({ project_id, run_id, status: "ok" | "error" | "cancelled", summary?, total_cost_label? })`. Steps still running are closed for you.
 - Summaries are short and plain: the key input, the key output or error, one line of reasoning. Text is secret-redacted before it is stored, but do not paste tokens or passwords on purpose.
-- Harnesses without MCP report the same steps over HTTP: `POST /api/runs`, `POST /api/runs/<id>/spans`, `POST /api/runs/<id>/finish` (each with `?project_id=`).
+- Harnesses without MCP report the same steps over HTTP: `POST /api/runs?project_id=<encoded-id>`, `POST /api/runs/<run-id>/spans?project_id=<encoded-id>`, `POST /api/runs/<run-id>/finish?project_id=<encoded-id>`. Use the origin returned by `glasspipe --no-open --json` and URL-encode each ID.
 - `list_runs({ project_id, run_id? })` reads runs back. The demo project is read-only.
 
 ## Keep the map in sync after you change code
 
 In a repository that has a Glasspipe map, finish every coding task with:
-1. `check_drift`.
+1. `check_drift({ project_id })`.
 2. For each `stale` or `missing` node you caused: re-read the code and `upsert_nodes` that node with corrected anchors, titles and `error_cases`. Patch with `upsert_nodes`; do not rewrite boards with `sync_pipeline`.
 3. If you added a user-visible flow or error, add it to the right tree board.
 
@@ -124,10 +126,6 @@ Do not ask the engineer to "verify" nodes by hand. Only ask when you cannot tell
 
 ## Setup (for the user)
 
-Start Glasspipe on the project: `./start.sh /path/to/project` in the Glasspipe repo. Then connect your AI tool:
+With the V1.3 CLI installed, run `glasspipe` in the workspace (or `glasspipe "/absolute/path/to/project"`). The browser, HTTP, MCP and WebSocket share one local port. `glasspipe status` checks the service; `glasspipe stop` stops it for all clients and tabs. `./start.sh` is for local development in the Glasspipe source checkout.
 
-- Claude Code: `claude mcp add --transport http glasspipe http://localhost:3100/mcp`
-- Codex: `codex mcp add glasspipe --url http://localhost:3100/mcp`
-- Cursor: add `{ "mcpServers": { "glasspipe": { "url": "http://localhost:3100/mcp" } } }` to `.cursor/mcp.json`
-
-Install this skill by copying `skills/glasspipe/` into `~/.claude/skills/` (Claude Code) or `~/.agents/skills/` (Codex).
+Preview `glasspipe setup --dry-run`, close the target clients, then run `glasspipe setup` and confirm the user-level MCP and Skill additions for Codex, Claude Code, Cursor or Antigravity. Restart the client and verify the tools with an explicit workspace directory. For manual stdio configuration use `glasspipe mcp` with the absolute executable path. Do not install into a project or overwrite custom settings. Use `glasspipe setup --undo /absolute/path/to/receipt.json` to revert unchanged additions.
