@@ -1,4 +1,3 @@
-import { title } from './model'
 import type {
   MacroPhase,
   MacroPhaseKind,
@@ -235,6 +234,9 @@ function inferPhase(span: RunSpan): MacroPhaseKind {
   // Reading a test file is exploration, not a test run. Prefer explicit stage metadata.
   return classify(span.stage ?? '') ?? classify(span.tool_name) ?? classify(span.title) ?? 'execute'
 }
+function nodeLabel(node?: { short_title?: string; title: string }) {
+  return node ? node.short_title?.trim() || node.title.trim() : ''
+}
 function modulesFromSpans(boards: Boards, spans: RunSpan[], kind: MacroPhaseKind) {
   const modules = new Map<string, TouchedModule>()
   for (const span of spans) {
@@ -245,7 +247,7 @@ function modulesFromSpans(boards: Boards, spans: RunSpan[], kind: MacroPhaseKind
     const m: TouchedModule = {
       board_id: b.board_id,
       node_id: n.id,
-      title: title(n),
+      title: nodeLabel(n) || '未命名模块',
       dimension: b.dimension ?? (b.board_id === 'journey' ? 'journey' : 'architecture'),
       span_count: 1,
       activity: span.status === 'error' || span.status === 'retry' ? span.status : activity[kind],
@@ -321,16 +323,21 @@ function describe(phase: MacroPhase) {
   }
 }
 export function macroRun(run: HarnessRun, boards: Boards): WorkRun {
-  function cleanLabel(m: TouchedModule) {
-    if (prose(m.title)) return m
+  function resolveModule(m: TouchedModule): TouchedModule {
     const node = boards[m.board_id]?.nodes.find((n) => n.id === m.node_id)
-    return { ...m, title: (node && prose(title(node))) || '未命名模块' }
+    const label = nodeLabel(node) || m.title?.trim() || '未命名模块'
+    return label === m.title ? m : { ...m, title: label }
   }
+  const hasServerPhases = !!run.phases?.length
   const phases = (
-    run.phases?.length ? [...run.phases].sort((a, b) => a.seq - b.seq) : legacyPhases(run, boards)
+    hasServerPhases ? [...run.phases!].sort((a, b) => a.seq - b.seq) : legacyPhases(run, boards)
   ).map((p) => {
-    const phase = { ...p, modules: p.modules.map(cleanLabel), title: prose(p.title) || phaseTitle[p.kind] }
-    return { ...phase, summary: prose(p.summary) || describe(phase) }
+    const phase = {
+      ...p,
+      modules: p.modules.map(resolveModule),
+      title: p.title?.trim() || phaseTitle[p.kind],
+    }
+    return { ...phase, summary: p.summary?.trim() || describe(phase) }
   })
   const modules = new Map<string, TouchedModule>()
   for (const p of phases)
@@ -338,17 +345,17 @@ export function macroRun(run: HarnessRun, boards: Boards): WorkRun {
       const key = moduleKey(m)
       modules.set(key, { ...m, span_count: m.span_count + (modules.get(key)?.span_count ?? 0) })
     }
-  for (const m of run.touched_modules ?? []) modules.set(moduleKey(m), cleanLabel(m))
+  for (const m of run.touched_modules ?? []) modules.set(moduleKey(m), resolveModule(m))
   const current = focusPhase(phases)
   const summary =
-    prose(run.macro_summary) ||
-    (run.source !== 'session' && prose(run.title)) ||
+    run.macro_summary?.trim() ||
+    (run.source !== 'session' ? run.title?.trim() : '') ||
     current?.summary ||
     (run.status === 'running' ? '正在准备工作' : '未记录工作阶段')
   return {
     ...run,
-    harness: prose(run.harness) || '本机助手',
-    total_cost_label: prose(run.total_cost_label),
+    harness: run.harness?.trim() || '本机助手',
+    total_cost_label: run.total_cost_label?.trim() || null,
     macro_summary: summary,
     phases,
     touched_modules: [...modules.values()],
