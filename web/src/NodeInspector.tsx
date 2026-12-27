@@ -1,258 +1,525 @@
-import { useState } from 'react'
-import { ArrowLeft, ArrowRight, ChevronRight, FileCode2, GitFork, X } from 'lucide-react'
-import { CodePreview } from './CodePreview'
+import { useEffect, useState } from 'react'
 import {
-  errorIndex,
-  invalid,
-  location,
-  previewKey,
-  targetFor,
-  targets,
-  targetKey,
-  unavailable,
-  type Evidence,
-} from './anchors'
-import { HandoffBox } from './HandoffBox'
-import { KindBadge } from './NodeCard'
-import { Ticker } from './LiveStream'
-import { latestEdit, type Hierarchy, type Navigate } from './hierarchy'
-import type { FreshnessState, PipelineBoard, PipelineNode, SearchHit } from './pipeline'
+  Activity,
+  ChevronRight,
+  CircleAlert,
+  CircleCheck,
+  CodeXml,
+  Copy,
+  Crosshair,
+  FileDiff,
+  PencilRuler,
+  X,
+  Zap,
+} from 'lucide-react'
+import type {
+  AiRequest,
+  FileDiffResponse,
+  PipelineBoard,
+  PipelineNode,
+  SearchHit,
+  SnapshotPayload,
+} from './pipeline'
 import type { BoardActions } from './useBoards'
-import { edgeNames } from './routes'
+import { errorIndex, location, previewKey, targetFor, targets, type Evidence, type Target } from './anchors'
+import { latestEdit } from './hierarchy'
+import { planned, title } from './model'
+import { CodePreview } from './CodePreview'
 
+type Read = BoardActions['projectRequest']
+function validCommit(value?: string | null) {
+  return value && /^[0-9a-f]{4,64}$/i.test(value) ? value : undefined
+}
+
+// Diff selection is independent of the source location used for a new instruction.
+function DiffFiles({ paths, base, read }: { paths: string[]; base?: string; read: Read }) {
+  const [selected, select] = useState('')
+  const path = paths.includes(selected) ? selected : paths[0]
+  return (
+    <>
+      {paths.length > 1 && (
+        <select aria-label="选择改动文件" value={path} onChange={(e) => select(e.target.value)}>
+          {paths.map((p) => (
+            <option key={p}>{p}</option>
+          ))}
+        </select>
+      )}
+      <Diff key={path} path={path} base={base} read={read} />
+    </>
+  )
+}
+
+function Diff({ path, base, read }: { path: string; base?: string | null; read: Read }) {
+  const [diff, setDiff] = useState<FileDiffResponse>(),
+    [error, fail] = useState('')
+  useEffect(() => {
+    const abort = new AbortController(),
+      q = new URLSearchParams({ path })
+    if (base) q.set('base', base)
+    read<FileDiffResponse>(`/api/diff?${q}`, { signal: abort.signal })
+      .then((d) => {
+        if (!abort.signal.aborted) setDiff(d)
+      })
+      .catch((e) => {
+        if (!abort.signal.aborted) fail(e.message)
+      })
+    return () => abort.abort()
+  }, [path, base, read])
+  if (!diff) return <p>{error || '正在读取改动…'}</p>
+  if (!diff.has_changes) return <p>当前文件没有可显示的差异。</p>
+  return (
+    <div className="diff">
+      <small>
+        对比 {diff.base_commit?.slice(0, 8) || 'HEAD'}　+{diff.stats.additions}　−{diff.stats.deletions}
+      </small>
+      <pre tabIndex={0}>
+        {diff.diff.split('\n').map((line, i) => (
+          <span
+            key={i}
+            className={
+              line.startsWith('+')
+                ? 'add'
+                : line.startsWith('-')
+                  ? 'del'
+                  : line.startsWith('@@')
+                    ? 'hunk'
+                    : ''
+            }
+          >
+            {line}
+            {'\n'}
+          </span>
+        ))}
+      </pre>
+      {diff.truncated && <small>仅显示部分差异</small>}
+    </div>
+  )
+}
+function Status({
+  r,
+  save,
+  disabled,
+}: {
+  r: AiRequest
+  save: (state: 'open' | 'done', instruction?: string) => Promise<void>
+  disabled: boolean
+}) {
+  const [extra, write] = useState('')
+  return (
+    <div className="request">
+      <small>
+        {r.id} · {r.scope_label}
+      </small>
+      <strong>
+        <Zap size={15} />
+        {r.state === 'open'
+          ? '已标记 · 等待 AI 领取'
+          : r.state === 'claimed'
+            ? `${r.claimed_by || 'AI'} 已领取`
+            : r.state === 'review'
+              ? `AI 已回报：${r.result_summary || '等待确认'}`
+              : '已确认通过'}
+      </strong>
+      <details>
+        <summary>{r.state === 'review' ? '查看要求 / 补充意见' : '查看要求'}</summary>
+        <p>{r.target_message}</p>
+        {r.instruction}
+        {r.state === 'review' && !disabled && (
+          <input placeholder="退回时补充要求（选填）" value={extra} onChange={(e) => write(e.target.value)} />
+        )}
+      </details>
+      {r.state === 'review' && !disabled && (
+        <div className="row">
+          <button className="btn" onClick={() => save('done')}>
+            确认通过
+          </button>
+          <button
+            className="btn"
+            onClick={() => save('open', extra.trim() ? `${r.instruction}\n补充：${extra.trim()}` : undefined)}
+          >
+            还要再改
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
 interface Props {
-  graph: Hierarchy
   board: PipelineBoard
   node: PipelineNode
   hit?: SearchHit
+  snapshot: SnapshotPayload
   actions: BoardActions
-  navigate: Navigate
+  close: () => void
   drafts: Map<string, string>
 }
-export function NodeInspector({ graph, board, node, hit, actions, navigate, drafts }: Props) {
-  const snapshot = graph.snapshot
-  const key = `${board.board_id}:${node.id}`
-  const path = graph.trail(board)
-  const child = graph.children.get(node)
-  const fresh = snapshot.node_freshness[key]
-  const activity = snapshot.live_activity?.node_matches?.[key]
-  const edit = latestEdit(activity?.live_events)
-  const dirty = activity?.dirty_files ?? []
-  const anchors = targets(node, fresh)
-  const [branch, setBranch] = useState(() => node.error_cases?.[errorIndex(node, hit)])
-  // Do not silently retarget a handoff when a WS patch reorders error cases.
-  const scope =
-    node.error_cases?.findIndex(
-      (e) => branch && e.condition === branch.condition && e.message === branch.message && e.code === branch.code,
-    ) ?? -1
-  const [choice, setChoice] = useState<string>()
-  const selectedAnchor = anchors.find((a) => targetKey(a) === choice)
-  const [jump, setJump] = useState(0)
-  const [pickedLine, setPickedLine] = useState<{ key: string; line: number }>()
-  const [evidence, setEvidence] = useState<Evidence>()
-  const [checking, setChecking] = useState(false)
-  const [result, setResult] = useState<{ state?: FreshnessState; text: string }>()
-  const error = node.error_cases?.[scope]
-  const target = targetFor(selectedAnchor ? [selectedAnchor] : anchors, error, jump ? undefined : hit?.anchor)
-  const explicitLine = target && pickedLine?.key === previewKey(target) ? pickedLine.line : undefined
-  const sourceKey = target && previewKey(target, explicitLine)
-  const edges = board.edges.filter((e) => e.source === node.id || e.target === node.id)
-  function select(index: number, anchor?: number) {
-    setBranch(node.error_cases?.[index])
-    setChoice(anchor === undefined ? undefined : targetKey(anchors[anchor]))
-    setPickedLine(undefined)
-    setEvidence(undefined)
-    setJump((seq) => seq + 1)
+export function NodeInspector(props: Props) {
+  const { board, node, hit, snapshot, close } = props
+  const cases = node.error_cases ?? []
+  const isPlan = planned(snapshot, board, node)
+  const initial = errorIndex(node, hit)
+  const [index, select] = useState<number | null | undefined>(
+    hit?.matched_field === 'request'
+      ? null
+      : initial >= 0
+        ? initial
+        : cases.length === 1
+          ? 0
+          : cases.length
+            ? undefined
+            : null,
+  )
+  const single = index != null ? cases[index] : undefined
+  return (
+    <aside className="drawer" aria-label="步骤详情">
+      <button className="close" aria-label="关闭详情" onClick={close}>
+        <X size={19} />
+      </button>
+      {isPlan ? (
+        <h4>
+          <PencilRuler size={18} />
+          规划中
+        </h4>
+      ) : cases.length || node.kind === 'error' ? (
+        <h4 className="danger">
+          <CircleAlert size={18} />
+          {single?.code || (cases.length ? `${cases.length} 条提示` : '提示')} · 用户会看到
+        </h4>
+      ) : (
+        <h4>
+          <CircleCheck size={18} /> {title(node)}
+        </h4>
+      )}
+      {cases.length > 1 && (
+        <div className="choices">
+          {cases.map((c, i) => (
+            <button key={i} aria-pressed={i === index} title={c.condition} onClick={() => select(i)}>
+              {i + 1}. {c.code} {c.message}
+            </button>
+          ))}
+          <button aria-pressed={index === null} onClick={() => select(null)}>
+            全部 {cases.length} 条
+          </button>
+        </div>
+      )}
+      {single ? (
+        <>
+          <h3 className="quote">{single.message}</h3>
+          <p className="condition">
+            {single.condition || node.trigger}
+            {single.suggestion && ` · ${single.suggestion}`}
+          </p>
+        </>
+      ) : (
+        <div className="description">
+          <h3>{isPlan ? node.title : node.outcome || node.spec?.responsibility || node.title}</h3>
+          <p>
+            {[
+              node.trigger,
+              isPlan ? node.outcome : null,
+              node.spec?.responsibility !== node.outcome && node.spec?.responsibility,
+              node.detail?.summary,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+        </div>
+      )}
+      {isPlan && <p className="blueprint">规划蓝图节点 · 尚未写代码，可直接让 AI 按此实现</p>}
+      <Work key={`${index}:${!!isPlan}`} {...props} index={index} change={select} plan={!!isPlan} />
+    </aside>
+  )
+}
+
+function Work({
+  board,
+  node,
+  snapshot: s,
+  actions,
+  hit,
+  index,
+  change,
+  plan,
+  drafts,
+}: Props & { index?: number | null; change: (i: number | null) => void; plan: boolean }) {
+  const key = `${board.board_id}:${node.id}`,
+    fresh = s.node_freshness[key],
+    activity = s.live_activity?.node_matches?.[key]
+  const cases = node.error_cases ?? [],
+    single = index != null ? cases[index] : undefined
+  const scope = single
+    ? `只改这条 ${single.code || ''} 提示`
+    : cases.length > 1 && index === null
+      ? `全部 ${cases.length} 条提示`
+      : plan
+        ? '实现该规划模块'
+        : '整个步骤'
+  const draftKey = JSON.stringify([key, index, single?.message, plan])
+  const [text, write] = useState(drafts.get(draftKey) || ''),
+    [busy, pending] = useState(false),
+    [notice, tell] = useState('')
+  const [panel, show] = useState(''),
+    [line, jump] = useState<number>(),
+    [evidence, record] = useState<Evidence>(),
+    [selected, pick] = useState<number>()
+  const files = plan || s.is_demo ? [] : targets(node, fresh)
+  const original = targetFor(
+    files,
+    single,
+    hit?.kind !== 'error_case' || index === errorIndex(node, hit) ? hit?.anchor : undefined,
+  )
+  const file = selected == null || !files[selected] ? original : targetFor([files[selected]], single)
+  const sourceLine = (f: Target) => {
+    if (evidence?.key === previewKey(f, line)) return evidence.line
+    if (!single) return f.focus_line
+    return files.find((a) => a.path === f.path && a.text === single.message && !a.symbol)?.focus_line
   }
-  async function verify() {
-    setChecking(true)
-    setResult(undefined)
+  const all = s.requests.filter((r) => r.node_id === node.id && r.board_id === board.board_id)
+  // Other error cases may have different owners and review outcomes. Never approve
+  // a sibling's request while viewing a single error message.
+  const scoped = all.filter((r) => {
+    if (index === null) return true
+    if (!r.target_message) return r.error_case_index == null || r.error_case_index === index
+    const matches = cases.filter((c) => c.message === r.target_message)
+    if (!matches.length) return false
+    return !single || (matches.length === 1 && r.target_message === single.message)
+  })
+  const active = scoped
+    .filter((r) => r.state !== 'done')
+    .sort((a, b) => Number(b.state === 'review') - Number(a.state === 'review'))
+  const items = active.length ? active : scoped.slice(0, 1)
+  const event = latestEdit(activity?.live_events)
+  const shared = file?.shared_nodes?.length || 0
+  const [requestId, selectRequest] = useState(hit?.request_id)
+  const request =
+    active.find((r) => r.id === requestId) ?? active.find((r) => validCommit(r.base_commit)) ?? active[0]
+  const requestBase = validCommit(request?.base_commit)
+  const base = requestBase ?? validCommit(fresh?.baseline_commit) ?? validCommit(board.synced_at_commit)
+  const reported = request?.files_changed ?? []
+  const paths = [
+    ...new Set([
+      ...reported,
+      ...(file ? [file.path] : []),
+      ...files.map((a) => a.path),
+      ...(request?.anchors ?? []).map((a) => a.path),
+    ]),
+  ].filter((path) => path && !files.some((a) => a.path === path && a.kind === 'directory'))
+  const changed =
+    active.some((r) => r.state === 'review' || validCommit(r.base_commit) || r.files_changed?.length) ||
+    fresh?.state === 'stale' ||
+    activity?.dirty_files?.length ||
+    s.live_activity?.dirty_files?.includes(file?.path || '')
+  const canDiff = !s.is_demo && !!changed && paths.length > 0
+  const canSend = index !== undefined && !!text.trim() && !busy
+  function update(value: string) {
+    write(value)
+    drafts.set(draftKey, value)
+    tell('')
+  }
+  async function run(task: () => Promise<string>) {
+    pending(true)
+    tell('')
     try {
-      const verified = await actions.verifyNode(board.board_id, node.id)
-      if (verified?.state === 'stale' && (!verified.reason || /未提交|dirty/i.test(verified.reason))) {
-        setResult({ state: 'stale', text: '已更新核对基线；当前仍有未提交改动，提交或还原后即转为已对齐' })
-      } else if (verified?.state === 'ok') {
-        setResult({ state: 'ok', text: '已更新核对基线，源码已对齐。' })
-      } else {
-        setResult({
-          state: verified?.state,
-          text: `已更新核对基线${verified?.reason ? `；${verified.reason}` : ''}`,
-        })
-      }
+      tell(await task())
     } catch (e) {
-      setResult({ text: e instanceof Error ? e.message : '核对失败' })
+      tell(e instanceof Error ? e.message : '操作失败，请重试')
     } finally {
-      setChecking(false)
+      pending(false)
     }
+  }
+  function mark() {
+    return run(async () => {
+      const r = await actions.saveRequest({
+        board_id: board.board_id,
+        node_id: node.id,
+        error_case_index: index ?? null,
+        target_message: single?.message ?? null,
+        scope_label: scope,
+        instruction: text.trim(),
+      })
+      update('')
+      return `${r.id} · 对 AI 说「处理我在地图标的 ${r.id}」`
+    })
+  }
+  function copy() {
+    return run(async () => {
+      const instruction = [
+        `${s.project_name} › ${board.title} › ${node.title}`,
+        scope,
+        single
+          ? `原文：${single.message}；条件：${single.condition}。不要改变其他分支。`
+          : cases.map((c) => c.message).join('\n'),
+        plan
+          ? `蓝图：${node.trigger || ''} → ${node.outcome || node.spec?.responsibility || ''}`
+          : file
+            ? `参考：${location(file.path, sourceLine(file))}`
+            : '',
+        evidence?.notFound ? '未找到原文，请先查明位置，不要猜测。' : '',
+        text.trim(),
+        '请验证并说明影响范围。',
+      ]
+        .filter(Boolean)
+        .join('\n')
+      await navigator.clipboard.writeText(instruction)
+      return '已复制，请粘贴到 AI 对话'
+    })
   }
   return (
     <>
-      <div className="inspector-heading">
-        <div className="row">
-          <KindBadge kind={node.kind} />
-          <span className="meta">{node.layer}</span>
-          <button className="icon-button ml-auto" aria-label="关闭详情" onClick={() => navigate(board.board_id)}>
-            <X size={16} />
-          </button>
-        </div>
-        <h2>{node.title}</h2>
-        <p className="crumbs">{path.map((b) => b.title).join(' › ')}</p>
-        {child && (
-          <button className="link" onClick={() => navigate(child.board_id)}>
-            展开行为路线 <ChevronRight size={14} />
-            {child.nodes.length}
-          </button>
-        )}
-        {!snapshot.is_demo && fresh?.state === 'stale' && (
-          <div className="notice">
-            代码已改{fresh.reason && `（${fresh.reason}）`} · 待核对
-            <button className="link" onClick={verify} disabled={checking}>
-              标记已核对
-            </button>
-          </div>
-        )}
-        {result && (!result.state || result.state === fresh?.state) && <p role="status">{result.text}</p>}
-        {!snapshot.is_demo && fresh?.state === 'unverified' && (
-          <div className="notice">
-            尚未校验 · {fresh.reason || anchors.find((a) => a.issue)?.issue || '请核对源码'}
-          </div>
-        )}
-        {fresh?.state === 'missing' && (
-          <div className="notice danger">定位失效 · {fresh.reason || '请重新绑定源码锚点'}</div>
-        )}
-        {edit && <Ticker event={edit} />}
-        {!!dirty.length && (
-          <details>
-            <summary>未提交改动 · {dirty.length} 文件</summary>
-            {dirty.map((f) => (
-              <code key={f}>{f}</code>
-            ))}
-          </details>
-        )}
-      </div>
-      {node.trigger ||
-      node.outcome ||
-      node.spec?.responsibility ||
-      node.spec?.inputs?.length ||
-      node.spec?.outputs?.length ? (
-        <section className="spec">
-          {node.trigger && (
-            <p>
-              <b>触发</b>
-              {node.trigger}
-            </p>
-          )}
-          {node.outcome && (
-            <p>
-              <b>产出</b>
-              {node.outcome}
-            </p>
-          )}
-          {node.spec?.responsibility && (
-            <p>
-              <b>职责</b>
-              {node.spec.responsibility}
-            </p>
-          )}
-          {!!node.spec?.inputs?.length && (
-            <p>
-              <b>输入</b>
-              {node.spec.inputs.join('、')}
-            </p>
-          )}
-          {!!node.spec?.outputs?.length && (
-            <p>
-              <b>输出</b>
-              {node.spec.outputs.join('、')}
-            </p>
-          )}
-        </section>
-      ) : null}
-      {!!edges.length && (
-        <section className="relations">
-          <h3>
-            <GitFork size={15} />
-            上下游关系
-          </h3>
-          {edges.map((e) => {
-            const from = e.target === node.id
-            const target = board.nodes.find((n) => n.id === (from ? e.source : e.target))
-            const Icon = from ? ArrowLeft : ArrowRight
-            return (
-              target && (
-                <button key={e.id} onClick={() => navigate(board.board_id, target.id)}>
-                  <Icon size={14} />
-                  {target.title} {e.label || e.kind ? `（${e.label || edgeNames[e.kind!]}）` : ''}
-                </button>
-              )
-            )
-          })}
-        </section>
-      )}
-      {!!node.error_cases?.length && (
-        <section className="cases">
-          <h3>异常返回 · {node.error_cases.length}</h3>
-          {node.error_cases.map((e, i) => (
-            <button key={i} aria-pressed={i === scope} onClick={() => select(i)}>
-              <strong>
-                {e.code} {e.condition}
-              </strong>
-              <code>{e.message}</code>
-              {e.suggestion && <p>建议：{e.suggestion}</p>}
-              {!snapshot.is_demo && !!anchors.length && <span>定位源码 ↘</span>}
-            </button>
-          ))}
-        </section>
-      )}
-      {!snapshot.is_demo && (
-        <section className="source-section">
-          <h3>
-            <FileCode2 size={15} />
-            源码定位
-          </h3>
-          {!anchors.length && <p className="meta">暂无源码锚点</p>}
-          {(anchors.length > 1 || anchors.some(invalid)) &&
-            anchors.map((a, i) => (
-              <button
-                className="anchor"
-                key={i}
-                disabled={unavailable(a)}
-                title={a.note || a.text}
-                onClick={() => select(scope, i)}
-              >
-                <code>
-                  {location(a.path, a.focus_line)} {a.symbol}
-                </code>
-                {invalid(a) && <span className="danger">{a.issue || '定位失效'}</span>}
+      {(file || canDiff) && (
+        <section className="source">
+          <div className="file-row">
+            <CodeXml size={17} />
+            <code title={file?.path ?? paths[0]}>
+              {file ? location(file.path.split('/').pop()!, sourceLine(file)) : paths[0]}
+            </code>
+            {file && (
+              <button aria-expanded={panel === 'code'} onClick={() => show(panel === 'code' ? '' : 'code')}>
+                看原文 <ChevronRight size={14} />
               </button>
-            ))}
-          {target && !unavailable(target) && (
+            )}
+            {canDiff && (
+              <button aria-expanded={panel === 'diff'} onClick={() => show(panel === 'diff' ? '' : 'diff')}>
+                <FileDiff size={14} />
+                看改动 diff
+              </button>
+            )}
+          </div>
+          {panel === 'code' && file && files.length > 1 && (
+            <select
+              aria-label="选择关联源码"
+              value={
+                selected ?? files.findIndex((a) => a.path === file.path && a.anchor_id === file.anchor_id)
+              }
+              onChange={(e) => {
+                pick(+e.target.value)
+                jump(undefined)
+                record(undefined)
+              }}
+            >
+              {files.map((a, i) => (
+                <option key={i} value={i}>
+                  {a.path} {a.symbol || a.text}
+                </option>
+              ))}
+            </select>
+          )}
+          {panel === 'code' && file && (
             <CodePreview
-              key={sourceKey}
+              key={previewKey(file, line)}
               projectRequest={actions.projectRequest}
-              explicitLine={explicitLine}
-              onLine={(line) => setPickedLine({ key: previewKey(target), line })}
-              jump={jump}
-              errorCase={!!error}
-              target={target}
-              onEvidence={setEvidence}
-              reveal={!!jump || !!hit?.anchor || !!error}
+              target={file}
+              explicitLine={line}
+              onLine={jump}
+              errorCase={!!single}
+              onEvidence={record}
             />
           )}
+          {panel === 'diff' && canDiff && (
+            <>
+              {active.length > 1 && (
+                <select
+                  aria-label="选择对比待办"
+                  value={request.id}
+                  onChange={(e) => selectRequest(e.target.value)}
+                >
+                  {active.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.id} · {r.instruction}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <DiffFiles
+                key={`${request?.id}:${base}:${s.head_commit}:${request?.revision ?? request?.updated_at}`}
+                paths={paths}
+                base={base}
+                read={actions.projectRequest}
+              />
+            </>
+          )}
+          {fresh?.state === 'missing' && <small>源码可能已移动，请先确认文件和原文。</small>}
         </section>
       )}
-      <HandoffBox
-        drafts={drafts}
-        scopeChanged={!!branch && scope < 0}
-        node={node}
-        snapshot={snapshot}
-        path={path}
-        anchors={anchors}
-        scope={scope}
-        select={select}
-        evidence={target && !unavailable(target) && evidence?.key === sourceKey ? evidence : undefined}
-        saveNote={actions.saveNote}
-      />
+      {event && (
+        <div className="recent">
+          <Activity size={20} />
+          <div>
+            {event.agent} 近期编辑了关联文件
+            <small>{shared >= 1 ? `另有 ${shared} 个节点共用此位置，` : ''}未确认具体改动行</small>
+          </div>
+        </div>
+      )}
+      {items.length > 0 && (
+        <div className="requests">
+          {items.map((r) => (
+            <Status
+              key={`${r.id}:${r.state}`}
+              r={r}
+              disabled={busy || s.is_demo}
+              save={(state, instruction) =>
+                run(async () => {
+                  await actions.saveRequest({ state, instruction }, r)
+                  return state === 'done' ? '已确认通过' : '已重新标记，等待 AI 领取'
+                })
+              }
+            />
+          ))}
+        </div>
+      )}
+      {s.is_demo ? (
+        <p className="demo">当前为内置示例（只读），切到你的本地项目即可标修改或梳框架</p>
+      ) : (
+        <div className="intent">
+          <h2>{plan ? '让 AI 实现这里' : '想改哪里？'}</h2>
+          <label className="scope">
+            <Crosshair size={18} />
+            {cases.length ? (
+              <select
+                aria-label="修改范围"
+                value={index === undefined ? '' : index === null ? 'all' : index}
+                onChange={(e) => change(e.target.value === 'all' ? null : +e.target.value)}
+              >
+                <option disabled value="">
+                  请先选择上方一条提示或全部
+                </option>
+                {cases.map((c, i) => (
+                  <option key={i} value={i}>
+                    {i === index ? scope : `${i + 1}. ${c.message}`}
+                  </option>
+                ))}
+                <option value="all">{cases.length === 1 ? '整个步骤' : `全部 ${cases.length} 条提示`}</option>
+              </select>
+            ) : (
+              scope
+            )}
+          </label>
+          <textarea
+            maxLength={4000}
+            aria-label="修改要求"
+            value={text}
+            placeholder={
+              plan ? '说明要实现的行为和验收条件…' : '例如：先提示检查仓库地址和分支，不改权限判断。'
+            }
+            onChange={(e) => update(e.target.value)}
+          />
+          <div className="buttons">
+            <button className="primary" disabled={!canSend} onClick={s.mcp_connected ? mark : copy}>
+              {s.mcp_connected ? <Zap /> : <Copy />}
+              {s.mcp_connected ? '标记给 AI' : '复制修改要求给 AI'}
+            </button>
+            <button className="btn" disabled={!canSend} onClick={s.mcp_connected ? copy : mark}>
+              {s.mcp_connected ? '复制要求' : '加入待办标记'}
+            </button>
+          </div>
+          <small role="status">
+            {notice ||
+              (s.mcp_connected
+                ? '标记后，对 AI 说「处理我在地图标的那处」'
+                : '复制后粘贴到 AI 对话，不会自动执行。')}
+          </small>
+        </div>
+      )}
     </>
   )
 }

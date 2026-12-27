@@ -44,6 +44,8 @@ export interface LiveAgentEvent {
 }
 
 export interface PipelineNode {
+  planned?: boolean
+  short_title?: string
   anchors?: CodeAnchor[]
   verified_at_commit?: string | null
   human_notes?: HumanNote[]
@@ -143,7 +145,7 @@ export interface CodeAnchor {
   note?: string
 }
 
-export type EdgeKind = 'flow' | 'branch' | 'merge' | 'call' | 'contains' | 'deploy'
+export type EdgeKind = 'flow' | 'branch' | 'merge' | 'call' | 'contains' | 'deploy' | 'guard'
 
 export interface PipelineEdge {
   id: string
@@ -153,7 +155,7 @@ export interface PipelineEdge {
   kind?: EdgeKind
 }
 
-export type FreshnessState = 'ok' | 'stale' | 'missing' | 'unverified'
+export type FreshnessState = 'ok' | 'stale' | 'missing' | 'unverified' | 'planned'
 
 export interface ResolvedAnchor {
   anchor_id?: string
@@ -218,6 +220,7 @@ export interface ColdStartDiscovery {
 
 export interface SearchHit {
   kind: 'node' | 'error_case' | 'discovered_entry' | 'discovered_literal'
+  request_id?: string
   board_id?: string
   board_title?: string
   breadcrumb?: string[]
@@ -230,6 +233,9 @@ export interface SearchHit {
 }
 
 export interface SnapshotPayload {
+  requests: AiRequest[]
+  mcp_connected: boolean
+  mcp_clients: string[]
   version: 1
   project_id: string
   project_name: string
@@ -241,4 +247,34 @@ export interface SnapshotPayload {
   node_freshness: Record<string, NodeFreshness>
   cold_start: ColdStartDiscovery | null
   live_activity: LiveActivity | null
+}
+export type AiRequestState = 'open' | 'claimed' | 'review' | 'done'
+export interface AiRequest {
+  id: string
+  project_id: string
+  board_id: string
+  board_title: string
+  node_id: string
+  node_title: string
+  error_case_index: number | null
+  scope_label: string
+  target_message?: string | null
+  instruction: string
+  anchors: CodeAnchor[]
+  state: AiRequestState
+  claimed_by?: string | null
+  result_summary?: string | null
+  base_commit?: string | null
+  files_changed?: string[]
+  revision?: number
+  created_at: string
+  updated_at: string
+}
+export interface FileDiffResponse {
+  path: string
+  base_commit: string | null
+  has_changes: boolean
+  truncated: boolean
+  diff: string
+  stats: { additions: number; deletions: number }
 }

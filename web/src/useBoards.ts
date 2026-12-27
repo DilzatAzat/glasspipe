@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { LiveActivity, NodeFreshness, PipelineBoard, SnapshotPayload } from './pipeline'
+import type { AiRequest, LiveActivity, PipelineBoard, SnapshotPayload } from './pipeline'
 
 export const api = (import.meta.env.VITE_API_URL || 'http://localhost:3100')
   .replace(/\/+$/, '')
@@ -7,7 +7,7 @@ export const api = (import.meta.env.VITE_API_URL || 'http://localhost:3100')
 const socketUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:3100/ws'
 
 type SocketMessage = Partial<SnapshotPayload> & {
-  type: 'snapshot' | 'activity_updated' | 'board_updated' | 'pong'
+  type: 'snapshot' | 'activity_updated' | 'board_updated' | 'requests_updated' | 'pong'
   timestamp?: string
   activity?: LiveActivity | null
   board?: PipelineBoard
@@ -18,14 +18,24 @@ export type BoardActions = ReturnType<typeof useBoards>
 
 export const switchedMessage = '项目已切换，请在最新项目中重新确认操作。'
 
-async function requestJSON<T>(path: string, init?: RequestInit, onConflict?: () => void): Promise<T> {
+async function requestJSON<T>(
+  path: string,
+  init?: RequestInit,
+  onConflict?: (switched: boolean) => void,
+): Promise<T> {
   const response = await fetch(api + path, { cache: 'no-store', ...init })
-  if (response.status === 409 && onConflict) {
-    onConflict()
-    throw new Error(switchedMessage)
-  }
   if (!response.ok) {
     const body = await response.json().catch(() => null)
+    if (response.status === 409 && onConflict) {
+      // Queue conflicts and a project switch share the same HTTP status.
+      const switched =
+        !path.startsWith('/api/requests') || !body?.error || body.error === 'Active project changed'
+      onConflict(switched)
+      if (switched) throw new Error(switchedMessage)
+      throw new Error(
+        init?.method === 'POST' ? '待办已满，请先处理未完成的要求。' : '待办已更新，请查看最新状态后再操作。',
+      )
+    }
     throw new Error(body?.error || `请求失败 (${response.status})`)
   }
   return response.json()
@@ -71,6 +81,9 @@ function normalize(boards: SnapshotPayload['boards']) {
 function snapshotOf(data: Partial<SnapshotPayload>): SnapshotPayload {
   return {
     version: 1,
+    requests: data.requests ?? [],
+    mcp_connected: data.mcp_connected ?? false,
+    mcp_clients: data.mcp_clients ?? [],
     project_id: data.project_id ?? data.project_dir ?? data.project_name ?? '',
     project_name: data.project_name ?? '当前项目',
     project_dir: data.project_dir ?? null,
@@ -108,6 +121,9 @@ function applyUpdate(prev: SnapshotPayload, message: SocketMessage): SnapshotPay
     return prev
   return {
     ...prev,
+    requests: message.requests ?? prev.requests,
+    mcp_clients: message.mcp_clients ?? prev.mcp_clients,
+    mcp_connected: message.mcp_connected ?? prev.mcp_connected,
     boards: boards ? normalize(boards) : prev.boards,
     projects: message.projects ?? prev.projects,
     head_commit: message.head_commit === undefined ? prev.head_commit : message.head_commit,
@@ -138,8 +154,8 @@ export function useBoards() {
       if (!projectId) throw new Error('尚未加载项目')
       const url = new URL(path, window.location.origin)
       url.searchParams.set('project_id', projectId)
-      return requestJSON<T>(url.pathname + url.search, init, () => {
-        setProjectChanged(true)
+      return requestJSON<T>(url.pathname + url.search, init, (switched) => {
+        if (switched) setProjectChanged(true)
         // Never replay a rejected mutation against the newly active project.
         conflictRefresh.current ??= reload.current().finally(() => {
           conflictRefresh.current = undefined
@@ -238,7 +254,11 @@ export function useBoards() {
           attempt = 0
           return
         }
-        if (!message || !['snapshot', 'board_updated', 'activity_updated'].includes(message.type)) return
+        if (
+          !message ||
+          !['snapshot', 'board_updated', 'activity_updated', 'requests_updated'].includes(message.type)
+        )
+          return
         const sent = Date.parse(message.timestamp ?? '')
         const id = message.project_id ?? ''
         if (sent < lastSnapshot || sent < (lastPush.get(id) ?? 0)) return
@@ -252,7 +272,7 @@ export function useBoards() {
           setFailed(false)
           const next = snapshotOf(message)
           setSnapshot((prev) => replaceSnapshot(prev, next))
-        } else if (message?.type === 'board_updated' || message?.type === 'activity_updated') {
+        } else {
           if (pendingRead.current) updates.push(message)
           setSnapshot((prev) => prev && applyUpdate(prev, message))
         }
@@ -297,34 +317,32 @@ export function useBoards() {
     if (generation.current === token) await reload.current()
   }
 
-  async function updateNode(
-    boardId: string,
-    nodeId: string,
-    action: 'verify' | 'notes' | `notes/${string}`,
-    method: 'POST' | 'PATCH' | 'DELETE',
-    body?: { text?: string; resolved?: boolean },
-  ) {
-    const token = generation.current
-    const path = `/api/boards/${encodeURIComponent(boardId)}/nodes/${encodeURIComponent(nodeId)}/${action}`
-    const { board, freshness } = await projectRequest<{ board: PipelineBoard; freshness?: NodeFreshness }>(path, {
-      method,
-      ...(body && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  async function saveRequest(body: Partial<AiRequest>, previous?: AiRequest) {
+    const id = previous?.id
+    const path = id ? `/api/requests/${encodeURIComponent(id)}` : '/api/requests'
+    const { requests, request } = await projectRequest<{ requests: AiRequest[]; request: AiRequest }>(path, {
+      method: id ? 'PATCH' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, expected_revision: previous?.revision ?? undefined }),
     })
-    if (generation.current !== token) return freshness
+    // Do not roll back a claim/review pushed while this HTTP write was in flight.
     setSnapshot((prev) => {
-      if (!prev || prev.project_id !== snapshot?.project_id) return prev
-      const current = prev.boards[boardId]
-      if (!current || Date.parse(current.updated_at) > Date.parse(board.updated_at)) return prev
-      if (current !== snapshot?.boards[boardId] && current.updated_at === board.updated_at) return prev
+      if (!prev || prev.project_id !== projectId) return prev
+      if (prev.requests === snapshot?.requests) return { ...prev, requests }
+      const current = prev.requests.find((r) => r.id === request.id)
+      if (
+        current &&
+        (current.revision != null && request.revision != null
+          ? current.revision >= request.revision
+          : Date.parse(current.updated_at) >= Date.parse(request.updated_at))
+      )
+        return prev
       return {
         ...prev,
-        boards: { ...prev.boards, ...normalize({ [boardId]: board }) },
-        node_freshness: freshness
-          ? { ...prev.node_freshness, [`${boardId}:${nodeId}`]: freshness }
-          : prev.node_freshness,
+        requests: [request, ...prev.requests.filter((r) => r.id !== request.id)],
       }
     })
-    return freshness
+    return request
   }
   return {
     snapshot,
@@ -335,11 +353,6 @@ export function useBoards() {
     failed,
     switchProject,
     rescanProject,
-    verifyNode: (board: string, node: string) => updateNode(board, node, 'verify', 'POST'),
-    saveNote: (board: string, node: string, text: string) => updateNode(board, node, 'notes', 'POST', { text }),
-    patchNote: (board: string, node: string, id: string, patch: { text?: string; resolved?: boolean }) =>
-      updateNode(board, node, `notes/${encodeURIComponent(id)}`, 'PATCH', patch),
-    deleteNote: (board: string, node: string, id: string) =>
-      updateNode(board, node, `notes/${encodeURIComponent(id)}`, 'DELETE'),
+    saveRequest,
   }
 }
