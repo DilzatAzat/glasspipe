@@ -249,3 +249,87 @@ export interface TraceStep {
    - Each step displays its `stage` badge, `title`, optional `detail`, and — if `anchor_id` matches one of `node.anchors` — a clickable code chip (`file:line`) that opens/focuses `CodePreview` directly on that step's exact anchor!
    - Nodes without `trace` keep the clean V1.0 drawer layout unchanged.
 
+---
+
+## 6. V1.2 Addendum — Harness Runtime White-Box (`运行白盒` Live Run Overlay & Tool-Call Transparency)
+
+Static maps (`用户全流程` + `系统架构`) show the rails and switches. V1.2 adds the **runtime transparent train** on top of those rails: live & replayable Harness execution runs showing every tool invocation (`MCP` / `HTTP` / `CLI` / `Browser` / `LLM` / `File` / `Feishu` / `DB`), inputs/outputs, decision branch reasoning, duration, and cost.
+
+### 6.1 Schema (`server/src/types.ts` & `web/src/pipeline.ts`)
+```ts
+export type RunStatus = 'running' | 'ok' | 'error' | 'cancelled';
+export const RUN_STATUSES = ['running', 'ok', 'error', 'cancelled'] as const;
+
+export type SpanStatus = 'running' | 'ok' | 'retry' | 'error' | 'skipped';
+export const SPAN_STATUSES = ['running', 'ok', 'retry', 'error', 'skipped'] as const;
+
+export type ToolKind = 'mcp' | 'http' | 'cli' | 'browser' | 'llm' | 'file' | 'feishu' | 'db' | 'other';
+export const TOOL_KINDS = ['mcp', 'http', 'cli', 'browser', 'llm', 'file', 'feishu', 'db', 'other'] as const;
+
+export interface RunSpan {
+  id: string;                     // e.g. "SP-01"
+  seq: number;                    // 1-based execution order
+  stage?: string;                 // e.g. "飞书入口" | "意图判断" | "浏览器实测" | "接口调用" | "质检门禁"
+  tool_kind: ToolKind;
+  tool_name: string;              // e.g. "POST /v3/task", "Playwright.click", "Edit"
+  title: string;                  // Human-readable action summary
+  input_summary?: string;         // Secret-redacted key input
+  output_summary?: string;        // Secret-redacted key output or error
+  decision_reason?: string;       // Why this branch/tool was chosen
+  status: SpanStatus;
+  board_id?: string | null;       // Explicit or auto-matched via files[]
+  node_id?: string | null;        // Explicit or auto-matched via files[]
+  files?: string[];               // Repo-relative paths relevant to this step
+  duration_ms?: number | null;
+  cost_label?: string | null;     // e.g. "12 credits", "1.8k tokens"
+  started_at: string;
+  ended_at?: string | null;
+}
+
+export interface HarnessRun {
+  id: string;                     // "RUN-01" or "session-<agent>"
+  project_id: string;
+  source: 'api' | 'mcp' | 'session';
+  harness: string;                // e.g. "AuditBot E2E" | "Claude Code" | "Codex" | "Tripo Pipeline"
+  title: string;
+  trigger?: string;
+  status: RunStatus;
+  summary?: string | null;
+  total_duration_ms?: number | null;
+  total_cost_label?: string | null;
+  spans: RunSpan[];
+  started_at: string;
+  ended_at?: string | null;
+  updated_at: string;
+}
+```
+- `SnapshotPayload` adds `runs: HarnessRun[]` (newest first, up to 30 persisted runs plus auto-synthesized local session runs).
+- Persisted per real project in `<state_root>/projects/<project_id>/runs.json` (never writes into target repos). Demo project is read-only (`403` on writes) and provides 1 rich built-in example `HarnessRun`.
+- New WS broadcast: `{ type: 'runs_updated', project_id, runs, timestamp }`.
+
+### 6.2 HTTP & MCP API (`server/src/runs.ts`, `index.ts`, `tools.ts`, `projects.ts`)
+- All text fields (`title`, `trigger`, `summary`, `input_summary`, `output_summary`, `decision_reason`) pass through `redact()` from `sessions.ts` before persisting or broadcasting so secrets never leak.
+- **HTTP Endpoints** (all respect `?project_id=` `409` guard and `403` on `demo`):
+  - `GET /api/runs[?project_id=...]` -> `{ project_id, runs: HarnessRun[] }`
+  - `POST /api/runs[?project_id=...]` (alias `POST /api/runs/start`) with `{ harness, title, trigger?, source? }` -> `201 { run, runs }`
+  - `POST /api/runs/:runId/spans[?project_id=...]` with `{ span_id?, stage?, tool_kind, tool_name, title, input_summary?, output_summary?, decision_reason?, status?, board_id?, node_id?, files?, duration_ms?, cost_label? }` -> `201 { span, run, runs }`. When `span_id` matches an existing span in the run, updates that span in place (e.g. `'running'` -> `'ok' | 'retry' | 'error'`). When `board_id`/`node_id` are omitted and `files[]` is given, auto-matches the best board node via anchor paths.
+  - `POST /api/runs/:runId/finish[?project_id=...]` with `{ status: 'ok' | 'error' | 'cancelled', summary?, total_duration_ms?, total_cost_label? }` -> `200 { run, runs }`
+  - `DELETE /api/runs/:runId[?project_id=...]` -> `200 { deleted: true, runs }` (`400` for auto-synthesized `session` runs)
+- **MCP Tools** (all accept optional `project_id` to pin writes):
+  - `start_run`, `record_span`, `finish_run`, `list_runs`
+- **Auto-Synthesized Local Session Runs**:
+  - When `live_activity.live_events` has Claude Code / Codex tool calls for the active project, `ProjectManager` synthesizes a `source: 'session'` `HarnessRun` per active agent (ordered chronologically, mapping tool action kinds to `ToolKind` and auto-linking `board_id`/`node_id` via `node_matches`) and merges them into `snapshot.runs` automatically with zero manual instrumentation.
+
+### 6.3 Web UI Contract (`web/src/HarnessView.tsx`, `App.tsx`, `MapView.tsx`, `NodeInspector.tsx`)
+1. **Top 3-Tab Switcher**: **`[ 用户全流程 ]` | `[ 系统架构 ]` | `[ 运行白盒 ]`** (with pulsing dot when any run has `status === 'running'`, or count badge when runs exist).
+2. **Dedicated 「运行白盒」 View (`HarnessView.tsx`)**:
+   - Two-pane layout: left run list (harness badge, status, step count, duration/cost, newest first) + right transparent glass-pipe execution timeline.
+   - Each step displays `#seq`, colored `tool_kind` pill (`MCP 工具`, `HTTP 接口`, `CLI 命令`, `浏览器`, `大模型判断`, `文件读写`, `飞书交互`, `数据库`, `工具调用`), `tool_name`, `title`, optional `decision_reason` banner, status/duration/cost, expandable `输入 / 输出` payload, clickable **`在图上定位 →`** (jumps to `board_id`/`node_id` with run overlay active), and clickable **`看源码 >`** (on non-demo projects with `files[]`, expands `CodePreview`).
+   - Header button **`在流程图上高亮路径 →`** jumps to the run's primary board with the live Run Overlay active.
+   - Clean empty state with 1-click copy snippet showing how any Harness reports runs via HTTP/MCP + noting automatic Claude Code / Codex local session capture.
+3. **Map Run Overlay & Drawer Runtime Section (`App.tsx`, `MapView.tsx`, `NodeInspector.tsx`)**:
+   - When a run overlay is active on `用户全流程` or `系统架构`, displays a slim replay bar (`▶ 运行回放：<title> · <harness> · <N> 步 · [看完整轨迹] [退出回放]`) and lights up touched nodes on the map with execution order & status pills (`#1 ✓`, `#3 ⟳`, `#4 ●`, `#5 !`).
+   - Clicking a touched node opens `NodeInspector` showing a **「本次运行实录」** section (tool kind, tool name, input/output, decision reason, status) right above the static white-box trace!
+   - Strictly 0 occurrences of all 7 banned jargon terms across `web/src` and `web/dist`.
+
+
