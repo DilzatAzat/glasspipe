@@ -1,0 +1,258 @@
+.surface {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  position: relative;
+  overflow-anchor: none;
+}
+.plot {
+  position: relative;
+  margin: auto;
+}
+.plot > svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.slot {
+  display: flex;
+  align-items: stretch;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: white;
+  animation: appear 0.12s;
+  container-type: inline-size;
+}
+.plot .slot {
+  position: absolute;
+}
+.slot:has(.planned, .guard, [data-effect='silent']) {
+  border-style: dashed;
+  border-color: #96a9c1;
+}
+.slot:hover,
+.slot:focus-within {
+  border-color: #849ac0;
+}
+.slot[data-active='true'] {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+.card {
+  text-align: left;
+  justify-content: flex-start;
+  flex: 1;
+  min-width: 0;
+  gap: 12px;
+  padding: 0 14px;
+  border-radius: 7px;
+}
+.card:hover {
+  background: #f5f8fc;
+  color: var(--ink);
+}
+.type {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  background: #edf2f8;
+  color: var(--soft);
+}
+.branch .type {
+  color: #945c0c;
+  background: #fff6e2;
+}
+.outcome .type {
+  color: var(--green);
+  background: #e7f7f0;
+}
+.error .type {
+  color: var(--red);
+  background: #fff0f1;
+}
+.guard .type,
+.card[data-effect] .type {
+  background: none;
+  color: var(--soft);
+}
+.card-text {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  gap: 2px;
+  max-height: 100%;
+  overflow: hidden;
+}
+.card-heading {
+  gap: 7px;
+  min-width: 0;
+}
+.card-heading strong {
+  font-size: 16px;
+  line-height: 21px;
+  text-wrap: balance;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.card-text small {
+  display: block;
+  flex-shrink: 0;
+}
+.marks {
+  gap: 4px;
+}
+.next,
+.plus,
+.step-detail {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--soft);
+  gap: 1px;
+  flex: none;
+}
+.next {
+  margin-left: auto;
+}
+.plus,
+.step-detail {
+  width: 34px;
+  border-radius: 5px;
+}
+.plus {
+  font-size: 16px;
+}
+.step-detail {
+  border-left: 1px solid #e8edf5;
+  border-radius: 0 7px 7px 0;
+}
+.plus:hover,
+.step-detail:hover {
+  background: #edf4ff;
+  color: var(--blue);
+}
+.edge-label {
+  position: absolute;
+  width: max-content;
+  transform: translate(-50%, -50%);
+  padding-inline: 3px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 18px;
+  text-wrap: balance;
+  overflow-wrap: break-word;
+  background: var(--bg);
+  color: var(--soft);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.edge-label[data-active='true'] {
+  color: var(--blue);
+}
+.edge-label:focus,
+.edge-label:hover {
+  z-index: 2;
+  display: block;
+  max-height: none;
+  overflow-wrap: anywhere;
+}
+.text-list {
+  max-width: 900px;
+  margin: auto;
+}
+.list-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 20px;
+  padding: 10px 4px;
+}
+.list-row .slot {
+  min-height: 72px;
+}
+.list-row > div + div button {
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--soft);
+}
+@container (max-width:340px) {
+  .card {
+    padding-inline: 9px;
+    gap: 7px;
+  }
+  .card .type {
+    width: 20px;
+    background: none;
+  }
+  .card-heading {
+    gap: 5px;
+  }
+  .plus,
+  .step-detail {
+    width: 29px;
+  }
+}
+@container (max-width:230px) {
+  .card {
+    padding-inline: 6px;
+    gap: 5px;
+  }
+
+  .card-heading {
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+  .plus,
+  .step-detail {
+    width: 26px;
+  }
+  .card:has(+ .plus) .type {
+    display: none;
+  }
+  .marks {
+    gap: 1px;
+  }
+  .marks .badge {
+    padding-inline: 2px;
+  }
+}
+.surface[data-tree='false'] .card-text small,
+.slot[data-root='true'] .card-text small {
+  display: -webkit-box;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.scroll-hint {
+  position: sticky;
+  top: 0;
+  left: 0;
+  float: left;
+  z-index: 1;
+  pointer-events: none;
+  width: 0;
+  height: 0;
+  white-space: nowrap;
+  color: var(--soft);
+  font-size: 12px;
+}
+@container (max-width:180px) {
+  .surface[data-tree='false'] .card:has(.next) .type {
+    display: none;
+  }
+}
+@container (max-width:230px) {
+  .surface[data-tree='true'] .slot .card-text small {
+    display: none;
+  }
+}

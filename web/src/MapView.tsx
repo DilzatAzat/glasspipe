@@ -1,7 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Archive,
-  ArrowRight,
   Boxes,
   ChevronRight,
   CircleAlert,
@@ -13,15 +12,13 @@ import {
   Moon,
   MousePointer2,
   PanelTop,
-  Route,
   ToggleRight,
   Undo2,
   Waypoints,
-  Zap,
 } from 'lucide-react'
 import type { PipelineBoard as Board, PipelineNode as Step } from './pipeline'
-import type { Hierarchy, Navigate } from './hierarchy'
-import { requestHit } from './hierarchy'
+import type { Hierarchy } from './hierarchy'
+import { Badge } from './ui'
 import {
   dashed,
   directCount,
@@ -34,7 +31,7 @@ import {
   topology,
 } from './model'
 import { layout } from './layout'
-import { formatOverlayBadge, SPAN_STATUS_LABELS, type NodeRunOverlay } from './runs'
+import { formatOverlayBadge, type NodeRunOverlay } from './runs'
 
 function icon(n: Step, guard: boolean) {
   if (n.state_effect === 'return') return Undo2
@@ -53,7 +50,13 @@ function icon(n: Step, guard: boolean) {
   return Boxes
 }
 
+export interface MapMemory {
+  left?: number
+  top?: number
+  focus?: string
+}
 interface Props {
+  memory: MapMemory
   graph: Hierarchy
   board: Board
   selected?: string
@@ -67,6 +70,7 @@ interface Props {
 }
 export function MapView({
   graph,
+  memory,
   board,
   selected,
   list,
@@ -78,15 +82,22 @@ export function MapView({
   runOverlay,
 }: Props) {
   const surface = useRef<HTMLDivElement>(null)
+  const initial = useRef(true)
   const [size, resize] = useState([0, 0])
   const tree = board.view_mode === 'tree'
   const t = useMemo(() => topology(board), [board])
-  const [focus, setFocus] = useState<string>()
+  const [focus, setFocus] = useState(memory.focus)
   const active = selected || focus
 
   useLayoutEffect(() => {
     const view = surface.current!
-    const observer = new ResizeObserver(() => resize([view.clientWidth, view.clientHeight]))
+    const observer = new ResizeObserver(() =>
+      resize((old) =>
+        old[0] === view.clientWidth && old[1] === view.clientHeight
+          ? old
+          : [view.clientWidth, view.clientHeight],
+      ),
+    )
     observer.observe(view)
     return () => observer.disconnect()
   }, [])
@@ -99,23 +110,38 @@ export function MapView({
           .map((id) => plot.shown.parents.get(id)!.id)
       : [],
   )
+  // Only the canvas scrolls. A drawer resize must not overwrite the pre-open position.
   useLayoutEffect(() => {
-    const view = surface.current
-    if (!view || !active || list) return
-    const card = view.querySelector<HTMLElement>('.slot[data-active=true]')
+    const view = surface.current!
+    if (!size[0] || size[0] !== view.clientWidth) return
+    const slots = Array.from(view.querySelectorAll<HTMLElement>('.slot'))
+    if (initial.current && !selected && memory.focus) {
+      slots
+        .find((slot) => slot.dataset.id === memory.focus)
+        ?.querySelector('button')
+        ?.focus({ preventScroll: true })
+    }
+    initial.current = false
+    if (!selected) {
+      view.scrollTo(memory.left || 0, memory.top || 0)
+      return
+    }
+    const card = slots.find((c) => c.dataset.id === selected)
     if (!card) return
-    const bounds = card.getBoundingClientRect(),
-      area = view.getBoundingClientRect()
-    if (
-      bounds.left < area.left ||
-      bounds.right > area.right ||
-      bounds.top < area.top ||
-      bounds.bottom > area.bottom
+    const area = view.getBoundingClientRect(),
+      box = card.getBoundingClientRect()
+    const parent = slots
+      .find((c) => c.dataset.id === plot.shown.parents.get(selected)?.source)
+      ?.getBoundingClientRect()
+    const left = parent && box.right - parent.left <= area.width ? parent.left : box.left
+    view.scrollBy(
+      Math.max(0, box.right - area.right) || Math.min(0, left - area.left),
+      Math.max(0, box.bottom - area.bottom) || Math.min(0, box.top - area.top),
     )
-      card.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [active, list, size])
+  }, [selected, size, list, memory, plot])
   function toggle(n: Step) {
     const path = plot.shown.path(n.id)
+    memory.focus = n.id
     setFocus(n.id)
     setOpen(
       open.includes(n.id)
@@ -129,14 +155,14 @@ export function MapView({
     const expanded = open.includes(n.id),
       canExpand = !!(count || child)
     const Icon = icon(n, guard),
-      signal = graph.signals.get(n)
+      status = graph.signals.get(`${board.board_id}:${n.id}`)
     const plan = planned(graph.snapshot, board, n)
     const errors = n.error_cases || []
     const badge = errors.length > 1 ? `${errors.length} 条` : errors[0]?.code
-    const codeBadge = badge && <small className="code-badge">{badge}</small>
+    const codeBadge = badge && !title(n).includes(badge) && <Badge tone="error">{badge}</Badge>
     const decision = tree && count && n.kind === 'branch'
     const text = title(n)
-    const effect = effectLabel(n)
+    const effect = effectLabel(n)?.replace(/^([↺⟳] )/, '')
     const description =
       journey && tree
         ? journeySubtitle(n) || (decision ? `${count} 种结果` : '')
@@ -148,64 +174,63 @@ export function MapView({
     const action = child ? () => enter(n) : count && !list ? () => toggle(n) : () => details(n)
     const kind = guard ? 'guard' : n.kind || 'module'
     const runState = runOverlay?.get(n.id)
-    const runTitle = runState && `本次工作 · ${SPAN_STATUS_LABELS[runState.status]}`
+    const expandable = !!count && !list
+    const actionLabel = child
+      ? `进入下一级，${directCount(child)} 个选项`
+      : expandable
+        ? expanded
+          ? '折叠分支'
+          : '展开分支'
+        : '查看详情'
+    const accessible = [text, actionLabel, runState && formatOverlayBadge(runState), status]
+      .filter(Boolean)
+      .join(' · ')
     return (
       <>
         <button
-          className={`card ${kind} ${Icon === PanelTop ? 'window' : ''} ${plan ? 'planned' : ''} ${runState ? 'run-touched' : ''}`}
+          className={`card ${kind} ${plan ? 'planned' : ''}`}
           data-effect={n.state_effect}
-          data-run-status={runState?.status}
-          title={
-            runTitle
-              ? `${n.title}\n${runTitle}`
-              : journey && description
-                ? `${n.title} · ${description}`
-                : n.title
-          }
-          aria-expanded={count && !list ? expanded : undefined}
+          title={[n.title, description].filter(Boolean).join(' · ')}
           onClick={action}
+          aria-label={accessible}
+          aria-expanded={!child && expandable ? expanded : undefined}
         >
-          <span className={`type ${Icon === Boxes ? 'core' : ''}`}>
-            <Icon size={tree ? 20 : 21} />
+          <span className="type">
+            <Icon size={19} />
           </span>
           <span className="card-text">
-            {effect ? (
-              <span className="effect-heading">
-                <strong>{text}</strong>
-                <span className="effect-badges">
-                  <span className="effect-label">{effect}</span>
-                  {codeBadge}
-                </span>
+            <span className="card-heading">
+              <strong>{text}</strong>
+              {effect && !text.includes(effect) && <Badge>{effect}</Badge>}
+              {codeBadge}
+              {plan && <Badge>规划中</Badge>}
+            </span>
+            {runState || status ? (
+              <span className="marks">
+                {runState && <Badge tone={runState.status}>{formatOverlayBadge(runState)}</Badge>}
+                {status && <Badge tone={status === '待确认' ? 'review' : 'neutral'}>{status}</Badge>}
               </span>
             ) : (
-              <strong>{text}</strong>
+              description && description !== text && <small>{description}</small>
             )}
-            {description && description !== text && <small>{description}</small>}
           </span>
-          {!effect && codeBadge}
-          {child ? (
-            <span className="plus">+{directCount(child)}</span>
-          ) : (
-            !!count &&
-            !list && <span className={`plus ${expanded ? 'minus' : ''}`}>{expanded ? '−' : `+${count}`}</span>
-          )}
-          {(runState || plan) && (
-            <span className="card-top-badges">
-              {runState && (
-                <span className={`run-badge status-${runState.status}`} title={runTitle}>
-                  {formatOverlayBadge(runState)}
-                </span>
-              )}
-              {plan && <span className="plan-label">规划中</span>}
+          {child && (
+            <span className="next">
+              <ChevronRight size={17} />
+              {directCount(child)}
             </span>
           )}
-          {signal?.size ? (
-            <span className="signal">
-              <Zap size={12} />
-              {signal.has('待确认') ? '待确认' : [...signal][0]}
-            </span>
-          ) : null}
         </button>
+        {expandable && (
+          <button
+            className="plus"
+            aria-label={`${expanded ? '折叠' : '展开'}${text}的 ${count} 个分支`}
+            aria-expanded={expanded}
+            onClick={() => toggle(n)}
+          >
+            {expanded ? '−' : `+${count}`}
+          </button>
+        )}
         {canExpand && (
           <button
             className="step-detail"
@@ -213,30 +238,46 @@ export function MapView({
             aria-label={`${text} · 查看详情 / 提要求`}
             onClick={() => details(n)}
           >
-            <FileText size={14} />
-            详情 / 提要求
-          </button>
-        )}
-        {child && !!count && !list && (
-          <button className="siblings" onClick={() => toggle(n)}>
-            {expanded ? '−' : `+${count}`} 本层
+            <FileText size={16} />
           </button>
         )}
       </>
     )
   }
+  const overflow = !list && size[0] > 0 && (plot.width > size[0] + 1 || plot.height > size[1] + 1)
   const sorted = [...plot.wires].sort(
     (a, b) => Number(lineage.has(a.edge.id)) - Number(lineage.has(b.edge.id)),
   )
   return (
-    <div ref={surface} className="surface">
+    <div
+      ref={surface}
+      className="surface"
+      data-tree={tree}
+      tabIndex={0}
+      aria-label="流程画布"
+      onScroll={(e) => {
+        if (!selected && size[0] === e.currentTarget.clientWidth) {
+          memory.left = e.currentTarget.scrollLeft
+          memory.top = e.currentTarget.scrollTop
+        }
+      }}
+      onFocusCapture={(e) => {
+        const slot = e.target.closest<HTMLElement>('.slot')
+        if (slot) {
+          memory.focus = slot.dataset.id
+        }
+      }}
+    >
+      {overflow && (
+        <span className="scroll-hint">{plot.width > size[0] + 1 ? '左右滚动' : '上下滚动'}查看更多</span>
+      )}
       {!board.nodes.length ? (
         <p>这里还没有步骤，告诉 AI 你想梳理的流程。</p>
       ) : list ? (
         <div className="text-list">
           {board.nodes.map((n) => (
             <div key={n.id} className="list-row">
-              <div className="slot" data-active={active === n.id}>
+              <div className="slot" data-id={n.id} data-active={active === n.id}>
                 {card(n)}
               </div>
               <div>
@@ -254,7 +295,11 @@ export function MapView({
         size[0] > 0 && (
           <div
             className={plot.dense ? 'plot dense' : 'plot'}
-            style={{ width: plot.width, height: plot.height }}
+            style={{
+              width: plot.width,
+              height: plot.height,
+              top: `max(0px, calc(50% - ${plot.height / 2}px))`,
+            }}
           >
             <svg width={plot.width} height={plot.height} aria-hidden="true">
               <defs>
@@ -288,20 +333,34 @@ export function MapView({
                 )
               })}
             </svg>
-            {plot.wires.map(({ edge, x, y, width }) => (
-              <span
-                key={edge.id}
-                className="edge-label"
-                title={edge.label || '条件未记录'}
-                data-active={lineage.has(edge.id)}
-                style={{ left: x, top: y, width }}
-              >
-                {label(edge)}
-              </span>
-            ))}
+            {plot.wires.map(({ edge, x, y, width }) => {
+              const target = t.nodes.get(edge.target)!
+              const text = label(edge)
+              if (
+                !text ||
+                (text === title(target) &&
+                  !dashed(edge) &&
+                  target.kind !== 'error' &&
+                  target.trigger !== text)
+              )
+                return null
+              return (
+                <span
+                  key={edge.id}
+                  className="edge-label"
+                  title={text}
+                  tabIndex={0}
+                  data-active={lineage.has(edge.id)}
+                  style={{ left: x, top: y, maxWidth: width }}
+                >
+                  {text}
+                </span>
+              )
+            })}
             {plot.boxes.map((box) => (
               <div
                 className="slot"
+                data-root={box.rank === 0}
                 data-id={box.id}
                 key={box.id}
                 data-active={active === box.id}
@@ -313,58 +372,6 @@ export function MapView({
           </div>
         )
       )}
-    </div>
-  )
-}
-
-export function Guide({ graph, board, go }: { graph: Hierarchy; board: Board; go: Navigate }) {
-  const report = graph.snapshot.requests.find(
-    (r) => r.state === 'review' && graph.snapshot.boards[r.board_id]?.nodes.some((n) => n.id === r.node_id),
-  )
-  const edit = graph.edits[0]
-  if (report || edit) {
-    const b = report ? graph.snapshot.boards[report.board_id] : edit.board
-    const n = report ? b.nodes.find((n) => n.id === report.node_id)! : edit.node
-    const shared = edit && graph.shared.get(edit.event.id)
-    return (
-      <div className="guide purple">
-        <Zap />
-        <div>
-          <h2>
-            {report
-              ? `${report.claimed_by || 'AI'} 报告修改完成 · ${title(n)}`
-              : `${edit.event.agent} 近期编辑了关联文件`}
-          </h2>
-          <p>
-            {report
-              ? report.result_summary
-              : shared && shared > 1
-                ? `同文件关联 ${shared} 处，暂不能确定具体改动范围`
-                : title(n)}
-          </p>
-        </div>
-        <button
-          className="primary"
-          onClick={() => go(b.board_id, n.id, report ? requestHit(report, n) : undefined)}
-        >
-          顺着框架看影响 <ArrowRight />
-        </button>
-      </div>
-    )
-  }
-  if (graph.isJourney(board)) return null
-  const tour = graph.tour(board)
-  if (!tour) return null
-  return (
-    <div className="guide">
-      <Route size={30} />
-      <div>
-        <h2>试走一条真实路线</h2>
-        <p>{tour.steps.join('　→　')}</p>
-      </div>
-      <button className="primary" onClick={() => go(tour.board.board_id)}>
-        看 {tour.count} 种结果 <ArrowRight />
-      </button>
     </div>
   )
 }

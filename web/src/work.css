@@ -1,0 +1,223 @@
+.harness {
+  display: grid;
+  grid-template-columns: clamp(236px, 22%, 330px) minmax(0, 1fr);
+  gap: clamp(18px, 2vw, 34px);
+  flex: 1;
+  min-height: 0;
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.harness-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+}
+.harness-list h2 {
+  margin-bottom: 14px;
+}
+.harness-list > div,
+.harness-detail,
+.harness-empty {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.harness-list button {
+  width: 100%;
+  padding: 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  text-align: left;
+  border-left: 2px solid transparent;
+  gap: 4px;
+}
+.harness-list button:hover {
+  background: #f0f4fa;
+}
+.harness-list button[aria-pressed='true'] {
+  border-left-color: var(--blue);
+  background: white;
+}
+.harness-list button:focus-visible {
+  outline-offset: -2px;
+}
+.harness-list button strong,
+.harness-list button > span:not(.row) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.harness-list button > span:not(.row) {
+  color: var(--soft);
+  font-size: 14px;
+}
+.harness-list button > .row {
+  justify-content: space-between;
+}
+.harness-detail {
+  padding: 0 6px 24px;
+  min-width: 0;
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+.work-overview {
+  justify-content: space-between;
+  min-height: 98px;
+  padding: 8px 0 16px;
+}
+.work-overview h1 {
+  font-size: 20px;
+  line-height: 28px;
+  margin-block: 6px;
+}
+.overview-main {
+  min-width: 0;
+}
+.overview-main details {
+  font-size: 14px;
+}
+.map-picker {
+  display: grid;
+  gap: 5px;
+  flex: none;
+}
+.harness-delete {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  color: var(--soft);
+}
+.quiet-delete {
+  padding: 5px;
+}
+.quiet-delete:hover {
+  color: var(--red);
+}
+.phase-track {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  background: white;
+  border-block: 1px solid var(--line);
+}
+.phase-track button {
+  padding: 12px 6px;
+  min-height: 56px;
+  gap: 6px;
+  line-height: 20px;
+  color: var(--ink);
+  font-weight: 550;
+  font-size: 14px;
+  border-bottom: 3px solid transparent;
+}
+.phase-track button + button {
+  border-left: 1px solid var(--line);
+}
+.phase-track button:hover {
+  background: #f3f6fb;
+}
+.phase-track button[aria-pressed='true'] {
+  border-bottom-color: var(--blue);
+}
+.phase-track button span {
+  font-size: 12px;
+  line-height: 20px;
+  width: 20px;
+  border-radius: 50%;
+  background: var(--tint);
+  color: var(--tone);
+  flex: none;
+}
+.phase-track b,
+.phase-track button[data-tone='error'] {
+  color: var(--tone);
+}
+.phase-note {
+  margin: 14px 0;
+  justify-content: space-between;
+  font-size: 14px;
+}
+.phase-note small {
+  white-space: nowrap;
+}
+.work-module {
+  padding: 14px 10px;
+  border-block-start: 1px solid var(--line);
+  gap: 14px;
+}
+.work-module > svg {
+  color: var(--soft);
+}
+.work-module > strong {
+  font-size: 16px;
+}
+.work-module > .row {
+  margin-left: auto;
+  gap: 6px;
+  flex: none;
+}
+.work-details,
+.all-modules {
+  border-top: 1px solid var(--line);
+}
+.work-details > summary,
+.all-modules > summary {
+  padding: 13px 6px;
+  font-size: 14px;
+}
+.span-card {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 14px;
+  padding: 16px 0;
+  border-top: 1px solid var(--line);
+}
+.span-card[data-compact='true'] {
+  gap: 6px;
+  padding: 10px 0;
+  font-size: 13px;
+}
+.span-card > .row:empty {
+  display: none;
+}
+.span-card pre,
+.harness-snippet pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #eef3f8;
+  padding: 10px 12px;
+  border-radius: 6px;
+}
+.span-io small {
+  display: block;
+  margin: 6px 0;
+}
+.reason {
+  border-left: 2px solid #d6af57;
+  padding-left: 9px;
+}
+.harness-empty {
+  width: min(720px, 100%);
+  margin: auto;
+  text-align: center;
+  padding: 32px 0;
+}
+.harness-empty-icon {
+  color: var(--blue);
+}
+.harness-empty-head {
+  margin: 20px auto;
+}
+.harness-empty-head p {
+  margin-top: 8px;
+}
+.harness-empty .work-details {
+  text-align: left;
+}
+.harness-snippet-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 12px auto;
+}

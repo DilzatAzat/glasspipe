@@ -1,55 +1,14 @@
-import { useEffect, useState } from 'react'
-import {
-  Activity,
-  ArrowRight,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  CodeXml,
-  Coins,
-  GitBranch,
-  MapPin,
-  Boxes,
-  Route,
-  Layers,
-  Trash2,
-} from 'lucide-react'
-import { CodePreview, CopyButton } from './CodePreview'
-import { title as nodeTitle } from './model'
-import type { MacroPhase, PipelineBoard, RunSpan, SnapshotPayload } from './pipeline'
-import {
-  RUN_STATUS_LABELS,
-  SPAN_STATUS_LABELS,
-  TOOL_KIND_LABELS,
-  formatDuration,
-  formatRelativeTime,
-  isSpanLinked,
-  activityLabel,
-  focusPhase,
-  linked,
-  moduleKey,
-  phaseStatus,
-  type WorkRun,
-  runDurationMs,
-  sortSpans,
-} from './runs'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { Activity } from 'lucide-react'
 import { api, type BoardActions } from './useBoards'
-
-interface Props {
-  snapshot: SnapshotPayload
-  actions: BoardActions
-  selectedRunId?: string
-  onSelectRun: (runId: string) => void
-  runs: WorkRun[]
-  onHighlightRun: (
-    run: WorkRun,
-    boardId: string,
-    nodeId?: string,
-    intervene?: boolean,
-    phaseId?: string,
-  ) => void
-}
-
+import { CopyButton } from './CodePreview'
+import { SpanFacts, SpanActions } from './SpanFacts'
+import { WorkSummary, RunStatus, RunTime } from './WorkSummary'
+import { PhaseTrack } from './PhaseTrack'
+import { ModuleList } from './ModuleList'
+import { presentRun, resolvePhase, sortSpans, type WorkRun, type PhaseChoice } from './runs'
+import type { SnapshotPayload } from './pipeline'
+import type { Highlight } from './workContext'
 function HarnessEmpty({ snapshot }: { snapshot: SnapshotPayload }) {
   const agents = snapshot.live_activity?.active_agents ?? []
   const httpSnippet = [
@@ -103,436 +62,186 @@ function HarnessEmpty({ snapshot }: { snapshot: SnapshotPayload }) {
   )
 }
 
-function SpanCard({
-  span,
-  boards,
-  isDemo,
-  projectRequest,
-  onLocate,
-}: {
-  span: RunSpan
-  boards: Record<string, PipelineBoard>
-  isDemo: boolean
-  projectRequest: BoardActions['projectRequest']
-  onLocate: (boardId: string, nodeId: string) => void
-}) {
-  const [ioOpen, setIoOpen] = useState(span.status === 'error')
-  const [ioTouched, setIoTouched] = useState(false)
-  const [codeOpen, setCodeOpen] = useState(false)
-  const [selectedFile, setSelectedFile] = useState('')
-  const [line, setLine] = useState<number>()
-
-  useEffect(() => {
-    if (span.status === 'error' && !ioTouched) setIoOpen(true)
-  }, [span.status, ioTouched])
-
-  const linked = isSpanLinked(boards, span)
-  const linkedBoard = linked && span.board_id ? boards[span.board_id] : undefined
-  const linkedNode = linkedBoard?.nodes.find((n) => n.id === span.node_id)
-  const files = !isDemo && span.files?.length ? span.files : []
-  const activeFile = files.includes(selectedFile) ? selectedFile : files[0]
-  const hasIo = !!(span.input_summary || span.output_summary)
-  const duration = formatDuration(span.duration_ms)
-  const kindLabel = TOOL_KIND_LABELS[span.tool_kind] ?? TOOL_KIND_LABELS.other
-  const statusLabel = SPAN_STATUS_LABELS[span.status] ?? span.status
-
+export interface WorkMemory {
+  runId?: string
+  phases: Map<string, PhaseChoice>
+  positions: Map<string, number>
+  listTop?: number
+  origin?: { key: string; action: string }
+  details?: string
+  all?: string
+}
+interface Props {
+  runs: WorkRun[]
+  snapshot: SnapshotPayload
+  actions: BoardActions
+  work: WorkMemory
+  highlight: Highlight
+}
+export function HarnessView({ runs, snapshot, actions, work, highlight }: Props) {
+  const [id, select] = useState(work.runId ?? runs[0]?.id)
+  const run = runs.find((r) => r.id === id) ?? runs[0]
+  const [removed, notify] = useState(false)
+  useLayoutEffect(() => {
+    if (id && id !== run?.id) {
+      notify(true)
+      work.phases.delete(id)
+      work.positions.delete(id)
+      select(run?.id)
+    }
+    work.runId = run?.id
+  }, [run?.id, id, work])
+  const list = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (list.current) list.current.scrollTop = work.listTop ?? 0
+  }, [work])
+  if (!run) return <HarnessEmpty snapshot={snapshot} />
   return (
-    <li className={`span-item status-${span.status}`}>
-      <div className="span-rail" aria-hidden="true">
-        <span className={`span-seq status-${span.status}`}>#{span.seq}</span>
-      </div>
-      <article className={`span-card status-${span.status}`}>
-        <div className="span-head">
-          <div className="span-head-left">
-            <span className={`tool-pill tool-${span.tool_kind}`}>{kindLabel}</span>
-            <code className="tool-name" title={span.tool_name}>
-              {span.tool_name}
-            </code>
-            {span.stage && <span className="span-stage">{span.stage}</span>}
-          </div>
-          <div className="span-head-right">
-            {duration && (
-              <span className="span-metric" title="耗时">
-                <Clock size={13} />
-                {duration}
-              </span>
-            )}
-            {span.cost_label && (
-              <span className="span-metric" title="成本">
-                <Coins size={13} />
-                {span.cost_label}
-              </span>
-            )}
-            <span className={`status-pill status-${span.status}`}>
-              {span.status === 'running' && <span className="run-dot running" aria-hidden="true" />}
-              {statusLabel}
-            </span>
-          </div>
-        </div>
-
-        <h3 className="span-title">{span.title}</h3>
-
-        {span.decision_reason && (
-          <div className="span-decision">
-            <GitBranch size={14} aria-hidden="true" />
-            <span>
-              <strong>分支判断：</strong>
-              {span.decision_reason}
-            </span>
-          </div>
-        )}
-
-        {hasIo && (
-          <div className="span-io">
+    <div className="harness">
+      <aside className="harness-list">
+        <h2>
+          工作记录 <small>{runs.length}</small>
+        </h2>
+        <div
+          ref={list}
+          onScroll={(e) => {
+            work.listTop = e.currentTarget.scrollTop
+          }}
+        >
+          {runs.map((r) => (
             <button
-              type="button"
-              className="span-io-toggle"
-              aria-expanded={ioOpen}
+              key={r.id}
+              aria-pressed={r === run}
               onClick={() => {
-                setIoTouched(true)
-                setIoOpen((open) => !open)
+                work.runId = r.id
+                notify(false)
+                select(r.id)
               }}
             >
-              {ioOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              {ioOpen ? '收起输入 / 输出' : '查看输入 / 输出'}
-            </button>
-            {ioOpen && (
-              <div className="span-io-body">
-                {span.input_summary && (
-                  <div className="span-io-block">
-                    <span className="span-io-label">输入</span>
-                    <pre>{span.input_summary}</pre>
-                  </div>
-                )}
-                {span.output_summary && (
-                  <div className="span-io-block">
-                    <span className="span-io-label">输出</span>
-                    <pre>{span.output_summary}</pre>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-
-        {(linked || files.length > 0) && (
-          <div className="span-actions">
-            {linked && span.board_id && span.node_id && (
-              <button
-                type="button"
-                className="span-action-link"
-                title={linkedNode ? `定位到 ${linkedBoard?.title} › ${nodeTitle(linkedNode)}` : '在图上定位'}
-                onClick={() => onLocate(span.board_id!, span.node_id!)}
-              >
-                <MapPin size={14} />
-                在图上定位
-                {linkedNode && <small>· {nodeTitle(linkedNode)}</small>}
-                <ArrowRight size={13} />
-              </button>
-            )}
-            {files.length > 0 && (
-              <button
-                type="button"
-                className="span-action-code"
-                aria-expanded={codeOpen}
-                onClick={() => setCodeOpen((open) => !open)}
-              >
-                <CodeXml size={14} />
-                {codeOpen ? '收起源码' : '看源码'}
-                {!codeOpen && <ChevronRight size={14} />}
-              </button>
-            )}
-          </div>
-        )}
-
-        {codeOpen && activeFile && (
-          <div className="span-code">
-            {files.length > 1 && (
-              <select
-                aria-label="选择步骤关联文件"
-                value={activeFile}
-                onChange={(e) => {
-                  setSelectedFile(e.target.value)
-                  setLine(undefined)
-                }}
-              >
-                {files.map((filePath) => (
-                  <option key={filePath} value={filePath}>
-                    {filePath}
-                  </option>
-                ))}
-              </select>
-            )}
-            <CodePreview
-              key={`${activeFile}:${line ?? ''}`}
-              target={{ path: activeFile }}
-              explicitLine={line}
-              onLine={setLine}
-              projectRequest={projectRequest}
-            />
-          </div>
-        )}
-      </article>
-    </li>
-  )
-}
-
-function Status({ run }: { run: WorkRun }) {
-  return (
-    <span className={`status-pill status-${run.status}`}>
-      <span className={`run-dot ${run.status}`} />
-      {RUN_STATUS_LABELS[run.status]}
-    </span>
-  )
-}
-
-function DeleteRun({ run, actions }: { run: WorkRun; actions: BoardActions }) {
-  const [confirm, setConfirm] = useState(false),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState('')
-  async function remove() {
-    setBusy(true)
-    try {
-      await actions.deleteRun(run.id)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '删除失败，请重试')
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <div className="harness-delete">
-      {error && (
-        <span className="danger" role="alert">
-          {error}
-        </span>
-      )}
-      {confirm ? (
-        <>
-          <button className="btn danger-btn" disabled={busy} onClick={remove}>
-            确认删除
-          </button>
-          <button className="btn" disabled={busy} onClick={() => setConfirm(false)}>
-            取消
-          </button>
-        </>
-      ) : (
-        <button
-          title="删除工作记录"
-          aria-label="删除工作记录"
-          className="quiet-delete"
-          onClick={() => setConfirm(true)}
-        >
-          <Trash2 size={15} />
-        </button>
-      )}
-    </div>
-  )
-}
-
-function PhaseStep({ phase, active, select }: { phase: MacroPhase; active: boolean; select: () => void }) {
-  return (
-    <button className="phase-step" aria-pressed={active} onClick={select}>
-      <span className="phase-top">
-        <span className={`phase-number status-${phase.status}`}>{phase.seq}</span>
-        <span className={`phase-status status-${phase.status}`}>
-          <span className={`run-dot ${phase.status}`} />
-          {phaseStatus[phase.status]}
-        </span>
-      </span>
-      <strong>{phase.title}</strong>
-      <span className="phase-summary" title={phase.summary}>
-        {phase.summary}
-      </span>
-      <span className="phase-chips">
-        {phase.modules.slice(0, 2).map((m) => (
-          <span key={moduleKey(m)} title={m.title}>
-            {m.title}
-          </span>
-        ))}
-        {phase.modules.length > 2 && <small>+{phase.modules.length - 2}</small>}
-      </span>
-    </button>
-  )
-}
-
-type DetailProps = Pick<Props, 'snapshot' | 'actions' | 'onHighlightRun'> & { run: WorkRun }
-function PhaseDetail({ run, phase, snapshot, actions, onHighlightRun }: DetailProps & { phase: MacroPhase }) {
-  const [open, setOpen] = useState(false)
-  const spanIds = new Set(phase.span_ids)
-  const spans = sortSpans(run.spans.filter((s) => spanIds.has(s.id)))
-  return (
-    <section className="phase-detail">
-      <div className="work-section-title">
-        <h2>涉及模块</h2>
-        <span>从这里干涉当前工作</span>
-      </div>
-      <div className="work-modules">
-        {phase.modules.map((m) => {
-          const valid = linked(snapshot.boards, m),
-            journey = m.dimension === 'journey'
-          const Icon = journey ? Route : Boxes
-          return (
-            <article key={moduleKey(m)} className="work-module">
-              <div className="module-id">
-                <span className={`module-icon ${m.dimension}`}>
-                  <Icon size={21} />
-                </span>
-                <div>
-                  <h3>{m.title}</h3>
-                  <small>{journey ? '用户全流程' : '系统架构'}</small>
-                </div>
-              </div>
-              <div className="module-progress">
-                <span data-activity={m.activity}>{activityLabel(m, phase)}</span> · 触发 {m.span_count} 次
-              </div>
-              <div className="module-actions">
-                {valid ? (
-                  <>
-                    {!snapshot.is_demo && (
-                      <button
-                        className="primary"
-                        onClick={() => onHighlightRun(run, m.board_id, m.node_id, true, phase.id)}
-                      >
-                        干涉此模块 <ArrowRight size={15} />
-                      </button>
-                    )}
-                    <button
-                      className="btn"
-                      onClick={() => onHighlightRun(run, m.board_id, m.node_id, false, phase.id)}
-                    >
-                      <MapPin size={15} />
-                      看位置
-                    </button>
-                    {snapshot.is_demo && <small>示例只读</small>}
-                  </>
-                ) : (
-                  <small>该模块已不在当前地图中</small>
-                )}
-              </div>
-            </article>
-          )
-        })}
-      </div>
-      {!phase.modules.length && <p className="work-placeholder">这个阶段还没有关联到地图上的模块。</p>}
-      <details className="work-details" onToggle={(e) => setOpen(e.currentTarget.open)}>
-        <summary>查看底层执行明细（{spans.length} 条工具调用，仅排障时展开）</summary>
-        {open && (
-          <ol className="glass-timeline">
-            {spans.map((span) => (
-              <SpanCard
-                key={span.id}
-                span={span}
-                boards={snapshot.boards}
-                isDemo={snapshot.is_demo}
-                projectRequest={actions.projectRequest}
-                onLocate={(board, node) => onHighlightRun(run, board, node, false, phase.id)}
-              />
-            ))}
-          </ol>
-        )}
-      </details>
-    </section>
-  )
-}
-function WorkDetail(props: DetailProps) {
-  const { run, snapshot, actions, onHighlightRun } = props
-  const [selected, select] = useState<string>()
-  const phase = run.phases.find((p) => p.id === selected) ?? focusPhase(run.phases)
-  const duration = formatDuration(runDurationMs(run))
-  const targets = run.touched_modules.filter((m) => linked(snapshot.boards, m))
-  const counts = new Map<string, number>()
-  for (const m of targets) counts.set(m.board_id, (counts.get(m.board_id) ?? 0) + 1)
-  const primary = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0]
-  return (
-    <section className="harness-detail" aria-label="工作概览">
-      <div className="work-overview">
-        <div className="overview-main">
-          <div className="work-owner">
-            <strong>{run.harness}</strong>
-            <Status run={run} />
-            {!snapshot.is_demo && run.source !== 'session' && <DeleteRun run={run} actions={actions} />}
-          </div>
-          <h1>{run.macro_summary}</h1>
-          <div className="work-metrics">
-            <span>
-              <Layers size={15} />
-              {run.touched_modules.length} 个模块
-            </span>
-            {duration && (
-              <span>
-                <Clock size={15} />
-                耗时 {duration}
+              <span className="row">
+                <strong>{r.harness}</strong>
+                <RunStatus run={r} actions={actions} />
               </span>
-            )}
-            {run.total_cost_label && (
-              <span>
-                <Coins size={15} />
-                成本 {run.total_cost_label}
-              </span>
-            )}
-          </div>
-        </div>
-        {primary && (
-          <button className="primary" onClick={() => onHighlightRun(run, primary)}>
-            在地图上查看全部影响模块 <ArrowRight size={16} />
-          </button>
-        )}
-      </div>
-      {!!run.phases.length && phase ? (
-        <>
-          <div className="work-section-title">
-            <h2>工作阶段</h2>
-            <span>选择阶段查看相关模块</span>
-          </div>
-          <div className="phase-track" data-count={run.phases.length}>
-            {run.phases.map((p) => (
-              <PhaseStep key={p.id} phase={p} active={p.id === phase.id} select={() => select(p.id)} />
-            ))}
-          </div>
-          <PhaseDetail key={phase.id} {...props} phase={phase} />
-        </>
-      ) : (
-        <p className="work-placeholder">
-          {run.status === 'running' ? '工作已开始，等待第一个阶段…' : '这份工作没有记录阶段。'}
-        </p>
-      )}
-    </section>
-  )
-}
-
-export function HarnessView({ snapshot, actions, runs, selectedRunId, onSelectRun, onHighlightRun }: Props) {
-  const active = runs.find((r) => r.id === selectedRunId) ?? runs[0]
-  if (!active) return <HarnessEmpty snapshot={snapshot} />
-  return (
-    <div className="harness-shell">
-      <aside className="harness-list" aria-label="工作记录">
-        <div className="harness-list-head">
-          <h2>工作记录</h2>
-          <span className="harness-count">{runs.length}</span>
-        </div>
-        <div className="harness-list-items">
-          {runs.map((run) => (
-            <button
-              key={run.id}
-              className="run-item"
-              aria-pressed={active === run}
-              onClick={() => onSelectRun(run.id)}
-            >
-              <span className="run-item-top">
-                <strong>{run.harness}</strong>
-                <Status run={run} />
-              </span>
-              <span className="run-item-title">{run.macro_summary}</span>
-              <span className="run-item-meta">
-                <span>{run.touched_modules.length} 个模块</span>
-                <span className="run-item-time">{formatRelativeTime(run.updated_at || run.started_at)}</span>
-              </span>
+              <span>{presentRun(r).label}</span>
+              <RunTime run={r} relative />
             </button>
           ))}
         </div>
       </aside>
-      <WorkDetail key={active.id} run={active} {...{ snapshot, actions, onHighlightRun }} />
+      <Detail key={run.id} {...{ run, snapshot, actions, work, highlight }} missing={removed} />
     </div>
+  )
+}
+function Detail({
+  run,
+  snapshot,
+  actions,
+  work,
+  highlight,
+  missing,
+}: Omit<Props, 'runs'> & { run: WorkRun; missing: boolean }) {
+  const [choice, select] = useState(work.phases.get(run.id))
+  const chosen = resolvePhase(run, choice),
+    phase = chosen ?? resolvePhase(run)
+  const [adjusted, warn] = useState(false)
+  useLayoutEffect(() => {
+    if (choice && !chosen) {
+      work.phases.delete(run.id)
+      select(undefined)
+      warn(true)
+    }
+  }, [run.id, choice, chosen, work])
+  const root = useRef<HTMLElement>(null)
+  const [details, expand] = useState(work.details === run.id)
+  const [all, show] = useState(work.all === run.id)
+  useLayoutEffect(() => {
+    const el = root.current!
+    el.scrollTop = work.positions.get(run.id) ?? 0
+    if (work.origin) {
+      const origin = work.origin
+      const target = Array.from(el.querySelectorAll<HTMLButtonElement>('[data-action]')).find(
+        (b) =>
+          b.closest<HTMLElement>('[data-module]')?.dataset.module === origin.key &&
+          b.dataset.action === origin.action,
+      )
+      target?.focus({ preventScroll: true })
+      work.origin = undefined
+    }
+  }, [run.id, work])
+  const spans = sortSpans(run.spans).filter((s) => !phase || phase.span_ids.includes(s.id))
+  const empty = !phase?.modules.length
+  const modules = { snapshot, run, highlight, online: actions.connection === 'connected' }
+  return (
+    <section
+      ref={root}
+      className="harness-detail"
+      aria-label="工作概览"
+      onScroll={(e) => work.positions.set(run.id, e.currentTarget.scrollTop)}
+      onClickCapture={(e) => {
+        const button = (e.target as Element).closest('button'),
+          module = button?.closest<HTMLElement>('[data-module]')
+        if (module?.dataset.module && button?.dataset.action)
+          work.origin = { key: module.dataset.module, action: button.dataset.action }
+      }}
+    >
+      {(missing || adjusted) && (
+        <p role="status">{missing ? '工作记录已移除，显示最近工作。' : '阶段已调整，已返回当前阶段。'}</p>
+      )}
+      <WorkSummary {...modules} actions={actions} />
+      {phase ? (
+        <PhaseTrack
+          {...{ run, phase }}
+          choose={(p) => {
+            warn(false)
+            select(p)
+            work.phases.set(run.id, { id: p.id, span_ids: p.span_ids })
+            work.details = work.all = undefined
+            expand(false)
+            show(false)
+          }}
+        />
+      ) : (
+        <p>{run.status === 'running' ? '等待第一个阶段…' : '未记录工作阶段'}</p>
+      )}
+      {!empty && <ModuleList {...modules} phase={phase} />}
+      {run.touched_modules.length > (phase?.modules.length ?? 0) && (
+        <details
+          className="all-modules"
+          open={all}
+          onToggle={(e) => {
+            show(e.currentTarget.open)
+            work.all = e.currentTarget.open ? run.id : undefined
+          }}
+        >
+          <summary>查看本次全部 {run.touched_modules.length} 个模块</summary>
+          {all && <ModuleList {...modules} />}
+        </details>
+      )}
+      <details
+        className="work-details"
+        open={details}
+        onToggle={(e) => {
+          expand(e.currentTarget.open)
+          work.details = e.currentTarget.open ? run.id : undefined
+        }}
+      >
+        <summary>
+          {empty ? '未关联地图模块 · ' : ''}查看 {spans.length} 条执行明细
+        </summary>
+        {details &&
+          spans.map((span) => (
+            <SpanFacts
+              key={span.id}
+              span={span}
+              actions={
+                <SpanActions
+                  {...{ span, snapshot, actions }}
+                  locate={() => highlight(run, span.board_id!, span.node_id!, false, phase)}
+                />
+              }
+            />
+          ))}
+      </details>
+    </section>
   )
 }

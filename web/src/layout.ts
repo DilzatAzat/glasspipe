@@ -1,4 +1,4 @@
-import { effectLabel, journeySubtitle, side, title, topology } from './model'
+import { side, title, topology } from './model'
 import type { PipelineBoard, PipelineEdge } from './pipeline'
 
 export interface Box {
@@ -18,10 +18,31 @@ export interface Wire {
   width: number
 }
 
-// Approximate the 14px subtitle in the system font: Latin glyphs usually take
-// about half the width of CJK glyphs. Leave room for the controls separately.
-function subtitleWidth(text: string) {
-  return Array.from(text).reduce((w, ch) => w + (/^[\x20-\x7e]$/.test(ch) ? 8 : 14), 0)
+const metrics = new Map<string, number>()
+let context: CanvasRenderingContext2D | null
+function measure(text: string, size = 13) {
+  if (typeof document === 'undefined') return text.length * size
+  const key = `${size}:${text}`
+  if (!metrics.has(key)) {
+    context ??= document.createElement('canvas').getContext('2d')
+    if (context)
+      context.font = `${size === 16 ? 600 : 550} ${size}px ${getComputedStyle(document.body).fontFamily}`
+    metrics.set(key, Math.ceil(context?.measureText(text).width ?? text.length * size))
+  }
+  return metrics.get(key)!
+}
+
+// Reduce gaps before card padding. Reserve each extra title line at full font size.
+export function fitRootRows(height: number, rows: number[], guards: number[]) {
+  const remaining = height - 20 - [...rows, ...guards].reduce((s, h) => s + h, 0) - guards.length * 12
+  const guard = remaining >= rows.length * 78 + guards.length * 56 ? 56 : 52
+  const room = remaining - guard * guards.length
+  const gap = Math.min(16, Math.max(8, Math.floor((room - rows.length * 66) / (rows.length - 1))))
+  return {
+    guard,
+    gap,
+    card: Math.max(56, Math.min(72, Math.floor((room - gap * (rows.length - 1)) / rows.length))),
+  }
 }
 
 // Rank the visible DAG only. Leave return paths and long jumps in separate outside lanes.
@@ -99,100 +120,107 @@ export function layout(
   const jumps = edges.filter((e) => rank.get(e.target)! - rank.get(e.source)! !== 1)
   const margin = jumps.some((e) => rank.get(e.target)! <= rank.get(e.source)!) ? 36 : 5
   const top = jumps.length ? jumps.length * 50 + 20 : 0
-  const dense = !tree && available < count * 210 + (count - 1) * 90
-  const gutter = dense ? (count >= 5 ? 82 : 68) : 92
   const flow = journey && tree
-  // Measure each journey column independently. Keep the two-column overview compact,
-  // but let deep paths scroll horizontally instead of squeezing the text or the wires.
-  const preferred: number[] = columns.map(() => (count < 3 ? 258 : 210))
-  if (flow)
-    for (const id of visible) {
-      const n = t.nodes.get(id)!,
-        i = rank.get(id)!
-      const extra =
-        n.child_board_id || t.next(id).length || n.error_cases?.[0]?.code || (n.error_cases?.length ?? 0) > 1
-          ? 52
-          : 0
-      const badge = effectLabel(n)
-      const heading = title(n).length * 16 + (badge ? 28 + badge.length * 12 : 0)
-      const body = Math.max(subtitleWidth(journeySubtitle(n)), heading)
-      const inset = (n.kind === 'page' ? 84 : 68) + extra
-      preferred[i] = Math.max(preferred[i], Math.min(458, inset + body))
-    }
-  const minimum = preferred.reduce((a, w) => a + w, 0) + (count - 1) * 114
-  const width = flow
-    ? Math.max(minimum, Math.min(available - 2 * margin, count * 508))
-    : Math.max(
-        available - 2 * margin,
-        tree ? (count === 3 ? 804 : count * 197 + (count - 1) * 114) : count * 148 + (count - 1) * gutter,
-      )
-  const compact = !flow && tree && count === 3
-  const widths = columns.map((_, i) =>
-    flow
-      ? preferred[i] + Math.min(76, (width - minimum) / count)
-      : compact
-        ? [Math.min(200, width * 0.219), Math.min(196, width * 0.205), Math.min(280, width * 0.28)][i]
-        : Math.min(tree ? 310 : 246, (width - (count - 1) * (tree ? 118 : gutter)) / count),
-  )
-  const gap = (width - widths.reduce((a, x) => a + x, 0)) / Math.max(1, count - 1)
-  const gaps = columns.map((_, i) => (compact ? gap * (i === 0 ? 0.8 : 1.2) : gap))
-  const positions = [count === 1 ? (width - widths[0]) / 2 + margin : margin]
+  const dense = available < count * 280 + (count - 1) * 112
+  const gaps = columns.slice(1).map((_, i) => {
+    const widths = edges
+      .filter((e) => rank.get(e.source) === i && rank.get(e.target) === i + 1 && !guards.has(e.target))
+      .map((e) => measure(e.label || ''))
+    const budget = Math.min(115, Math.max(0, ...widths))
+    // A straight, single wire does not spend a quarter of its slot on a trunk.
+    const straight = columns[i].length === 1 && columns[i + 1].length === 1
+    return Math.max(dense ? 72 : 112, Math.ceil((budget + 22) / (straight ? 1 : 0.76)) + 2)
+  })
+  const inner = available - 2 * margin
+  const laneWidth = gaps.reduce((sum, g) => sum + g, 0)
+  const compact = tree && count === 3 && inner - laneWidth < 750
+  const min = columns.map((_, i) => {
+    if (compact) return (inner - laneWidth < 550 ? [116, 130, 190] : [152, 168, 250])[i]
+    if (!tree) return 146
+    return count === 2 ? (i ? 260 : 194) : 184
+  })
+  const minimum = min.reduce((sum, w) => sum + w, 0)
+  const width = Math.max(minimum + laneWidth, Math.min(inner, count * (tree ? 552 : 460)))
+  const free = width - minimum - laneWidth
+  const weights = columns.map((_, i) => (tree && i === count - 1 ? 1.65 : 1))
+  const total = weights.reduce((sum, w) => sum + w, 0)
+  const widths = min.map((w, i) => w + (free * weights[i]) / total)
+  const positions = [margin]
   for (let i = 1; i < count; i++) positions.push(positions[i - 1] + widths[i - 1] + gaps[i - 1])
   const rows = Math.max(...columns.map((c) => c.length), 1)
-  const branches = columns.some((col) => col.length > 1 && col.some((id) => t.next(id).length))
-  const spacing =
-    tree && branches
-      ? 110
-      : tree
-        ? Math.max(82, Math.min(88, (height - top - 104) / Math.max(rows - 1, 1)))
-        : Math.max(110, Math.min(143, (height - top - 84) / Math.max(rows - 1, 1)))
-  const short = flow && height < 600
-  const cardHeight = (id: string) => {
+  const fan =
+    tree &&
+    count === 2 &&
+    !jumps.length &&
+    columns[0].length === 1 &&
+    rows >= 5 &&
+    edges.length === visible.size - 1
+  const extra = (id: string) => {
     const n = t.nodes.get(id)!
-    if (flow || effectLabel(n)) return title(n).length > 11 ? 92 : short ? 68 : 74
-    return guards.has(id) ? 60 : tree && !t.next(id).length ? 62 : 82
+    const w = widths[rank.get(id)!]
+    const controls =
+      (n.child_board_id || (tree && t.next(id).length) ? 66 : 0) + ((n.error_cases?.length || 0) > 1 ? 40 : 0)
+    const inset = w > 342 ? 72 : w > 232 ? 47 : 39
+    return measure(title(n), 16) > w - controls - inset ? 21 : 0
   }
-  const variable = flow || [...visible].some((id) => effectLabel(t.nodes.get(id)!))
-  const rowGap = branches ? 30 : short ? 15 : 20
+  const fitted = fan ? fitRootRows(height - top, columns[1].map(extra), [...guards].map(extra)) : undefined
+  const cardHeight = (id: string) => {
+    if (fitted && guards.has(id)) return fitted.guard + extra(id)
+    if (fitted && rank.get(id)) return fitted.card + extra(id)
+    if (fitted) return 82 + extra(id)
+    return (tree ? (guards.has(id) ? 56 : flow ? 68 : 64) : 82) + extra(id)
+  }
+  const guardSpace = [...guards].reduce((h, id) => h + cardHeight(id) + 12, 0)
+  const maxHeight = Math.max(0, ...columns.map((col) => col.reduce((h, id) => h + cardHeight(id), 0)))
+  const rowGap =
+    fitted?.gap ??
+    Math.max(
+      tree ? 8 : 24,
+      Math.min(
+        tree ? 24 : 60,
+        Math.floor((height - top - 20 - guardSpace - maxHeight) / Math.max(1, rows - 1)),
+      ),
+    )
   const extents = columns.map((col) => col.reduce((h, id) => h + cardHeight(id) + rowGap, 0) - rowGap)
-  const main = Math.max(
-    variable ? Math.max(...extents) + 32 : 86 + (rows - 1) * spacing,
-    guards.size ? 270 : 0,
-  )
+  const main = Math.max(...extents, 0) + 20
   const boxes = new Map<string, Box>()
   columns.forEach((column, i) => {
     let cursor = top + (main - extents[i]) / 2
-    column.forEach((id, j) => {
+    for (const id of column) {
       const h = cardHeight(id)
-      // A lone side effect reads straight across from the action that caused it.
       const cause = flow && column.length === 1 ? t.parents.get(id) : undefined
       const aligned = cause && side(cause) ? boxes.get(cause.source)?.y : undefined
       boxes.set(id, {
         id,
         x: positions[i],
-        y: aligned ?? (variable ? cursor + h / 2 : top + main / 2 + (j - (column.length - 1) / 2) * spacing),
+        y: aligned ?? cursor + h / 2,
         w: widths[i],
         h,
         rank: i,
         guard: false,
       })
       cursor += h + rowGap
-    })
+    }
   })
   let bottom = top + main
   for (const id of guards) {
     const i = rank.get(id)!,
-      parent = boxes.get(edges.find((e) => e.target === id)!.source)!
-    const h = cardHeight(id)
-    const y = Math.max(
-      top + main - 34,
-      parent.y + 140,
-      ...[...boxes.values()]
-        .filter((p) => p.rank === i || p.rank === i - 1)
-        .map((p) => p.y + Math.max(104, (p.h + h) / 2 + rowGap)),
-    )
-    boxes.set(id, { id, x: positions[i], y, w: widths[i], h, rank: i, guard: true })
-    bottom = Math.max(bottom, y + h / 2 + 4)
+      parent = boxes.get(edges.find((e) => e.target === id)!.source)!,
+      h = cardHeight(id)
+    // If vertical space runs out, use the idle column under the root instead.
+    const below = parent.y + parent.h / 2 + 56
+    const tuck = fan && guards.size === 1 && bottom + guardSpace > height && below + h <= bottom - 10
+    const y = tuck ? below + h / 2 : bottom + 2 + h / 2
+    boxes.set(id, {
+      id,
+      x: tuck ? parent.x : positions[i],
+      y,
+      w: tuck ? parent.w : widths[i],
+      h,
+      rank: i,
+      guard: true,
+    })
+    bottom = Math.max(bottom, y + h / 2 + 10)
   }
   const wires: Wire[] = edges.map((edge) => {
     const a = boxes.get(edge.source)!,
@@ -233,6 +261,12 @@ export function layout(
         width: Math.abs(into - out),
       }
     }
+    if (z.guard && z.x === a.x) {
+      const mid = a.x + a.w / 2,
+        start = a.y + a.h / 2,
+        finish = z.y - z.h / 2
+      return { edge, d: `M${mid} ${start}V${finish - 2}`, x: mid, y: (start + finish) / 2, width: a.w }
+    }
     if (z.guard && ![...boxes.values()].some((p) => p.rank === a.rank && p.y > y)) {
       const start = a.x + a.w * 0.45
       return {
@@ -251,9 +285,9 @@ export function layout(
     return {
       edge,
       d,
-      x: ((split || dy ? k : x) + end) / 2,
+      x: ((split || dy ? k : x) + end) / 2 - 4,
       y: targetY,
-      width: end - (split || dy ? k : x) - 4,
+      width: end - (split || dy ? k : x) - 14,
     }
   })
   // Derive the highlighted route from *visible* edges; collapsed parents cannot own a merge.

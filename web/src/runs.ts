@@ -55,9 +55,9 @@ const SPAN_PRIORITY: Record<SpanStatus, number> = {
 }
 
 export interface NodeRunOverlay {
-  status: SpanStatus
-  seqs: number[]
-  spans: RunSpan[]
+  status?: SpanStatus
+  count: number
+  retried?: boolean
 }
 
 export function sortRuns(runs: HarnessRun[] = []): HarnessRun[] {
@@ -132,43 +132,38 @@ export function isSpanLinked(boards: Record<string, PipelineBoard>, span: RunSpa
 export function boardRunOverlay(
   board: PipelineBoard | undefined,
   run: HarnessRun | undefined,
+  online = true,
 ): Map<string, NodeRunOverlay> {
   const map = new Map<string, NodeRunOverlay>()
   if (!board || !run) return map
   const nodeIds = new Set(board.nodes.map((n) => n.id))
+  const seen = new Set<string>()
   for (const span of sortSpans(run.spans)) {
     if (span.board_id !== board.board_id || !span.node_id || !nodeIds.has(span.node_id)) continue
+    if (seen.has(span.id)) continue
+    seen.add(span.id)
     const existing = map.get(span.node_id)
-    if (!existing) {
-      map.set(span.node_id, { status: span.status, seqs: [span.seq], spans: [span] })
-    } else {
-      if (!existing.seqs.includes(span.seq)) existing.seqs.push(span.seq)
-      existing.spans.push(span)
-      if (SPAN_PRIORITY[span.status] > SPAN_PRIORITY[existing.status]) {
-        existing.status = span.status
-      }
-    }
+    map.set(span.node_id, {
+      status: span.status === 'running' && (!online || run.status !== 'running') ? undefined : span.status,
+      count: (existing?.count ?? 0) + 1,
+      retried: existing?.retried || span.status === 'retry',
+    })
   }
   for (const mod of run.touched_modules ?? []) {
-    if (mod.board_id !== board.board_id || !nodeIds.has(mod.node_id) || map.has(mod.node_id)) continue
-    const phase = focusPhase(
-      run.phases?.filter((p) => p.modules.some((m) => moduleKey(m) === moduleKey(mod))) ?? [],
-    )
-    map.set(mod.node_id, { status: phase?.status ?? 'ok', seqs: [], spans: [] })
+    if (mod.board_id === board.board_id && nodeIds.has(mod.node_id) && !map.has(mod.node_id))
+      map.set(mod.node_id, { count: 0 })
   }
   return map
 }
 
-export function formatOverlayBadge(overlay: NodeRunOverlay): string {
-  const { seqs, status } = overlay
-  if (!seqs.length) return SPAN_STATUS_LABELS[status]
-  const seqText =
-    seqs.length === 1
-      ? `#${seqs[0]}`
-      : seqs.length === 2
-        ? `#${seqs[0]},#${seqs[1]}`
-        : `#${seqs[0]}–#${seqs[seqs.length - 1]}`
-  return `${seqText} ${SPAN_STATUS_SYMBOLS[status]}`
+export function formatOverlayBadge({ status, count, retried }: NodeRunOverlay) {
+  return [
+    status === 'retry' ? '曾重试' : status ? SPAN_STATUS_LABELS[status] : '涉及',
+    count ? `${count} 次` : '',
+    retried && status !== 'retry' ? '曾重试' : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
 }
 
 export type WorkRun = HarnessRun & Required<Pick<HarnessRun, 'macro_summary' | 'phases' | 'touched_modules'>>
@@ -206,8 +201,8 @@ const activities: Record<ModuleActivity, [string, string]> = {
   error: ['出错', '出错'],
   ok: ['已完成', '已完成'],
 }
-export function activityLabel(m: TouchedModule, phase: MacroPhase) {
-  return activities[m.activity][phase.status === 'running' ? 0 : 1]
+export function activityLabel(m: TouchedModule, phase: MacroPhase, running: boolean) {
+  return activities[m.activity][running && phase.status === 'running' ? 0 : 1]
 }
 export function focusPhase(phases: MacroPhase[]) {
   const latest = [...phases].reverse()
@@ -294,34 +289,6 @@ function legacyPhases(run: HarnessRun, boards: Boards): MacroPhase[] {
     }
   })
 }
-function describe(phase: MacroPhase) {
-  const names = phase.modules
-    .slice(0, 2)
-    .map((m) => `「${m.title}」`)
-    .join('、')
-  const subject = names + (phase.modules.length > 2 ? `等 ${phase.modules.length} 个模块` : '')
-  const verb = {
-    explore: '调研',
-    implement: '改造',
-    verify: '验证',
-    review: '复核',
-    execute: '处理',
-    other: '处理',
-  }[phase.kind]
-  const task = subject ? verb + subject : phase.title
-  switch (phase.status) {
-    case 'running':
-      return `正在${task}`
-    case 'error':
-      return `${task}时遇到问题`
-    case 'retry':
-      return `重试：${task}`
-    case 'skipped':
-      return `已跳过：${task}`
-    default:
-      return `已完成${task}`
-  }
-}
 export function macroRun(run: HarnessRun, boards: Boards): WorkRun {
   function resolveModule(m: TouchedModule): TouchedModule {
     const node = boards[m.board_id]?.nodes.find((n) => n.id === m.node_id)
@@ -334,10 +301,11 @@ export function macroRun(run: HarnessRun, boards: Boards): WorkRun {
   ).map((p) => {
     const phase = {
       ...p,
-      modules: p.modules.map(resolveModule),
-      title: p.title?.trim() || phaseTitle[p.kind],
+      modules: [...new Map(p.modules.map((m) => [moduleKey(m), resolveModule(m)])).values()],
+      detail: prose(p.detail),
+      title: prose(p.title) || phaseTitle[p.kind],
     }
-    return { ...phase, summary: p.summary?.trim() || describe(phase) }
+    return { ...phase, summary: prose(p.summary) }
   })
   const modules = new Map<string, TouchedModule>()
   for (const p of phases)
@@ -346,12 +314,7 @@ export function macroRun(run: HarnessRun, boards: Boards): WorkRun {
       modules.set(key, { ...m, span_count: m.span_count + (modules.get(key)?.span_count ?? 0) })
     }
   for (const m of run.touched_modules ?? []) modules.set(moduleKey(m), resolveModule(m))
-  const current = focusPhase(phases)
-  const summary =
-    run.macro_summary?.trim() ||
-    (run.source !== 'session' ? run.title?.trim() : '') ||
-    current?.summary ||
-    (run.status === 'running' ? '正在准备工作' : '未记录工作阶段')
+  const summary = prose(run.macro_summary)
   return {
     ...run,
     harness: run.harness?.trim() || '本机助手',
@@ -363,4 +326,58 @@ export function macroRun(run: HarnessRun, boards: Boards): WorkRun {
 }
 export function linked(boards: Boards, m: TouchedModule) {
   return !!boards[m.board_id]?.nodes.some((n) => n.id === m.node_id)
+}
+
+// The result is derived from evidence, never the source command or a concatenated timeline.
+export function presentRun(run: WorkRun) {
+  const n = run.touched_modules.length
+  const affected = n ? `涉及 ${n} 个模块` : '未匹配到地图模块'
+  const failed = run.phases.filter((p) => p.status === 'error').at(-1)
+  const phase = run.status === 'error' ? failed : focusPhase(run.phases)
+  const object = phase?.modules.find((m) => m.activity === 'error') ?? phase?.modules[0]
+  const subject =
+    object && `${object.title}${phase!.modules.length > 1 ? `等 ${phase!.modules.length} 个模块` : ''}`
+  const skipped = run.phases.filter((p) => p.status === 'skipped').length
+  const completed = run.phases.filter(
+    (p) => p.status === 'ok' || (run.status === 'ok' && p.status === 'retry'),
+  ).length
+  const outcome =
+    run.status === 'error'
+      ? `${failed?.title || '工作'}出错`
+      : run.status === 'cancelled'
+        ? '工作已取消'
+        : run.status === 'running'
+          ? phase?.status === 'running'
+            ? `正在${phase.title}`
+            : '工作进行中'
+          : completed
+            ? `已完成 ${completed} 个阶段`
+            : '工作已结束'
+  const result =
+    run.status === 'running' || run.status === 'error'
+      ? `${outcome} · ${subject || affected}`
+      : `${outcome}，${affected}`
+  const notes = [
+    skipped && `跳过 ${skipped} 个阶段`,
+    run.spans.some((s) => s.status === 'retry') && '曾重试',
+    failed && run.status !== 'error' && '有阶段出错',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  return {
+    result,
+    notes,
+    label: run.status === 'error' ? subject || outcome : run.touched_modules[0]?.title || affected,
+  }
+}
+
+export type PhaseChoice = Pick<MacroPhase, 'id' | 'span_ids'>
+export function resolvePhase(run: WorkRun, choice?: PhaseChoice) {
+  if (!choice) return focusPhase(run.phases)
+  if (!choice.span_ids.length) return run.phases.find((p) => p.id === choice.id && !p.span_ids.length)
+  const ids = new Set(choice.span_ids)
+  return run.phases
+    .map((p) => ({ p, score: p.span_ids.filter((id) => ids.has(id)).length }))
+    .filter((x) => x.score)
+    .sort((a, b) => b.score - a.score)[0]?.p
 }

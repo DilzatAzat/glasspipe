@@ -10,7 +10,7 @@ import type {
 
 export type Hierarchy = ReturnType<typeof hierarchy>
 export type Navigate = (boardId: string, nodeId?: string, hit?: SearchHit) => void
-export type Signal = '近期编辑' | '待确认' | '处理中'
+type Signal = '待确认' | '处理中'
 export function latestEdit(events?: LiveAgentEvent[]) {
   return events?.find(
     (e) => e.is_live && ['edit', 'write'].includes(e.action) && Date.now() - Date.parse(e.timestamp) < 90000,
@@ -21,22 +21,26 @@ export function requestHit(request: AiRequest, node: PipelineNode): SearchHit {
   const message = request.target_message || (index != null && node.error_cases?.[index]?.message)
   // Never fuzzy-match a removed message to a sibling when opening a review.
   if (!message || node.error_cases?.filter((c) => c.message === message).length !== 1)
-    return { kind: 'node', matched_field: 'request', snippet: request.id, request_id: request.id }
+    return {
+      kind: 'node',
+      matched_field: 'request',
+      snippet: request.id,
+      request_revision: request.revision,
+      request_id: request.id,
+    }
   return {
     kind: 'error_case',
     matched_field: 'error_case',
+    request_revision: request.revision,
     request_id: request.id,
     snippet: message,
     anchor: { path: request.anchors?.[0]?.path || '', text: message },
   }
 }
-export function hierarchy(snapshot: SnapshotPayload) {
-  const { boards, requests, live_activity } = snapshot
+export function relations(boards: SnapshotPayload['boards']) {
   const all = Object.values(boards)
   const parents = new Map<PipelineBoard, PipelineBoard>()
   const children = new Map<PipelineNode, PipelineBoard>()
-  const signals = new Map<PipelineNode | PipelineBoard, Set<Signal>>()
-  const upstream = new Map<PipelineBoard, PipelineNode[]>()
   for (const b of all) {
     const parent = b.parent_board_id && boards[b.parent_board_id]
     if (parent && parent !== b) {
@@ -53,7 +57,6 @@ export function hierarchy(snapshot: SnapshotPayload) {
       if (child && child !== b) {
         children.set(n, child)
         if (!parents.has(child)) parents.set(child, b)
-        upstream.set(child, [...(upstream.get(child) ?? []), n])
       }
     }
   }
@@ -81,34 +84,19 @@ export function hierarchy(snapshot: SnapshotPayload) {
   const archRoot =
     other.find((b) => b.board_id === 'live') ?? other.find((b) => b.dimension === 'architecture') ?? other[0]
   const home = journeyRoot ?? archRoot
-  const owner = new Map<PipelineNode, PipelineBoard>()
-  for (const b of all) for (const n of b.nodes) owner.set(n, b)
-  function mark(item: PipelineNode | PipelineBoard, signal: Signal) {
-    const set = signals.get(item) ?? new Set<Signal>()
-    if (set.has(signal)) return
-    set.add(signal)
-    signals.set(item, set)
-    if ('board_id' in item) upstream.get(item)?.forEach((n) => mark(n, signal))
-    else mark(owner.get(item)!, signal)
-  }
-  const edits: { board: PipelineBoard; node: PipelineNode; event: LiveAgentEvent }[] = []
-  const shared = new Map<string, number>()
-  for (const b of all)
-    for (const n of b.nodes) {
-      const event = latestEdit(live_activity?.node_matches?.[`${b.board_id}:${n.id}`]?.live_events)
-      if (event) {
-        edits.push({ board: b, node: n, event })
-        shared.set(event.id, (shared.get(event.id) || 0) + 1)
-      }
-      for (const r of requests)
-        if (r.board_id === b.board_id && r.node_id === n.id) {
-          if (r.state === 'review') mark(n, '待确认')
-          if (r.state === 'claimed') mark(n, '处理中')
+  // A board can be reached from both dimensions. Prefer a real path from the
+  // requested root, falling back to the canonical parent chain for old maps.
+  function trail(b?: PipelineBoard, preferred?: PipelineBoard) {
+    if (b && preferred) {
+      const paths = new Map([[preferred, [preferred]]])
+      for (const [item, path] of paths) {
+        if (item === b) return path
+        for (const node of item.nodes) {
+          const child = children.get(node)
+          if (child && !paths.has(child)) paths.set(child, [...path, child])
         }
+      }
     }
-  edits.sort((a, b) => Date.parse(b.event.timestamp) - Date.parse(a.event.timestamp))
-  for (const { event, node, board } of edits) mark(shared.get(event.id)! > 1 ? board : node, '近期编辑')
-  function trail(b?: PipelineBoard) {
     const path: PipelineBoard[] = []
     while (b && !path.includes(b)) {
       path.unshift(b)
@@ -120,7 +108,41 @@ export function hierarchy(snapshot: SnapshotPayload) {
   function ownerOf(b: PipelineBoard, child: PipelineBoard) {
     return b.nodes.find((n) => children.get(n) === child)
   }
-  // Only recommend a chain of reachable, actually linked steps, never siblings in array order.
+  return { roots, journeyRoot, archRoot, home, isJourney, children, trail, ownerOf, all }
+}
+export function hierarchy(snapshot: SnapshotPayload, graph: ReturnType<typeof relations>, now: number) {
+  const { all, trail, ownerOf } = graph
+  // A shared child can have several unrelated parents. Mark the actual
+  // request target only; the inbox owns the single project-wide count.
+  const signals = new Map<string, Signal>()
+  for (const request of snapshot.requests) {
+    const key = `${request.board_id}:${request.node_id}`
+    if (request.state === 'review') signals.set(key, '待确认')
+    if (request.state === 'claimed' && !signals.has(key)) signals.set(key, '处理中')
+  }
+  const matches = new Map<
+    string,
+    { event: LiveAgentEvent; nodes: { board: PipelineBoard; node: PipelineNode }[] }
+  >()
+  for (const board of all)
+    for (const node of board.nodes) {
+      const key = `${board.board_id}:${node.id}`
+      for (const event of snapshot.live_activity?.node_matches?.[key]?.live_events ?? []) {
+        if (
+          !event.is_live ||
+          !['edit', 'write'].includes(event.action) ||
+          !(Date.parse(event.timestamp) + 90000 > now)
+        )
+          continue
+        if (!matches.has(event.id)) matches.set(event.id, { event, nodes: [] })
+        const nodes = matches.get(event.id)!.nodes
+        if (!nodes.some((m) => m.node === node)) nodes.push({ board, node })
+      }
+    }
+  const edits = [...matches.values()].sort(
+    (a, b) => Date.parse(b.event.timestamp) - Date.parse(a.event.timestamp),
+  )
+  // Only recommend a chain of reachable, actually linked steps.
   function tour(root: PipelineBoard) {
     const options = []
     for (const b of all) {
@@ -163,19 +185,5 @@ export function hierarchy(snapshot: SnapshotPayload) {
     }
     return options.sort((a, b) => b.results - a.results || b.count - a.count)[0]
   }
-  return {
-    roots,
-    journeyRoot,
-    archRoot,
-    home,
-    isJourney,
-    children,
-    trail,
-    signals,
-    snapshot,
-    edits,
-    shared,
-    ownerOf,
-    tour,
-  }
+  return { ...graph, snapshot, signals, edits, tour }
 }

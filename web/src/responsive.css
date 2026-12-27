@@ -1,0 +1,266 @@
+@container (max-width:980px) {
+  .phase-track:is([data-count='6'], [data-count='5']) {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .phase-track:is([data-count='6'], [data-count='5']) button:nth-child(4) {
+    border-left: 0;
+  }
+  .context > .btn {
+    max-width: 16ch;
+  }
+  .replay select {
+    max-width: 98px;
+  }
+  .dimensions button {
+    padding-inline: 9px;
+  }
+  .crumbs button:not(:first-child) {
+    display: none;
+  }
+  .crumbs select {
+    display: block;
+  }
+}
+@container (max-width:760px) {
+  .dimensions button {
+    font-size: 13px;
+    padding-inline: 7px;
+  }
+  .dimensions svg {
+    display: none;
+  }
+  .context {
+    gap: 4px;
+  }
+  .context > .btn {
+    padding: 4px 6px;
+    max-width: 13ch;
+  }
+  .context > .btn:last-of-type {
+    max-width: 12ch;
+  }
+  .context select {
+    max-width: 65px;
+  }
+  .replay > .btn {
+    max-width: none;
+  }
+  .work-module {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .work-overview {
+    flex-wrap: wrap;
+  }
+  .map-picker {
+    display: flex;
+  }
+  .phase-track {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .phase-track button {
+    font-size: 13px;
+    gap: 4px;
+  }
+}
+@container (max-width:620px) {
+  .context .btn {
+    padding-inline: 4px;
+  }
+  .context > .btn:first-child {
+    max-width: 12ch;
+  }
+  .replay > .btn:first-child {
+    max-width: none;
+  }
+  .replay .btn svg {
+    display: none;
+  }
+  .dimensions button {
+    padding-inline: 5px;
+  }
+  .tour {
+    display: none;
+  }
+  .map-title h1 {
+    font-size: 20px;
+  }
+  .list-row {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .harness {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .harness-list {
+    flex: none;
+    border: none;
+  }
+  .harness-list > div {
+    display: flex;
+  }
+  .harness-list button {
+    width: 220px;
+    flex: none;
+  }
+  .harness-list h2 {
+    margin-bottom: 6px;
+  }
+  .work-module > .row {
+    margin: 0;
+  }
+  .phase-track:is([data-count='6'], [data-count='5']) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .map-picker {
+    flex-wrap: wrap;
+  }
+  .options {
+    grid-template-columns: 1fr;
+  }
+  .welcome {
+    padding: 16px;
+  }
+}
+@container (max-width:540px) {
+  .map-nav {
+    height: 76px;
+    align-items: flex-start;
+    flex-direction: column;
+    justify-content: start;
+    gap: 6px;
+  }
+  .context {
+    max-width: 100%;
+  }
+  .context .popover {
+    left: 0;
+    max-width: 90vw;
+  }
+  .crumbs select {
+    width: 80px;
+  }
+  .map-title h1 {
+    font-size: 18px;
+  }
+  .dimensions {
+    width: 100%;
+  }
+  .dimensions button {
+    flex: 1;
+  }
+  .drawer-head,
+  .drawer-actions,
+  .drawer-body {
+    padding: 14px 16px;
+  }
+}
+@media (max-width: 1120px) {
+  .left,
+  .right {
+    gap: 10px;
+  }
+  .right > button:last-child,
+  .project {
+    margin-left: 5px;
+  }
+  .right > button:last-child:before,
+  .project:before {
+    left: -8px;
+  }
+  .search {
+    width: 32vw;
+  }
+  .canvas {
+    padding-inline: 12px;
+  }
+}
+@media (max-width: 960px) {
+  .search {
+    width: auto;
+    left: auto;
+    position: static;
+    transform: none;
+    margin-left: auto;
+    margin-right: 12px;
+  }
+  .search span,
+  .search kbd {
+    display: none;
+  }
+  .left,
+  .right {
+    max-width: 42%;
+  }
+  .drawer {
+    position: fixed;
+    inset: 56px 0 0 auto;
+    z-index: 4;
+    width: min(410px, 100vw);
+    box-shadow: -10px 0 32px #16283c18;
+  }
+  .brand {
+    font-size: 0;
+    gap: 0;
+  }
+}
+@media (max-width: 660px) {
+  .right {
+    max-width: none;
+    gap: 6px;
+  }
+  .right > button[aria-label='帮助'],
+  .brand {
+    display: none;
+  }
+  header .search {
+    padding: 5px;
+    margin-right: 5px;
+  }
+  .offline {
+    max-width: 52px;
+    white-space: normal;
+    font-size: 12px;
+  }
+  .left {
+    flex: 1;
+    min-width: 0;
+  }
+  .project {
+    min-width: 0;
+  }
+  .meta {
+    display: block;
+  }
+  .meta code {
+    display: block;
+    max-width: 100%;
+  }
+}
+@media (max-height: 600px) {
+  .drawer-actions textarea {
+    height: 58px;
+  }
+  .drawer-head,
+  .drawer-actions {
+    padding-block: 8px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+@media (min-width: 961px) and (max-width: 1070px) {
+  .drawer {
+    width: 346px;
+  }
+}
