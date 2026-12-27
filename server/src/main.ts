@@ -2,9 +2,8 @@ import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DaemonLockError } from './daemon.js';
-import { assertLoopbackBind } from './httpPolicy.js';
 import { stateRootFromEnv } from './projects.js';
-import { startServer } from './server.js';
+import { startServer, startupExitCode } from './server.js';
 import { GLASSPIPE_VERSION } from './version.js';
 
 /**
@@ -28,45 +27,34 @@ export function defaultWebRoot(): string | null {
 
 export async function runDaemon(): Promise<void> {
   const mode = process.env.GLASSPIPE_MODE === 'legacy' ? 'legacy' : 'daemon';
-  const host = process.env.HOST || '127.0.0.1';
-  try {
-    if (mode === 'daemon') assertLoopbackBind(host);
-  } catch (err) {
-    console.error(`[daemon] ${(err as Error).message}`);
-    process.exit(2);
-  }
   const webRoot = process.env.GLASSPIPE_WEB_ROOT ? path.resolve(process.env.GLASSPIPE_WEB_ROOT) : defaultWebRoot();
   try {
     const running = await startServer({
       mode,
-      host,
-      port: process.env.PORT ? Number(process.env.PORT) : 3100,
+      // startServer validates host / port (loopback only in daemon mode) for every entry point.
+      ...(process.env.HOST ? { host: process.env.HOST } : {}),
+      ...(process.env.PORT ? { port: Number(process.env.PORT) } : {}),
       stateRoot: stateRootFromEnv(),
       webRoot,
       version: process.env.GLASSPIPE_VERSION_OVERRIDE || GLASSPIPE_VERSION,
       onDrained: () => process.exit(0),
+      // A drain that could not finish keeps the process, its lock and its files.
+      onDrainFailed: () => undefined,
     });
-    if (mode === 'legacy') {
-      const stop = () => void running.close().finally(() => process.exit(0));
-      process.once('SIGINT', stop);
-      process.once('SIGTERM', stop);
-    } else {
-      const stop = () => void running.drain().finally(() => process.exit(0));
-      process.once('SIGINT', stop);
-      process.once('SIGTERM', stop);
-    }
+    const stop = () =>
+      void (mode === 'legacy' ? running.close() : running.drain()).then(
+        () => process.exit(0),
+        (err) => console.error(`[daemon] shutdown did not complete: ${(err as Error).message}`),
+      );
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
   } catch (err) {
-    const e = err as NodeJS.ErrnoException;
-    if (err instanceof DaemonLockError) {
-      console.error(`[daemon] ${err.message}`);
-      process.exit(4);
-    }
-    if (e.code === 'EADDRINUSE') {
+    const code = startupExitCode(err);
+    if (err instanceof DaemonLockError || code === 2) console.error(`[daemon] ${(err as Error).message}`);
+    else if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
       console.error(`[daemon] port ${process.env.PORT ?? 3100} is already in use by another process; choose another with PORT / --port`);
-      process.exit(4);
-    }
-    console.error('[daemon] startup failed:', err);
-    process.exit(7);
+    } else console.error('[daemon] startup failed:', err);
+    process.exit(code);
   }
 }
 

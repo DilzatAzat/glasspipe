@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { BoardUpdate, Lease, ProjectContext, ProjectManager } from './projects.js';
-import type { HarnessRun, LiveActivity } from './types.js';
+import type { HarnessRun, LiveActivity, SnapshotPayload } from './types.js';
 
 const HEARTBEAT_MS = 30_000;
 /** A client that cannot keep up with this much unsent data is closed with 1013. */
@@ -86,6 +86,12 @@ export class WsHub {
       lease.release();
     };
     socket.once('close', release);
+    // The client may have gone while the project was loading: nothing to hand over.
+    if (socket.destroyed || !socket.writable || this.closing) {
+      release();
+      socket.destroy();
+      return;
+    }
     this.wss.handleUpgrade(req, socket, head, (ws: TrackedSocket) => {
       this.wss.emit('connection', ws, req);
       ws.projectId = ctx.id;
@@ -94,22 +100,19 @@ export class WsHub {
         if (this.subscribers.get(ctx.id)?.size === 0) this.subscribers.delete(ctx.id);
         release();
       });
-      // Join + initial unicast inside the project's publish queue: nothing published for this
-      // project can reach the socket before its snapshot, and the snapshot is consistent.
-      void ctx.derive.run(() => {
-        if (ws.readyState !== WebSocket.OPEN || this.closing) return;
-        const current = this.manager.loaded(ctx.id) ?? ctx;
-        let set = this.subscribers.get(ctx.id);
-        if (!set) this.subscribers.set(ctx.id, (set = new Set()));
-        set.add(ws);
-        this.sendTo(ws, JSON.stringify(this.envelope(current, 'snapshot', this.manager.snapshot(current), false)));
-      });
+      // Join + initial unicast in one synchronous step: every publish is synchronous too, so
+      // none can fall between them. The snapshot is the one published with the current seq,
+      // so this never waits for a running freshness pass (first index of a large repo).
+      if (ws.readyState !== WebSocket.OPEN || this.closing) return;
+      let set = this.subscribers.get(ctx.id);
+      if (!set) this.subscribers.set(ctx.id, (set = new Set()));
+      set.add(ws);
+      this.sendTo(ws, JSON.stringify(this.frame(ctx, 'snapshot', this.manager.publishedSnapshot(ctx))));
     });
   }
 
-  /** Common fields of every message of a project; `bump` advances the project's seq. */
-  private envelope(ctx: ProjectContext, type: string, body: object, bump: boolean): object {
-    if (bump) ctx.seq += 1;
+  /** Common fields of every message of a project, at its current seq. */
+  private frame(ctx: ProjectContext, type: string, body: object): object {
     return {
       type,
       ...body,
@@ -121,18 +124,30 @@ export class WsHub {
     };
   }
 
-  /** Sends one published message of `ctx` to its audience. */
-  private publish(ctx: ProjectContext, type: string, body: object): void {
+  /**
+   * Publishes one message of `ctx`: advances the project's seq and, in daemon mode, commits
+   * the snapshot that goes with it in the same synchronous step (REST and new subscribers
+   * read that snapshot). `body` is built after the snapshot so both describe one state.
+   */
+  private publish(ctx: ProjectContext, type: string, body: (snap: SnapshotPayload) => object): void {
     if (this.legacy) {
       // A write that lands after the user switched projects must not reach the new project's view.
       if (ctx !== this.manager.active()) return;
-      const payload = JSON.stringify(this.envelope(ctx, type, body, true));
+      ctx.seq += 1;
+      const payload = JSON.stringify(this.frame(ctx, type, body(this.manager.snapshot(ctx))));
       for (const ws of this.legacySockets) this.sendTo(ws, payload);
       return;
     }
-    if (!this.manager.isCurrent(ctx)) return;
-    const payload = JSON.stringify(this.envelope(ctx, type, body, true));
+    if (!this.manager.isCurrent(ctx) || this.manager.isStopped) return;
+    ctx.seq += 1;
+    const snap = this.manager.publishedSnapshot(ctx, true);
+    const payload = JSON.stringify(this.frame(ctx, type, body(snap)));
     for (const ws of this.subscribers.get(ctx.id) ?? []) this.sendTo(ws, payload);
+  }
+
+  /** Legacy messages keep the project list; daemon deltas never carry other projects. */
+  private projectList(): object {
+    return this.legacy ? { projects: this.manager.projects() } : {};
   }
 
   private sessionKey(ctx: ProjectContext): string {
@@ -142,10 +157,11 @@ export class WsHub {
   /** Full state of a project (switch, rescan, indexing done, MCP presence). */
   broadcastSnapshot(ctx: ProjectContext): void {
     if (this.legacy && ctx !== this.manager.active()) return;
-    const snap = this.manager.snapshot(ctx);
-    // The snapshot already carries the session runs: make them the baseline for later diffs.
-    this.lastSessionRuns.set(this.sessionKey(ctx), sessionSig(snap.runs));
-    this.publish(ctx, 'snapshot', snap);
+    this.publish(ctx, 'snapshot', (snap) => {
+      // The snapshot already carries the session runs: make them the baseline for later diffs.
+      this.lastSessionRuns.set(this.sessionKey(ctx), sessionSig(snap.runs));
+      return snap;
+    });
   }
 
   /**
@@ -167,7 +183,9 @@ export class WsHub {
    */
   broadcast(event: string, ctx: ProjectContext, update: BoardUpdate): void {
     if (this.legacy && ctx !== this.manager.active()) return;
-    this.publish(ctx, 'board_updated', {
+    // rematch() before the snapshot is committed, so both carry the same node matches.
+    const live = ctx.watcher?.rematch(update.boards) ?? null;
+    this.publish(ctx, 'board_updated', () => ({
       project_name: ctx.name,
       board_id: update.board_id,
       board: update.board ?? null,
@@ -175,10 +193,10 @@ export class WsHub {
       event,
       head_commit: ctx.freshness.head_commit,
       node_freshness: ctx.freshness.node_freshness,
-      live_activity: ctx.watcher?.rematch(update.boards) ?? null,
-      projects: this.manager.projects(),
+      live_activity: live,
+      ...this.projectList(),
       requests: ctx.requests.list(),
-    });
+    }));
     // rematch() just relinked live events to the new boards: session run steps may now
     // point at different nodes, and the next poll will not notice (same signature).
     this.syncSessionRuns(ctx);
@@ -186,23 +204,23 @@ export class WsHub {
 
   /** Reported runs changed (docs/CONTRACT.md §6.1). Includes synthesized session runs. */
   broadcastRuns(ctx: ProjectContext): void {
-    this.publish(ctx, 'runs_updated', { runs: this.manager.runsOf(ctx) });
+    this.publish(ctx, 'runs_updated', (snap) => ({ runs: this.legacy ? this.manager.runsOf(ctx) : snap.runs }));
   }
 
   /** Request queue changed (docs/CONTRACT.md §1.4). */
   broadcastRequests(ctx: ProjectContext): void {
-    this.publish(ctx, 'requests_updated', { requests: ctx.requests.list(), projects: this.manager.projects() });
+    this.publish(ctx, 'requests_updated', () => ({ requests: ctx.requests.list(), ...this.projectList() }));
   }
 
   broadcastActivity(ctx: ProjectContext, activity: LiveActivity): void {
     if (this.legacy && ctx !== this.manager.active()) return;
-    this.publish(ctx, 'activity_updated', {
+    this.publish(ctx, 'activity_updated', () => ({
       project_name: ctx.name,
       activity,
       head_commit: ctx.freshness.head_commit,
       node_freshness: ctx.freshness.node_freshness,
-      projects: this.manager.projects(),
-    });
+      ...this.projectList(),
+    }));
     this.syncSessionRuns(ctx);
   }
 

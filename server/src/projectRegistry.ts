@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { writeJsonAtomic } from './atomic.js';
@@ -94,13 +94,24 @@ export interface StateMeta {
   imported_from?: { path: string; sha256: string; imported_at: string };
 }
 
+/** Longest base of a generated id; with hash and collision suffix ids stay far below MAX_ID_LENGTH. */
+const MAX_SLUG = 64;
+/** Longest id accepted anywhere (selector validation uses the same bound). */
+export const MAX_ID_LENGTH = 200;
+
 export function slug(name: string): string {
-  return (
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'project'
-  );
+  const s = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_SLUG)
+    .replace(/-+$/g, '');
+  return s || 'project';
+}
+
+/** True for a well-formed project id as stored in projects.json. */
+export function validId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && id.length <= MAX_ID_LENGTH && !/[\x00-\x1f\x7f/\\]/.test(id) && id.trim() === id;
 }
 
 /** realpath + directory check; ProjectError 400 when it is not an existing directory. */
@@ -127,6 +138,7 @@ export class ProjectRegistry {
   private readonly entries = new Map<string, RegistryEntry>();
   private readonly lock = new Mutex();
   private defaultPref: string | undefined;
+  private topology = 0;
   /** True when projects.json exists but could not be read: never written in that state. */
   private corrupt = false;
   private readonly stateReal: string;
@@ -147,46 +159,71 @@ export class ProjectRegistry {
     return path.join(this.stateRoot, 'projects.json');
   }
 
+  /**
+   * Reads projects.json. A file that cannot be read, has an unknown schema, a malformed row,
+   * a duplicate id or a duplicate directory makes the registry read-only: nothing is ever
+   * written over it (docs/CONTRACT.md §7.2.1). Offline rows are valid and kept.
+   */
   async load(): Promise<void> {
     let raw: string;
     try {
       raw = await readFile(this.file(), 'utf8');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
-      this.corrupt = true;
-      console.warn(`[projects] cannot read ${this.file()}: ${(err as Error).message}; registry is read-only`);
-      return;
+      return this.markCorrupt(`cannot be read (${(err as Error).message})`);
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      parsed = null;
+      return this.markCorrupt('is not valid JSON');
     }
     const obj = parsed as { schema?: unknown; projects?: unknown; default_project_id?: unknown; active_project_id?: unknown } | null;
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !Array.isArray(obj.projects)) {
-      this.corrupt = true;
-      console.warn(`[projects] ${this.file()} is not a valid registry; it is kept as is and not overwritten`);
-      return;
-    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !Array.isArray(obj.projects)) return this.markCorrupt('has no projects list');
+    if (obj.schema !== undefined && obj.schema !== 2) return this.markCorrupt(`has an unknown schema (${JSON.stringify(obj.schema)})`);
+    const ids = new Set<string>();
+    const dirs = new Set<string>();
+    const rows: RegistryEntry[] = [];
     for (const p of obj.projects as Array<Partial<RegistryEntry> | null>) {
-      if (!p || typeof p.project_id !== 'string' || typeof p.project_dir !== 'string') continue;
-      if (!p.project_id || p.project_id === DEMO_ID || this.entries.has(p.project_id)) continue;
-      this.entries.set(p.project_id, { project_id: p.project_id, project_dir: p.project_dir });
+      if (!p || typeof p !== 'object' || !validId(p.project_id) || p.project_id === DEMO_ID) return this.markCorrupt('has a malformed row');
+      if (typeof p.project_dir !== 'string' || !path.isAbsolute(p.project_dir) || p.project_dir.includes('\0')) return this.markCorrupt('has a malformed row');
+      if (ids.has(p.project_id)) return this.markCorrupt(`lists project "${p.project_id}" twice`);
+      if (dirs.has(p.project_dir)) return this.markCorrupt('lists one directory under two ids');
+      ids.add(p.project_id);
+      dirs.add(p.project_dir);
+      rows.push({ project_id: p.project_id, project_dir: p.project_dir });
     }
+    for (const r of rows) this.entries.set(r.project_id, r);
     // Schema 1 -> 2: the last active project becomes the default preference, once.
     const pref = obj.schema === 2 ? obj.default_project_id : obj.active_project_id;
-    if (typeof pref === 'string' && pref) this.defaultPref = pref;
+    if (typeof pref === 'string' && this.entries.has(pref)) this.defaultPref = pref;
   }
 
-  async persist(): Promise<void> {
+  private markCorrupt(why: string): void {
+    this.corrupt = true;
+    this.entries.clear();
+    console.warn(`[projects] projects.json ${why}; the registry is read-only and the file is kept as is`);
+  }
+
+  /** Bumped on every committed registration: watchers re-check attribution when it moves. */
+  get version(): number {
+    return this.topology;
+  }
+
+  /** Writes a candidate registry state; the in-memory registry is only replaced by the caller after this succeeds. */
+  private async persist(entries: Map<string, RegistryEntry>, defaultPref: string | undefined): Promise<void> {
     if (this.corrupt) throw new ProjectError(503, 'projects.json is damaged; repair or move it, then restart Glasspipe', 'REGISTRY_CORRUPT');
     const data: RegistryFileV2 = {
       schema: 2,
-      ...(this.defaultPref ? { default_project_id: this.defaultPref } : {}),
-      projects: [...this.entries.values()],
+      ...(defaultPref ? { default_project_id: defaultPref } : {}),
+      projects: [...entries.values()],
     };
     await writeJsonAtomic(this.file(), data);
+  }
+
+  /** Waits for queued registrations (drain barrier). */
+  idle(): Promise<void> {
+    return this.lock.idle();
   }
 
   list(): RegistryEntry[] {
@@ -234,11 +271,13 @@ export class ProjectRegistry {
   }
 
   /**
-   * Registers `real` (already canonical). Idempotent per directory. With `strict`, the
-   * entry is only kept when projects.json was written (daemon); otherwise a failed write is
-   * logged and the entry stays in memory (legacy behavior).
+   * Registers `real` (already canonical) as one transaction: the new entry and, with
+   * `initDefault`, the first default preference are merged into a private copy, persisted,
+   * and only then made visible. Concurrent calls for one directory are serialized on the
+   * same mutex, so the second one sees the committed entry. With `strict` a failed write
+   * leaves nothing behind (daemon); otherwise the entry stays in memory (legacy behavior).
    */
-  async register(real: string, strict: boolean): Promise<{ entry: RegistryEntry; created: boolean }> {
+  async register(real: string, strict: boolean, opts: { initDefault?: boolean } = {}): Promise<{ entry: RegistryEntry; created: boolean }> {
     return this.lock.run(async () => {
       const existing = this.findByDir(real);
       if (existing) return { entry: existing, created: false };
@@ -246,28 +285,36 @@ export class ProjectRegistry {
         throw new ProjectError(503, 'projects.json is damaged; repair or move it, then restart Glasspipe', 'REGISTRY_CORRUPT');
       }
       const entry = { project_id: this.allocateId(real), project_dir: real };
-      this.entries.set(entry.project_id, entry);
+      const next = new Map(this.entries).set(entry.project_id, entry);
+      const pref = opts.initDefault && !this.defaultPref ? entry.project_id : this.defaultPref;
       try {
-        await this.persist();
+        await this.persist(next, pref);
       } catch (err) {
         if (strict) {
-          this.entries.delete(entry.project_id);
           if (err instanceof ProjectError) throw err;
           throw new ProjectError(500, `Could not save the project registry: ${(err as Error).message}`, 'INTERNAL');
         }
         if (!this.corrupt) console.warn('[projects] could not save registry:', (err as Error).message);
       }
+      this.entries.set(entry.project_id, entry);
+      this.defaultPref = pref;
+      this.topology++;
       return { entry, created: true };
     });
   }
 
-  /** Records the default preference (first registration from a CLI, or legacy startup). */
+  /** Legacy: records the startup project as the default preference when none is set. */
   async setDefault(id: string, onlyIfUnset: boolean): Promise<void> {
-    if (onlyIfUnset && this.defaultPref) return;
-    if (this.defaultPref === id) return;
-    this.defaultPref = id;
-    await this.persist().catch((err) => {
-      if (!this.corrupt) console.warn('[projects] could not save registry:', (err as Error).message);
+    await this.lock.run(async () => {
+      if ((onlyIfUnset && this.defaultPref) || this.defaultPref === id) return;
+      try {
+        await this.persist(this.entries, id);
+        this.defaultPref = id;
+      } catch (err) {
+        if (!this.corrupt) console.warn('[projects] could not save registry:', (err as Error).message);
+        // Legacy keeps the preference for this process even when the file is not writable.
+        if (!this.corrupt) this.defaultPref = id;
+      }
     });
   }
 
@@ -320,9 +367,7 @@ export class ProjectRegistry {
       throw new ProjectError(409, `State directory of "${entry.project_id}" belongs to another directory`, 'OWNER_CONFLICT', entry.project_id);
     }
     if (owner === entry.project_dir && Object.keys(extra).length === 0) return;
-    const dir = this.stateDir(entry.project_id);
-    await mkdir(dir, { recursive: true });
     const meta: StateMeta = { ...(current ?? {}), project_dir: entry.project_dir, ...extra } as StateMeta;
-    await writeFile(path.join(dir, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+    await writeJsonAtomic(path.join(this.stateDir(entry.project_id), 'meta.json'), meta);
   }
 }

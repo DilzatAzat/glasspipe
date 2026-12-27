@@ -9,7 +9,7 @@ import { computeFreshness, type FreshnessResult } from './freshness.js';
 import { enrichRunMacro, unmappedHotFiles } from './macro.js';
 import { Mutex } from './mutex.js';
 import { isInside } from './paths.js';
-import { DEMO_ID, ProjectError, ProjectRegistry, realDir, type RegistryEntry } from './projectRegistry.js';
+import { DEMO_ID, MAX_ID_LENGTH, ProjectError, ProjectRegistry, realDir, type RegistryEntry } from './projectRegistry.js';
 import { RequestStore, SNAPSHOT_REQUEST_LIMIT } from './requests.js';
 import { mergeRuns, RunStore, synthesizeSessionRuns } from './runs.js';
 import { scanColdStart } from './scanner.js';
@@ -85,6 +85,12 @@ export interface ProjectContext {
   idleTimer: NodeJS.Timeout | null;
   /** MCP sessions that used this project: session key -> client name (daemon presence). */
   mcpSessions: Map<string, string>;
+  /** Boards `freshness` was computed for: published state never pairs new boards with old freshness. */
+  freshBoards: Record<string, PipelineBoard>;
+  /** Daemon: the snapshot published together with `seq` (REST and new WS subscribers read it). */
+  published: { seq: number; payload: SnapshotPayload } | null;
+  /** Bumped by every cold-start scan; an older scan never overwrites a newer one. */
+  scanGen: number;
 }
 
 /** Board state that was published together with a freshness result. */
@@ -115,6 +121,9 @@ export interface ManagerEvents {
   /** A context was evicted; per-context caches can be dropped. */
   onEvicted?: (ctx: ProjectContext) => void;
 }
+
+/** Project list entry carried by daemon snapshots: ids and names only, no paths or counts. */
+export type SlimProject = Pick<ProjectSummary, 'project_id' | 'project_name' | 'online' | 'is_demo'>;
 
 export interface ManagerOptions {
   mode?: ServerMode;
@@ -175,7 +184,8 @@ export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env, mode: Serve
     mode,
     stateRoot: stateRootFromEnv(env),
     ...(initialDir ? { initialDir } : {}),
-    ...(env.PIPELINE_DATA_FILE ? { dataFileOverride: path.resolve(base, env.PIPELINE_DATA_FILE) } : {}),
+    // PIPELINE_DATA_FILE is a legacy single-project test hook; the daemon always writes under the state root.
+    ...(env.PIPELINE_DATA_FILE && mode === 'legacy' ? { dataFileOverride: path.resolve(base, env.PIPELINE_DATA_FILE) } : {}),
     extraDirs: extra,
     watch: env.PIPELINE_WATCH !== '0',
     watchIntervalMs: Math.floor(interval),
@@ -215,11 +225,19 @@ export class ProjectManager {
   private readonly graceMs: number;
   private readonly idleMs: number;
 
+  private opts: ManagerOptions;
+
   constructor(
-    private readonly opts: ManagerOptions,
+    opts: ManagerOptions,
     private readonly events: ManagerEvents,
   ) {
+    this.opts = opts;
     this.mode = opts.mode ?? 'legacy';
+    // Zero repository writes in the daemon hold unconditionally: no data-file override there.
+    if (this.mode === 'daemon' && opts.dataFileOverride) {
+      console.warn('[projects] PIPELINE_DATA_FILE is ignored in daemon mode; maps live under the state root');
+      this.opts = { ...opts, dataFileOverride: undefined };
+    }
     this.registry = new ProjectRegistry(opts.stateRoot ?? stateRootFromEnv());
     this.instanceId = opts.instanceId ?? randomUUID();
     this.graceMs = opts.watchGraceMs ?? DEFAULT_WATCH_GRACE_MS;
@@ -263,12 +281,29 @@ export class ProjectManager {
     this.activeCtx?.watcher?.start();
   }
 
-  /** Flushes every store and stops every watcher. In-flight derives finish first. */
+  /**
+   * Background work that writes or publishes: registrations, context builds, evictions,
+   * first index scans and derive queues. Drain waits until all of them settled.
+   */
+  async quiesce(): Promise<void> {
+    for (let round = 0; round < 50; round++) {
+      const pending: Promise<unknown>[] = [this.registry.idle(), ...this.opening.values(), ...this.evicting.values()];
+      for (const c of this.contexts.values()) pending.push(c.indexing, c.derive.idle());
+      await Promise.allSettled(pending);
+      // Settling one task can start another (an open finishing schedules its index).
+      if (this.opening.size === 0 && this.evicting.size === 0 && [...this.contexts.values()].every((c) => c.indexState !== 'loading')) return;
+    }
+  }
+
+  /**
+   * Stops every watcher and flushes every store. Call after admission is closed and
+   * in-flight operations finished. Rejects when a store could not be flushed, so the caller
+   * never reports a clean drain (and keeps its lifecycle lock).
+   */
   async stop(): Promise<void> {
     this.stopped = true;
-    await Promise.allSettled([...this.opening.values()]);
-    await Promise.allSettled([...this.evicting.values()]);
-    await Promise.allSettled(
+    await this.quiesce();
+    const results = await Promise.allSettled(
       [...this.contexts.values()].map(async (c) => {
         if (c.graceTimer) clearTimeout(c.graceTimer);
         if (c.idleTimer) clearTimeout(c.idleTimer);
@@ -276,10 +311,17 @@ export class ProjectManager {
         const w = c.watcher;
         c.watcher = null;
         await w?.stop();
+        await c.indexing.catch(() => undefined);
         await c.derive.idle();
         await Promise.all([c.store.flush(), c.requests.flush(), c.runs.flush()]);
       }),
     );
+    const failed = results.filter((r) => r.status === 'rejected');
+    if (failed.length) throw new Error(`${failed.length} project store(s) could not be flushed`);
+  }
+
+  get isStopped(): boolean {
+    return this.stopped;
   }
 
   setPublicOrigin(origin: string): void {
@@ -319,7 +361,7 @@ export class ProjectManager {
 
   /** Validates a selector value from a query, body or tool argument. */
   static checkId(raw: unknown): string {
-    if (typeof raw !== 'string' || !raw.trim() || raw.length > 200 || raw.includes('\0')) {
+    if (typeof raw !== 'string' || !raw.trim() || raw.length > MAX_ID_LENGTH || raw.includes('\0')) {
       throw new ProjectError(400, '"project_id" must be a non-empty string', 'INVALID_SELECTOR');
     }
     return raw.trim();
@@ -330,7 +372,8 @@ export class ProjectManager {
    * directory is canonicalized and registered (idempotent), both together only verify the
    * existing mapping. Never changes what any other client shows.
    */
-  async resolve(input: { project_id?: unknown; project_dir?: unknown }, opts: { register?: boolean } = {}): Promise<ResolvedProject> {
+  async resolve(input: { project_id?: unknown; project_dir?: unknown }, opts: { register?: boolean; initDefault?: boolean } = {}): Promise<ResolvedProject> {
+    if (this.stopped) throw new ProjectError(503, 'Glasspipe is shutting down', 'DAEMON_DRAINING');
     const hasId = input.project_id !== undefined && input.project_id !== null;
     const hasDir = input.project_dir !== undefined && input.project_dir !== null;
     if (!hasId && !hasDir) throw new ProjectError(400, 'Pass project_id or project_dir', 'PROJECT_REQUIRED');
@@ -355,14 +398,14 @@ export class ProjectManager {
         if (!register) {
           throw new ProjectError(404, 'That directory is not registered yet; call resolve_project or get_cold_start_context with it first', 'PROJECT_UNKNOWN');
         }
-        const r = await this.registry.register(real, this.mode === 'daemon');
+        // Registration and the first default preference commit as one registry transaction.
+        const r = await this.registry.register(real, this.mode === 'daemon', { initDefault: this.mode === 'daemon' && opts.initDefault === true });
         id = r.entry.project_id;
         created = r.created;
-        if (created && this.mode === 'daemon') await this.registry.setDefault(id, true);
       }
     }
     const entry = id === DEMO_ID ? null : this.registry.get(id)!;
-    if (this.mode === 'daemon' && entry && this.registry.isOnline(entry)) {
+    if (this.mode === 'daemon' && entry && this.registry.isOnline(entry) && !this.stopped) {
       // Pre-warm: load the stores and start indexing in the background.
       void this.open(id).catch(() => undefined);
     }
@@ -383,29 +426,20 @@ export class ProjectManager {
   }
 
   /**
-   * Project used when a page or WS omits project_id (daemon): the explicit startup
-   * directory, else the online default preference, else the first online project, else the
-   * demo. Stable for the life of the process once a real project was chosen; an offline
-   * default is reported, never silently replaced.
+   * Project used when a page or WS omits project_id (daemon), docs/CONTRACT.md §7.2.1: the
+   * explicit startup directory, else the default preference, else the project this process
+   * chose before (stability), else the first online project, else the demo; each only while
+   * its directory is online. An explicit ?project_id= never falls back (it reports offline).
    */
   defaultProjectId(): string {
     if (this.mode === 'legacy') return this.activeCtx!.id;
-    if (this.stableDefault && this.stableDefault !== DEMO_ID) {
-      this.requireEntry(this.stableDefault);
-      return this.stableDefault;
-    }
     const online = (id: string | null | undefined): id is string => {
-      if (!id) return false;
+      if (!id || id === DEMO_ID) return false;
       const e = this.registry.get(id);
       return !!e && this.registry.isOnline(e);
     };
-    let id: string = DEMO_ID;
-    if (online(this.initialId)) id = this.initialId;
-    else if (online(this.registry.defaultProjectId)) id = this.registry.defaultProjectId;
-    else {
-      const first = this.registry.list().find((e) => this.registry.isOnline(e));
-      if (first) id = first.project_id;
-    }
+    const preferred = [this.initialId, this.registry.defaultProjectId, this.stableDefault].find(online);
+    const id = preferred ?? this.registry.list().find((e) => this.registry.isOnline(e))?.project_id ?? DEMO_ID;
     this.stableDefault = id;
     return id;
   }
@@ -430,6 +464,11 @@ export class ProjectManager {
     }
   }
 
+  /** Daemon: registry default preference as stored (what GET /api/projects reports). */
+  get defaultPreference(): string | null {
+    return this.registry.defaultProjectId ?? null;
+  }
+
   // ---------------------------------------------------------------------------
   // Contexts
   // ---------------------------------------------------------------------------
@@ -447,6 +486,7 @@ export class ProjectManager {
   private async open(id: string): Promise<ProjectContext> {
     const ev = this.evicting.get(id);
     if (ev) await ev;
+    if (this.stopped) throw new ProjectError(503, 'Glasspipe is shutting down', 'DAEMON_DRAINING', id);
     const existing = this.contexts.get(id);
     if (existing) return existing;
     let pending = this.opening.get(id);
@@ -491,6 +531,9 @@ export class ProjectManager {
       graceTimer: null,
       idleTimer: null,
       mcpSessions: new Map(),
+      freshBoards: {},
+      published: null,
+      scanGen: 0,
     };
   }
 
@@ -506,6 +549,7 @@ export class ProjectManager {
       await Promise.all([ctx.requests.init(), ctx.runs.init()]);
       ctx.freshness = await computeFreshness(store.boardsView(), null, null);
       ctx.freshRev = store.revision;
+      ctx.freshBoards = store.snapshot().boards;
       ctx.indexState = 'ready';
       return ctx;
     }
@@ -519,6 +563,8 @@ export class ProjectManager {
     const stateDir = this.registry.stateDir(id);
     const ctx = this.baseContext(id, name, entry.project_dir, store, new RequestStore(path.join(stateDir, 'requests.json'), id), new RunStore(path.join(stateDir, 'runs.json'), id));
     await Promise.all([ctx.requests.init(), ctx.runs.init()]);
+    // Until the first freshness pass the published boards are the loaded ones, with no freshness.
+    ctx.freshBoards = store.snapshot().boards;
     ctx.indexing = this.index(ctx);
     if (this.mode === 'legacy') {
       await ctx.indexing;
@@ -531,6 +577,7 @@ export class ProjectManager {
   }
 
   private async index(ctx: ProjectContext): Promise<void> {
+    const gen = ++ctx.scanGen;
     let failed = false;
     const [coldStart] = await Promise.all([
       scanColdStart(ctx.dir!).catch(() => {
@@ -541,6 +588,8 @@ export class ProjectManager {
         failed = true;
       }),
     ]);
+    // A rescan that started later already owns the result.
+    if (gen !== ctx.scanGen) return;
     ctx.coldStart = coldStart;
     ctx.indexState = failed ? 'failed' : 'ready';
   }
@@ -564,7 +613,7 @@ export class ProjectManager {
   }
 
   /**
-   * Boards file of a real project: PIPELINE_DATA_FILE for the startup project, else
+   * Boards file of a real project: PIPELINE_DATA_FILE for the startup project (legacy only), else
    * <state_root>/projects/<id>/boards.json. A legacy <dir>/.pipeline/boards.json is imported
    * once, read-only, when the external file does not exist yet; the original is never
    * modified or removed, and nothing is ever written into the repository.
@@ -636,6 +685,7 @@ export class ProjectManager {
     for (;;) {
       this.requireEntry(id);
       ctx = await this.open(id);
+      if (this.stopped) throw new ProjectError(503, 'Glasspipe is shutting down', 'DAEMON_DRAINING', id);
       if (!ctx.evicted) break;
     }
     return this.lease(ctx, reason);
@@ -713,6 +763,14 @@ export class ProjectManager {
     }
     ctx.evicted = true;
     this.contexts.delete(ctx.id);
+    // Keep the listing accurate after the context is gone.
+    const list = Object.values(ctx.store.boardsView());
+    this.summaries.set(ctx.id, {
+      board_count: list.length,
+      node_count: list.reduce((n, b) => n + (b.nodes?.length ?? 0), 0),
+      stale_count: ctx.freshness.stale_count,
+      missing_count: ctx.freshness.missing_count,
+    });
     const done = (async () => {
       await ctx.indexing.catch(() => undefined);
       await ctx.derive.idle();
@@ -742,6 +800,8 @@ export class ProjectManager {
   private watchScope(ctx: ProjectContext): WatchScope {
     const others = this.registry.list().filter((e) => e.project_id !== ctx.id);
     return {
+      version: this.registry.version,
+      current: () => this.registry.version,
       foreignRoots: others.map((e) => e.project_dir),
       // Report folders are keyed by basename: only use them when the name is unambiguous.
       reportsAllowed: !others.some((e) => path.basename(e.project_dir) === ctx.name),
@@ -822,6 +882,7 @@ export class ProjectManager {
       if (ctx.store.revision !== rev && attempt < MAX_DERIVE_ATTEMPTS) continue;
       ctx.freshness = freshness;
       ctx.freshRev = rev;
+      ctx.freshBoards = boards;
       ctx.gitSig = sig ?? undefined;
       return boards;
     }
@@ -958,22 +1019,29 @@ export class ProjectManager {
     const run = async () => {
       const ctx = target ?? this.active();
       if (ctx.dir) {
+        const gen = ++ctx.scanGen;
         let failed = false;
-        ctx.coldStart = await scanColdStart(ctx.dir).catch(() => {
+        const scanned = await scanColdStart(ctx.dir).catch(() => {
           failed = true;
           return null;
         });
-        ctx.indexState = failed ? 'failed' : 'ready';
+        if (gen === ctx.scanGen) {
+          ctx.coldStart = scanned;
+          ctx.indexState = failed ? 'failed' : 'ready';
+        }
       }
+      let seq = ctx.seq;
       const f = await ctx.derive.run(async () => {
         await this.computeLatest(ctx);
         ctx.publishedRev = ctx.freshRev;
         if (this.mode === 'legacy' || this.isCurrent(ctx)) this.events.onSnapshot(ctx);
+        // The watermark of the snapshot this rescan published (another publish may follow).
+        seq = ctx.seq;
         return ctx.freshness;
       });
       return {
         project_id: ctx.id,
-        seq: ctx.seq,
+        seq,
         cold_start: ctx.coldStart,
         freshness_summary: { head_commit: f.head_commit, ok_count: f.ok_count, stale_count: f.stale_count, missing_count: f.missing_count },
       };
@@ -1046,10 +1114,32 @@ export class ProjectManager {
     return list;
   }
 
+  /** Daemon snapshots: ids, names and online flags only (selectors read GET /api/projects). */
+  slimProjects(): SlimProject[] {
+    return [
+      ...this.registry.list().map((e) => ({ project_id: e.project_id, project_name: path.basename(e.project_dir), online: this.registry.isOnline(e), is_demo: false })),
+      { project_id: DEMO_ID, project_name: DEMO_NAME, online: true, is_demo: true },
+    ];
+  }
+
+  /**
+   * Daemon: the snapshot published with the current `seq`. It is rebuilt only when something
+   * is published (wsHub calls publishedSnapshot(ctx, true) as it bumps seq), so REST readers
+   * and new subscribers always get a state that matches its watermark.
+   */
+  publishedSnapshot(ctx: ProjectContext, rebuild = false): SnapshotPayload {
+    if (this.mode === 'legacy') return this.snapshot(ctx);
+    if (rebuild || !ctx.published || ctx.published.seq !== ctx.seq) {
+      ctx.published = { seq: ctx.seq, payload: this.snapshot(ctx) };
+    }
+    return ctx.published.payload;
+  }
+
   /** Full state of one project (legacy: the active one when omitted). */
   snapshot(target?: ProjectContext): SnapshotPayload {
     const ctx = target ?? this.active();
     const mcp = this.mcpPresence(ctx);
+    const daemon = this.mode === 'daemon';
     return {
       version: 1,
       project_id: ctx.id,
@@ -1057,8 +1147,9 @@ export class ProjectManager {
       project_dir: ctx.dir,
       is_demo: ctx.isDemo,
       head_commit: ctx.freshness.head_commit,
-      projects: this.projects(),
-      boards: ctx.store.snapshot().boards,
+      projects: daemon ? (this.slimProjects() as ProjectSummary[]) : this.projects(),
+      // Daemon: the boards freshness was computed for (never newer boards with older freshness).
+      boards: daemon ? ctx.freshBoards : ctx.store.snapshot().boards,
       node_freshness: ctx.freshness.node_freshness,
       cold_start: ctx.coldStart,
       live_activity: ctx.watcher?.current() ?? null,

@@ -1,18 +1,20 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { FileAccessError, type ReadOptions } from './files.js';
-import { HttpPolicy, applySecurityHeaders, parseDevOrigins, sendError } from './httpPolicy.js';
+import path from 'node:path';
+import { HttpPolicy, applySecurityHeaders, assertLoopbackBind, parseDevOrigins, sendError } from './httpPolicy.js';
 import { DaemonFiles, type DaemonState } from './daemon.js';
 import { McpHttpHandler, readJsonBody } from './mcpHttp.js';
 import { NoteError, NotesService, validateNotePatch, validateNoteText } from './notes.js';
 import { readGitState } from './freshness.js';
 import { optionsFromEnv, ProjectError, ProjectManager, type Lease, type ProjectContext, type ServerMode } from './projects.js';
+
 import { DEFAULT_LIMIT, search } from './search.js';
 import { fileDiff } from './diff.js';
 import { RequestError, validateNewRequest, validateRequestPatch } from './requests.js';
 import { RunError, validateFinish, validateNewRun, validateSpan } from './runs.js';
 import { ReadOnlyError, StoreError } from './store.js';
 import { StaticWeb } from './staticWeb.js';
-import { createMcpServer, type McpScope } from './tools.js';
+import { createMcpServer } from './tools.js';
 import { PROTOCOL_VERSION, STATE_SCHEMA, GLASSPIPE_VERSION } from './version.js';
 import { WsHub } from './wsHub.js';
 
@@ -31,7 +33,12 @@ export interface StartServerOptions {
   manager?: ConstructorParameters<typeof ProjectManager>[0];
   /** Daemon: called once a drain (control `drain` / `stop`) has fully completed. */
   onDrained?: () => void;
+  /** Daemon: called when a drain could not complete (the daemon keeps running and its lock). */
+  onDrainFailed?: (err: Error) => void;
 }
+
+/** In-flight requests get this long to finish during a drain (CLI waits 10 s overall). */
+const DRAIN_TIMEOUT_MS = 8000;
 
 export interface RunningServer {
   readonly port: number;
@@ -65,17 +72,59 @@ class HttpError extends Error {
  * Daemon mode is the shared single-port service: explicit project selection, static hosting
  * and (in `main.ts`) the state root lock, daemon.json and control.sock.
  */
+/**
+ * The one effective configuration: environment defaults, then `opts.manager`, then the
+ * explicit top-level options. Both layers always agree on the mode.
+ */
+export function resolveServerConfig(opts: StartServerOptions = {}, env: NodeJS.ProcessEnv = process.env) {
+  const mode: ServerMode = opts.mode ?? opts.manager?.mode ?? (env.GLASSPIPE_MODE === 'daemon' ? 'daemon' : 'legacy');
+  if (opts.mode && opts.manager?.mode && opts.mode !== opts.manager.mode) {
+    throw new ConfigError(`startServer: mode "${opts.mode}" conflicts with manager.mode "${opts.manager.mode}"`);
+  }
+  const host = opts.host ?? env.HOST ?? '127.0.0.1';
+  if (mode === 'daemon') {
+    try {
+      assertLoopbackBind(host);
+    } catch (err) {
+      throw new ConfigError((err as Error).message);
+    }
+  }
+  const port = opts.port ?? (env.PORT ? Number(env.PORT) : 3100);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new ConfigError(`Invalid port: ${env.PORT ?? opts.port}`);
+  const manager: ConstructorParameters<typeof ProjectManager>[0] = {
+    ...optionsFromEnv(env, mode),
+    ...(opts.manager ?? {}),
+    ...(opts.stateRoot !== undefined ? { stateRoot: path.resolve(opts.stateRoot) } : {}),
+    ...(opts.initialDir !== undefined ? { initialDir: path.resolve(opts.initialDir) } : {}),
+    mode,
+  };
+  return { mode, host, port, manager, devOrigins: opts.devOrigins ?? parseDevOrigins(env.GLASSPIPE_DEV_ORIGINS) };
+}
+
+/** Invalid startup configuration (CLI exit code 2). */
+export class ConfigError extends Error {
+  readonly exitCode = 2;
+}
+
+/** Exit code for a startup failure: 2 configuration, 4 instance / port conflict, 7 anything else. */
+export function startupExitCode(err: unknown): 2 | 4 | 7 {
+  const e = err as { exitCode?: unknown; code?: unknown };
+  if (e?.exitCode === 2 || e?.exitCode === 4) return e.exitCode;
+  if (e?.code === 'EADDRINUSE') return 4;
+  return 7;
+}
+
 export async function startServer(opts: StartServerOptions = {}): Promise<RunningServer> {
-  const mode: ServerMode = opts.mode ?? (process.env.GLASSPIPE_MODE === 'daemon' ? 'daemon' : 'legacy');
-  const host = opts.host ?? process.env.HOST ?? (mode === 'daemon' ? '127.0.0.1' : '127.0.0.1');
-  const requestedPort = opts.port ?? (process.env.PORT ? Number(process.env.PORT) : 3100);
-  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) throw new Error(`Invalid port: ${requestedPort}`);
-  const policy = new HttpPolicy(mode, opts.devOrigins ?? parseDevOrigins(process.env.GLASSPIPE_DEV_ORIGINS));
+  const config = resolveServerConfig(opts);
+  const { mode, host } = config;
+  const requestedPort = config.port;
+  const version = opts.version ?? GLASSPIPE_VERSION;
+  const policy = new HttpPolicy(mode, config.devOrigins);
 
   let port = requestedPort;
   const statics = new StaticWeb(opts.webRoot);
 
-  const manager = new ProjectManager(opts.manager ?? optionsFromEnv(process.env, mode), {
+  const manager = new ProjectManager(config.manager, {
     onSnapshot: (ctx) => hub.broadcastSnapshot(ctx),
     onActivity: (ctx, activity) => hub.broadcastActivity(ctx, activity),
     onBoardUpdated: (event, ctx, update) => hub.broadcast(event, ctx, update),
@@ -88,10 +137,17 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
 
   const instanceId = manager.instanceId;
   let state: DaemonState = 'starting';
-    let draining: Promise<void> | null = null;
+  let draining: Promise<void> | null = null;
+  /** Finite REST / MCP requests in flight (not WS or SSE streams): drain waits for zero. */
+  let inflight = 0;
+  const inflightIdle: Array<() => void> = [];
+  const done = () => {
+    inflight--;
+    if (inflight === 0) for (const f of inflightIdle.splice(0)) f();
+  };
 
   const mcp = new McpHttpHandler({
-    createServer: (scope) => createMcpServer(manager, scope),
+    createServer: (scope) => createMcpServer(manager, { ...scope, version }),
     allowedHosts: mode === 'daemon' ? policy.allowedHosts() : [],
     allowedHostsFn: mode === 'daemon' ? () => policy.allowedHosts() : undefined,
     onClientInitialized:
@@ -111,23 +167,31 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
         : undefined,
   });
 
-  // Daemon: own the state root before reading it (one writer per root, never two daemons).
+  // Daemon: own the state root before binding or reading it (one writer per root).
   const files = mode === 'daemon' ? new DaemonFiles(manager.stateRoot, instanceId) : null;
   if (files) {
     files.prepareRoot();
     await files.acquireLock();
   }
-  try {
+  if (mode === 'legacy') {
     await manager.init();
-  } catch (err) {
-    files?.cleanup();
-    throw err;
+    await manager.loadSummaries();
   }
-  // Summaries are only a listing convenience: in daemon mode they must not hold the hot path.
-  if (mode === 'legacy') await manager.loadSummaries();
-  else void manager.loadSummaries().catch(() => undefined);
 
   const server = createServer((req, res) => {
+    // Finite requests are counted from the first byte; streams (MCP SSE GET) are not.
+    const finite = !(req.method === 'GET' && (req.url ?? '').startsWith('/mcp'));
+    if (finite) {
+      inflight++;
+      let counted = true;
+      const end = () => {
+        if (!counted) return;
+        counted = false;
+        done();
+      };
+      res.once('finish', end);
+      res.once('close', end);
+    }
     void handleHttp(req, res).catch((err) => {
       const info = errorInfo(err);
       if (info) {
@@ -161,12 +225,25 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       res.writeHead(204).end();
       return;
     }
+    // Daemon: judge the raw request path before WHATWG URL normalization folds "..",
+    // "%2e%2e" or malformed escapes into an innocent-looking pathname.
+    if (mode === 'daemon') {
+      const bad = rawPathProblem(req.url ?? '/');
+      if (bad) return sendError(res, bad.status, bad.code, bad.error);
+    }
     const url = new URL(req.url ?? '/', 'http://glasspipe.local');
     const { pathname, searchParams } = url;
 
-    // Draining: in-flight operations finish; every new API / MCP call is refused (retryable).
-    if (mode === 'daemon' && state === 'draining' && (pathname === '/mcp' || pathname.startsWith('/api/'))) {
-      return sendError(res, 503, 'DAEMON_DRAINING', 'Glasspipe is draining for a restart; retry shortly', { retryable: true, headers: { 'Retry-After': '2' } });
+    if (mode === 'daemon' && state !== 'ready' && pathname !== '/health') {
+      // Starting: only /health answers. Draining: in-flight work finishes, new calls are refused.
+      const startingUp = state === 'starting';
+      return sendError(
+        res,
+        503,
+        startingUp ? 'DAEMON_STARTING' : 'DAEMON_DRAINING',
+        startingUp ? 'Glasspipe is starting; retry shortly' : 'Glasspipe is draining for a restart; retry shortly',
+        { retryable: true, headers: { 'Retry-After': '2' } },
+      );
     }
     if (pathname === '/mcp') return mcp.handle(req, res, mcpScope(searchParams));
     if (pathname === '/ws') {
@@ -217,10 +294,11 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       });
     }
     const ready = state === 'ready';
+    res.setHeader('Cache-Control', 'no-store');
     sendJson(res, ready ? 200 : 503, {
       ok: ready,
       service: 'glasspipe',
-      version: opts.version ?? GLASSPIPE_VERSION,
+      version,
       protocol: PROTOCOL_VERSION,
       instance_id: instanceId,
       port,
@@ -247,7 +325,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
    */
   async function pin(searchParams: URLSearchParams, required: boolean): Promise<Lease | null> {
     if (mode === 'legacy') return null;
-    if (state === 'draining') throw new HttpError(503, 'Glasspipe is draining for a restart; retry shortly', 'DAEMON_DRAINING');
+    if (state !== 'ready') throw new HttpError(503, 'Glasspipe is draining for a restart; retry shortly', 'DAEMON_DRAINING');
     const id = queryProjectId(searchParams);
     if (id === undefined) {
       if (required) throw new HttpError(400, 'project_id query parameter is required', 'PROJECT_REQUIRED');
@@ -303,34 +381,42 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
         return sendJson(res, r.created ? 201 : 200, r);
       }
     } else {
+      // Every daemon API path gets the same single-value query check first.
+      const queryId = queryProjectId(searchParams);
       if (pathname === '/api/projects' && req.method === 'GET') {
         const def = manager.defaultIdOrNull();
         return sendJson(res, 200, { default_project_id: def, active_project_id: def, projects: manager.projects() });
       }
-      if (pathname === '/api/projects/resolve' && req.method === 'POST') {
+      const selector = async () => {
         const body = await readBody(req);
-        const r = await manager.resolve({ project_id: body.project_id, project_dir: body.project_dir });
+        if (queryId !== undefined && body.project_id !== undefined && body.project_id !== queryId) {
+          throw new ProjectError(409, 'Body project_id does not match the query', 'PROJECT_MISMATCH', String(queryId));
+        }
+        return { project_id: body.project_id ?? queryId, project_dir: body.project_dir };
+      };
+      if (pathname === '/api/projects/resolve' && req.method === 'POST') {
+        // A first registration from a client may set the initial default preference.
+        const r = await manager.resolve(await selector(), { initDefault: true });
         return sendJson(res, r.created ? 201 : 200, r);
       }
       if (pathname === '/api/projects/active' && req.method === 'POST') {
         res.setHeader('Deprecation', 'true');
         res.setHeader('Link', '</api/projects/resolve>; rel="successor-version"');
-        const body = await readBody(req);
-        const r = await manager.resolve({ project_id: body.project_id, project_dir: body.project_dir }, { register: true });
+        // Deprecated: resolves only; never changes the default preference or other pages.
+        const r = await manager.resolve(await selector(), { register: true, initDefault: false });
         const lease = await manager.acquire(r.project_id, 'request');
         try {
-          const snap = manager.snapshot(lease.ctx);
+          const snap = manager.publishedSnapshot(lease.ctx);
           return sendJson(res, 200, { ...snap, project_id: r.project_id });
         } finally {
           lease.release();
         }
       }
       if (pathname === '/api/boards' && req.method === 'GET') {
-        const q = queryProjectId(searchParams);
-        const id = q === undefined ? manager.defaultProjectId() : q;
+        const id = queryId === undefined ? manager.defaultProjectId() : queryId;
         const lease = await manager.acquire(id, 'request');
         try {
-          return sendJson(res, 200, manager.snapshot(lease.ctx));
+          return sendJson(res, 200, manager.publishedSnapshot(lease.ctx));
         } finally {
           lease.release();
         }
@@ -387,7 +473,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       if (pathname === '/api/runs' && req.method === 'GET') return sendJson(res, 200, { project_id: ctx.id, runs: manager.runsOf(ctx) });
       if (req.method === 'POST') {
         const writable = manager.writableContext(ctx);
-        const input = validateNewRun(await readBody(req), 'api');
+        const input = validateNewRun(await readBody(req, mode === 'daemon' ? ctx : null), 'api');
         const run = await writable.runs.start(input);
         manager.runsChanged(writable);
         return sendJson(res, 201, { project_id: ctx.id, run: manager.enrichRun(writable, run), runs: manager.runsOf(writable) });
@@ -422,14 +508,14 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       }
       if (action === 'spans' && req.method === 'POST') {
         const writable = manager.writableContext(ctx);
-        const input = validateSpan(await readBody(req), manager.projectRoots(writable));
+        const input = validateSpan(await readBody(req, mode === 'daemon' ? ctx : null), manager.projectRoots(writable));
         const { span, run } = await writable.runs.recordSpan(runId, input, writable.store.boardsView());
         manager.runsChanged(writable);
         return sendJson(res, 201, { project_id: ctx.id, span, run: manager.enrichRun(writable, run), runs: manager.runsOf(writable) });
       }
       if (action === 'finish' && req.method === 'POST') {
         const writable = manager.writableContext(ctx);
-        const input = validateFinish(await readBody(req));
+        const input = validateFinish(await readBody(req, mode === 'daemon' ? ctx : null));
         const run = await writable.runs.finish(runId, input);
         manager.runsChanged(writable);
         return sendJson(res, 200, { project_id: ctx.id, run: manager.enrichRun(writable, run), runs: manager.runsOf(writable) });
@@ -441,7 +527,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       if (req.method === 'GET') return sendJson(res, 200, { project_id: ctx.id, requests: ctx.requests.list() });
       if (req.method === 'POST') {
         const writable = manager.writableContext(ctx);
-        const input = validateNewRequest(await readBody(req));
+        const input = validateNewRequest(await readBody(req, mode === 'daemon' ? ctx : null));
         const head = writable.dir ? (await readGitState(writable.dir, []).catch(() => null))?.head ?? null : null;
         const request = await writable.requests.create(input, writable.store.boardsView(), head);
         manager.requestsChanged(writable);
@@ -455,7 +541,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       const id = decode(requestRoute[1]);
       if (req.method === 'PATCH') {
         const writable = manager.writableContext(ctx);
-        const patch = validateRequestPatch(await readBody(req));
+        const patch = validateRequestPatch(await readBody(req, mode === 'daemon' ? ctx : null));
         const request = await writable.requests.update(id, patch);
         manager.requestsChanged(writable);
         return sendJson(res, 200, { project_id: ctx.id, request, requests: writable.requests.list() });
@@ -497,20 +583,20 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
   async function handleNotes(req: IncomingMessage, res: ServerResponse, r: NoteRoute, ctx: ProjectContext): Promise<void> {
     if (r.noteId === undefined && req.method === 'POST') {
       const writable = manager.writableContext(ctx);
-      const body = await readBody(req);
+      const body = await readBody(req, mode === 'daemon' ? ctx : null);
       const { value: note, board } = await notes.add(writable, r.boardId, r.nodeId, validateNoteText(body.text));
-      return sendJson(res, 201, { note, board });
+      return sendJson(res, 201, { project_id: ctx.id, note, board });
     }
     if (r.noteId !== undefined && req.method === 'PATCH') {
       const writable = manager.writableContext(ctx);
-      const patch = validateNotePatch(await readBody(req));
+      const patch = validateNotePatch(await readBody(req, mode === 'daemon' ? ctx : null));
       const { value: note, board } = await notes.update(writable, r.boardId, r.nodeId, r.noteId, patch);
-      return sendJson(res, 200, { note, board });
+      return sendJson(res, 200, { project_id: ctx.id, note, board });
     }
     if (r.noteId !== undefined && req.method === 'DELETE') {
       const writable = manager.writableContext(ctx);
       const { board } = await notes.remove(writable, r.boardId, r.nodeId, r.noteId);
-      return sendJson(res, 200, { deleted: true, board });
+      return sendJson(res, 200, { project_id: ctx.id, deleted: true, board });
     }
     res.setHeader('Allow', r.noteId === undefined ? 'POST, OPTIONS' : 'PATCH, DELETE, OPTIONS');
     return sendJson(res, 405, { error: `Method ${req.method} not allowed`, code: 'METHOD_NOT_ALLOWED' });
@@ -530,6 +616,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       };
       const decision = policy.check(req);
       if (!decision.ok) return refuse(decision.status ?? 403, 'Forbidden');
+      if (mode === 'daemon' && rawPathProblem(req.url ?? '/')) return refuse(400, 'Bad Request');
       if (url.pathname !== '/ws') return refuse(404, 'Not Found');
       if (mode === 'legacy') return hub.handleUpgrade(req, socket, head);
       if (state !== 'ready') return refuse(503, 'Service Unavailable', { 'Retry-After': '2' });
@@ -542,12 +629,29 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
         const status = err instanceof ProjectError ? err.status : 400;
         return refuse(status, status === 503 ? 'Service Unavailable' : status === 404 ? 'Not Found' : 'Bad Request');
       }
+      // The client may leave while a cold project loads: remember it, and release the lease
+      // if it arrives after the socket is gone (handleProjectUpgrade releases otherwise).
+      let gone = false;
+      const onGone = () => {
+        gone = true;
+      };
+      socket.once('close', onGone);
+      socket.once('error', onGone);
       let lease: Lease;
       try {
         lease = await manager.acquire(id, 'ws');
       } catch (err) {
+        socket.off('close', onGone);
         const status = err instanceof ProjectError ? err.status : 400;
         return refuse(status, status === 503 ? 'Service Unavailable' : status === 404 ? 'Not Found' : 'Bad Request');
+      } finally {
+        socket.off('error', onGone);
+      }
+      socket.off('close', onGone);
+      if (gone || socket.destroyed || state !== 'ready') {
+        lease.release();
+        if (!gone) refuse(503, 'Service Unavailable', { 'Retry-After': '2' });
+        return;
       }
       hub.handleProjectUpgrade(req, socket, head, lease);
     })().catch(() => socket.destroy());
@@ -558,6 +662,19 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
   // ---------------------------------------------------------------------------
 
   const startedAt = new Date().toISOString();
+  const timers: NodeJS.Timeout[] = [];
+
+  /** Undoes a failed start: listener, control socket, watchers/stores, lock. */
+  async function rollback(): Promise<void> {
+    for (const t of timers) clearTimeout(t);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => (server.listening ? server.close(() => resolve()) : resolve()));
+    await files?.stopControl().catch(() => undefined);
+    await manager.stop().catch(() => undefined);
+    await hub.close().catch(() => undefined);
+    await mcp.closeAll().catch(() => undefined);
+    files?.cleanup();
+  }
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -568,10 +685,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       });
     });
   } catch (err) {
-    await manager.stop().catch(() => undefined);
-    await hub.close().catch(() => undefined);
-    await mcp.closeAll().catch(() => undefined);
-    files?.cleanup();
+    await rollback();
     throw err;
   }
   const address = server.address();
@@ -619,43 +733,62 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
   }
 
   // ---------------------------------------------------------------------------
-  // Daemon only: lock, metadata, control socket, drain
+  // Daemon: bound and answering /health ("starting"); now registry, control, metadata
   // ---------------------------------------------------------------------------
 
   if (!files) throw new Error('unreachable: daemon without state files');
-  await files.startControl({
-    status: () => ({
-      state,
+  try {
+    await manager.init();
+    // Summaries are only a listing convenience: they must not hold the hot path.
+    void manager.loadSummaries().catch(() => undefined);
+    await files.startControl({
+      // Fixed, compact fields only: the CLI reads at most 16 KB.
+      status: () => ({
+        state,
+        pid: process.pid,
+        host,
+        port,
+        version,
+        protocol: PROTOCOL_VERSION,
+        state_schema: STATE_SCHEMA,
+        instance_id: instanceId,
+        started_at: startedAt,
+        ws_clients: hub.clientCount,
+        mcp_sessions: mcp.sessionCount,
+        projects_loaded: manager.loadedCount,
+      }),
+      // Diagnostics for tests: at most 200 projects, ids and counts only.
+      diag: () => ({
+        projects: Object.fromEntries(Object.entries(manager.watchSummary()).slice(0, 200)),
+        ws_by_project: hub.counts(),
+        mcp_by_project: mcp.projectSessionCounts(),
+        inflight,
+      }),
+      drain: () => {
+        void drain().then(
+          () => opts.onDrained?.(),
+          (err) => {
+            console.error(`[daemon] drain did not complete: ${(err as Error).message}`);
+            opts.onDrainFailed?.(err as Error);
+          },
+        );
+      },
+    });
+    (running as { daemon: DaemonFiles | null }).daemon = files;
+    files.writeMeta({
       pid: process.pid,
       host,
       port,
-      version: opts.version ?? GLASSPIPE_VERSION,
+      version,
       protocol: PROTOCOL_VERSION,
       state_schema: STATE_SCHEMA,
       instance_id: instanceId,
       started_at: startedAt,
-      ws_clients: hub.clientCount,
-      mcp_sessions: mcp.sessionCount,
-      projects_loaded: manager.loadedCount,
-      projects: manager.watchSummary(),
-      ws_by_project: hub.counts(),
-      mcp_by_project: mcp.projectSessionCounts(),
-    }),
-    drain: () => {
-      void drain().finally(() => opts.onDrained?.());
-    },
-  });
-  (running as { daemon: DaemonFiles | null }).daemon = files;
-  files.writeMeta({
-    pid: process.pid,
-    host,
-    port,
-    version: opts.version ?? GLASSPIPE_VERSION,
-    protocol: PROTOCOL_VERSION,
-    state_schema: STATE_SCHEMA,
-    instance_id: instanceId,
-    started_at: startedAt,
-  });
+    });
+  } catch (err) {
+    await rollback();
+    throw err;
+  }
   state = 'ready';
   console.log(`[daemon] ready ${origin} (${manager.stateRoot})`);
 
@@ -671,18 +804,37 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
     if (draining) return draining;
     state = 'draining';
     draining = (async () => {
-      const deadline = Date.now() + 8000;
-      while (manager.busyCount() > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+      // 1. Admission is closed (state !== 'ready'); wait for every finite request already
+      //    admitted, then for registrations, context opens, first scans and derive queues.
+      const deadline = Date.now() + DRAIN_TIMEOUT_MS;
+      const waitRequests = new Promise<void>((resolve) => (inflight === 0 ? resolve() : inflightIdle.push(resolve)));
+      const timeout = new Promise<'timeout'>((resolve) => {
+        const t = setTimeout(() => resolve('timeout'), Math.max(0, deadline - Date.now()));
+        t.unref();
+      });
+      if ((await Promise.race([waitRequests.then(() => 'ok' as const), timeout])) === 'timeout') {
+        // Not drained: keep the lock and the files, report it, stay in "draining".
+        throw new Error(`${inflight} request(s) still running after ${DRAIN_TIMEOUT_MS} ms`);
+      }
+      // 2. Stop watchers and flush all three stores of every project (throws if a flush fails).
       await manager.stop();
+      // 3. Streams: WS clients get 1012, MCP sessions end.
       await hub.close();
       await mcp.closeAll();
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeIdleConnections();
-      setTimeout(() => server.closeAllConnections(), 1000).unref();
+      const force = setTimeout(() => server.closeAllConnections(), 1000);
+      force.unref();
       await closed;
+      clearTimeout(force);
+      // 4. Only now give up ownership of the state root.
       await files?.stopControl();
       files?.cleanup();
     })();
+    // A failed drain can be retried by a later control command.
+    draining.catch(() => {
+      draining = null;
+    });
     return draining;
   }
 
@@ -697,13 +849,51 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
 
 function errorInfo(err: unknown): { status: number; message: string; code: string; projectId?: string } | null {
   if (err instanceof HttpError) return { status: err.status, message: err.message, code: err.code ?? (err.status === 404 ? 'NOT_FOUND' : 'INVALID_INPUT') };
-  if (err instanceof FileAccessError) return { status: err.status, message: err.message, code: err.status === 404 ? 'NOT_FOUND' : 'INVALID_INPUT' };
+  if (err instanceof FileAccessError) {
+    const code = err.status === 404 ? 'NOT_FOUND' : err.status === 403 ? 'ACCESS_DENIED' : err.status === 500 ? 'INTERNAL' : 'INVALID_INPUT';
+    return { status: err.status, message: err.message, code };
+  }
   if (err instanceof ProjectError) return { status: err.status, message: err.message, code: err.code, projectId: err.projectId };
   if (err instanceof ReadOnlyError) return { status: 403, message: err.message, code: 'DEMO_READ_ONLY' };
   if (err instanceof NoteError) return { status: err.status, message: err.message, code: err.status === 404 ? 'NOT_FOUND' : 'INVALID_INPUT' };
-  if (err instanceof RequestError) return { status: err.status, message: err.message, code: err.code ?? (err.status === 404 ? 'NOT_FOUND' : 'INVALID_INPUT') };
-  if (err instanceof RunError) return { status: err.status, message: err.message, code: err.code ?? (err.status === 404 ? 'NOT_FOUND' : 'INVALID_INPUT') };
+  if (err instanceof RequestError) return { status: err.status, message: err.message, code: err.code ?? statusCode(err.status, 'REQUEST_STATE_CONFLICT') };
+  if (err instanceof RunError) return { status: err.status, message: err.message, code: err.code ?? statusCode(err.status, 'REQUEST_STATE_CONFLICT') };
   if (err instanceof StoreError) return { status: 400, message: err.message, code: 'INVALID_INPUT' };
+  return null;
+}
+
+/** Machine code for a store error without its own code. */
+function statusCode(status: number, conflict: string): string {
+  if (status === 404) return 'NOT_FOUND';
+  if (status === 403) return 'ACCESS_DENIED';
+  if (status === 409) return conflict;
+  return 'INVALID_INPUT';
+}
+
+/**
+ * Daemon: problems in the raw request target, before URL normalization (docs/CONTRACT.md
+ * §7.1.3): malformed percent-encoding, "." / ".." segments (also encoded), encoded "/" or
+ * "\\", NUL, backslashes, hidden segments and source maps. The query string is not judged.
+ */
+export function rawPathProblem(target: string): { status: number; code: string; error: string } | null {
+  const q = target.indexOf('?');
+  const raw = q >= 0 ? target.slice(0, q) : target;
+  if (!raw.startsWith('/')) return { status: 400, code: 'INVALID_INPUT', error: 'Malformed request path' };
+  if (/%(?![0-9A-Fa-f]{2})/.test(raw)) return { status: 400, code: 'INVALID_INPUT', error: 'Malformed URL encoding' };
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return { status: 400, code: 'INVALID_INPUT', error: 'Malformed URL encoding' };
+  }
+  if (/%2f|%5c|%00/i.test(raw) || decoded.includes('\0') || decoded.includes('\\')) {
+    return { status: 400, code: 'INVALID_INPUT', error: 'Malformed request path' };
+  }
+  const segments = decoded.split('/').slice(1);
+  if (segments.some((seg) => seg === '.' || seg === '..')) return { status: 403, code: 'ACCESS_DENIED', error: 'Path traversal is not allowed' };
+  // API ids may contain dots, never a leading one; static files: no dotfiles, no maps.
+  if (segments.some((seg) => seg.startsWith('.'))) return { status: 404, code: 'NOT_FOUND', error: 'Not found' };
+  if (!decoded.startsWith('/api/') && /\.map$/i.test(decoded)) return { status: 404, code: 'NOT_FOUND', error: 'Not found' };
   return null;
 }
 
@@ -759,7 +949,18 @@ function matchNoteRoute(pathname: string): NoteRoute | null {
   }
 }
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+/**
+ * Daemon: a body may repeat the project selector; when it does it must name the same
+ * project as the query (the query alone selects). Conflicts fail before any write.
+ */
+function checkBodySelector(body: Record<string, unknown>, ctx: ProjectContext | null): void {
+  if (!ctx || body.project_id === undefined || body.project_id === null) return;
+  if (body.project_id !== ctx.id) {
+    throw new ProjectError(409, `Body project_id "${String(body.project_id)}" does not match ?project_id="${ctx.id}"`, 'PROJECT_MISMATCH', ctx.id);
+  }
+}
+
+async function readBody(req: IncomingMessage, ctx: ProjectContext | null = null): Promise<Record<string, unknown>> {
   let body: unknown;
   try {
     body = await readJsonBody(req);
@@ -768,6 +969,7 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
     throw new HttpError(400, 'Body must be valid JSON', 'INVALID_INPUT');
   }
   if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new HttpError(400, 'Body must be a JSON object', 'INVALID_INPUT');
+  checkBodySelector(body as Record<string, unknown>, ctx);
   return body as Record<string, unknown>;
 }
 

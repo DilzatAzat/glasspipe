@@ -224,7 +224,7 @@ async function processCwds(pids: number[], children: Set<ChildProcess>): Promise
 
 // --- 3. git status and log ---------------------------------------------------
 
-async function dirtyFiles(worktree: string, children: Set<ChildProcess>, prefix = ''): Promise<{ files: string[]; count: number }> {
+async function dirtyFiles(worktree: string, children: Set<ChildProcess>, prefix = '', keep?: (file: string) => boolean): Promise<{ files: string[]; count: number }> {
   const res = await run(
     'git',
     ['-C', worktree, '-c', 'core.quotePath=false', 'status', '--porcelain', '-z', '-uall'],
@@ -232,7 +232,8 @@ async function dirtyFiles(worktree: string, children: Set<ChildProcess>, prefix 
   );
   if (!res || (res.code !== 0 && !res.truncated)) return { files: [], count: 0 };
   // Porcelain paths are always relative to the repo top, whatever the -C directory.
-  const files = scopeToPrefix(parseStatusZ(res.stdout), prefix).filter((f) => !ignored(f));
+  // Attribute first, then count and trim, so a busy nested project cannot crowd this one out.
+  const files = scopeToPrefix(parseStatusZ(res.stdout), prefix).filter((f) => !ignored(f) && (!keep || keep(f)));
   return { files: files.slice(0, MAX_DIRTY_FILES), count: files.length };
 }
 
@@ -347,6 +348,10 @@ function scopeToPrefix(files: string[], prefix: string): string[] {
  * sessions, and report folders are only read when the project's basename is unambiguous.
  */
 export interface WatchScope {
+  /** Registry topology version this scope was built from. */
+  version?: number;
+  /** Current topology version: a scan built from an older one is discarded and redone. */
+  current?: () => number;
   /** Canonical directories of every other registered project. */
   foreignRoots: string[];
   /** False when another registered project has the same basename (reports are keyed by name). */
@@ -395,9 +400,17 @@ export async function scanProject(
     : listed;
   // A linked worktree that lies inside another registered project belongs to that project;
   // unregistered linked worktrees keep aggregating into this one.
-  const keep = scoped.map(
-    (w) => w.real === projectReal || isInside(projectReal, w.real) || !foreign.some((f) => isInside(w.real, f) || isInside(w.path, f)),
-  );
+  // Ownership of a worktree uses the longest registered root that contains it: the project's
+  // own directory only claims worktrees no other registered project is closer to.
+  const keep = scoped.map((w) => {
+    if (w.real === projectReal) return true;
+    const ownLen = isInside(w.real, projectReal) ? projectReal.length : isInside(projectReal, w.real) ? w.real.length : -1;
+    const foreignLen = foreign.filter((f) => isInside(w.real, f) || isInside(w.path, f) || isInside(f, w.real)).reduce((n, f) => Math.max(n, f.length), -1);
+    if (foreignLen < 0) return true;
+    // A registered project that IS this worktree (or sits inside it) always wins over aggregation.
+    if (foreign.some((f) => f === w.real || isInside(f, w.real))) return false;
+    return ownLen >= foreignLen;
+  });
   const worktrees = scoped.filter((_, i) => keep[i]);
   const sources = listed.filter((_, i) => keep[i]);
   const ownRoots = [...new Set([projectDir, projectReal, ...worktrees.flatMap((w) => [w.path, w.real])].map((p) => path.resolve(p)))];
@@ -412,12 +425,7 @@ export async function scanProject(
   const sessionEvents = await sessions.collect(ownRoots, now, foreign);
 
   const statuses = await Promise.all(
-    worktrees.map(async (w) => {
-      const st = await dirtyFiles(w.path, children, prefix);
-      if (!foreign.length) return st;
-      const files = st.files.filter((f) => owns(path.join(w.real, f)));
-      return { files, count: files.length + Math.max(0, st.count - st.files.length) };
-    }),
+    worktrees.map((w) => dirtyFiles(w.path, children, prefix, foreign.length ? (f) => owns(path.join(w.real, f)) : undefined)),
   );
   const dirtyLocations = new Map<string, Set<string>>();
   const dirtyTimes = new Map<string, string>();
@@ -758,7 +766,14 @@ export class ActivityWatcher {
     const startedAt = Date.now();
     this.inFlight = (async () => {
       try {
-        const scan = await scanProject(this.opts.projectDir, this.opts.projectName(), this.children, this.sessions, this.opts.scope?.());
+        let scope = this.opts.scope?.();
+        let scan = await scanProject(this.opts.projectDir, this.opts.projectName(), this.children, this.sessions, scope);
+        // Registrations changed during the scan: its attribution may be wrong; scan again once.
+        if (scope?.current && scope.version !== undefined && scope.current() !== scope.version && !this.stopped) {
+          scope = this.opts.scope?.();
+          scan = await scanProject(this.opts.projectDir, this.opts.projectName(), this.children, this.sessions, scope);
+          if (scope?.current && scope.version !== undefined && scope.current() !== scope.version) return;
+        }
         if (this.stopped) return;
         this.scan = scan;
         const activity = buildLiveActivity(scan, this.opts.getBoards());

@@ -103,20 +103,18 @@ export class HttpPolicy {
     if (!host || !this.allowedHosts().includes(host)) {
       return { ok: false, status: 403, code: 'ACCESS_DENIED', error: 'Host not allowed: Glasspipe only answers on its loopback address and port' };
     }
+    // One order for every request (docs/CONTRACT.md §7.1.2): cross-site Fetch Metadata first,
+    // then opaque origins, then the exact allowlist (same origin, explicit dev origins).
+    // Requests without Origin (CLI, curl, MCP stdio proxy) are trusted on loopback.
     const origin = header(req.headers, 'origin');
     const site = header(req.headers, 'sec-fetch-site')?.trim().toLowerCase();
-    if (origin !== undefined) {
-      const o = origin.trim();
-      if (o === 'null' || !o) return { ok: false, status: 403, code: 'ACCESS_DENIED', error: 'Opaque (null) origins are not allowed' };
-      if (this.sameOrigins().includes(o)) {
-        if (site === 'cross-site') return { ok: false, status: 403, code: 'ACCESS_DENIED', error: 'Cross-site requests are not allowed' };
-        return { ok: true };
-      }
-      if (this.devOrigins.has(o)) return { ok: true, corsOrigin: o };
-      return { ok: false, status: 403, code: 'ACCESS_DENIED', error: 'Origin not allowed' };
-    }
     if (site === 'cross-site') return { ok: false, status: 403, code: 'ACCESS_DENIED', error: 'Cross-site requests are not allowed' };
-    return { ok: true };
+    if (origin === undefined) return { ok: true };
+    const o = origin.trim();
+    if (o === 'null' || !o) return { ok: false, status: 403, code: 'ACCESS_DENIED', error: 'Opaque (null) origins are not allowed' };
+    if (this.sameOrigins().includes(o)) return { ok: true };
+    if (this.devOrigins.has(o)) return { ok: true, corsOrigin: o };
+    return { ok: false, status: 403, code: 'ACCESS_DENIED', error: 'Origin not allowed' };
   }
 
   /** CORS headers for a decision (legacy: wildcard; daemon: only an allowlisted dev origin). */

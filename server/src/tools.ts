@@ -269,6 +269,8 @@ export interface McpScope {
   pinnedProjectId?: string;
   /** Called with every project a tool call or prompt used (session leases and presence). */
   touch?: (ctx: ProjectContext) => void;
+  /** Version reported in serverInfo (defaults to the built-in release version). */
+  version?: string;
 }
 
 function requireBoard(boards: Record<string, PipelineBoard>, id: string): PipelineBoard {
@@ -360,7 +362,7 @@ async function anchorWarnings(ctx: ProjectContext, nodes: PipelineNode[]): Promi
 }
 
 export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): McpServer {
-  const server = new McpServer({ name: 'glasspipe', version: GLASSPIPE_VERSION });
+  const server = new McpServer({ name: 'glasspipe', version: scope.version ?? GLASSPIPE_VERSION });
   const daemon = manager.mode === 'daemon';
   const pinned = scope.pinnedProjectId;
 
@@ -1011,8 +1013,9 @@ export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): 
       title: 'Map an entry into a behavior tree',
       description: 'Deprecated: map_project covers this. Trace one real entry (route, event, command, page) through the code and record it as a verified tree board.',
       argsSchema: {
-        entry_path: z.string().describe('Repo-relative file of the entry, e.g. "apps/server/src/routes/skills.ts".'),
-        entry_label: z.string().describe('Entry label, e.g. "POST /skills/import-github/preview".'),
+        // Optional so an unbound call reaches the safe guidance; required once a project is chosen.
+        entry_path: z.string().optional().describe('Repo-relative file of the entry, e.g. "apps/server/src/routes/skills.ts".'),
+        entry_label: z.string().optional().describe('Entry label, e.g. "POST /skills/import-github/preview".'),
         board_id: z.string().optional().describe('Board id to write; defaults to a slug of the label.'),
         ...promptSelector,
       },
@@ -1020,6 +1023,12 @@ export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): 
     async ({ entry_path, entry_label, board_id, project_id, project_dir }) => {
       const ctx = await promptProject({ project_id, project_dir });
       if (!ctx) return unboundPrompt('map_entry_flow', project_dir);
+      if (!entry_path?.trim() || !entry_label?.trim()) {
+        return promptText([
+          `项目：${ctx.name}，project_id "${ctx.id}"。要画一条入口流程，还缺少参数：${[!entry_path?.trim() && 'entry_path（入口文件的仓库相对路径）', !entry_label?.trim() && 'entry_label（入口名称，例如 "POST /import"）'].filter(Boolean).join('、')}。`,
+          `请补上后重新获取本提示词：map_entry_flow({ project_id: "${ctx.id}", entry_path, entry_label })。也可以改用 map_project 画整个项目。`,
+        ]);
+      }
       const target = board_id || `flow-${entry_label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'entry'}`;
       return {
         messages: [
@@ -1073,6 +1082,18 @@ export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): 
       guarded(async () => {
         const r = await resolveSelector(args, true);
         if (!r) throw new ProjectError(400, 'Pass project_dir (absolute workspace path) or project_id', 'PROJECT_REQUIRED');
+        // A stateful session that resolved an online project now "uses" it (presence); this
+        // only takes a lease on the already-warming context and never waits for its scan.
+        if (daemon && scope.touch && !r.is_demo) {
+          const lease = await manager.acquire(r.project_id, 'request').catch(() => null);
+          if (lease) {
+            try {
+              scope.touch(lease.ctx);
+            } finally {
+              lease.release();
+            }
+          }
+        }
         return ok(r);
       }),
   );
@@ -1265,7 +1286,7 @@ export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): 
     {
       title: 'Start a run',
       description:
-        'Start recording one execution of a harness, pipeline or task (运行白盒), so the engineer can watch every tool call ' +
+        'Start recording one execution of a harness, pipeline or task (工作白盒), so the engineer can watch every tool call ' +
         'on the map. Returns run.id (e.g. "RUN-03"); pass it to record_span for each step and to finish_run at the end. ' +
         'Local Claude Code / Codex tool calls are already captured automatically; use this for runs you want named and kept.',
       inputSchema: {
@@ -1454,7 +1475,8 @@ export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): 
         'Plan a new project or feature as planned:true blueprint nodes before any code is written. Draws whichever root is ' +
         'missing (用户全流程 "journey", 系统架构 "live"); with both roots in place, the feature gets its own new journey tree.',
       argsSchema: {
-        idea: z.string().describe('What to build, e.g. "飞书审批机器人" or "GitHub 导入功能".'),
+        // Optional so an unbound call reaches the safe guidance; required once a project is chosen.
+        idea: z.string().optional().describe('What to build, e.g. "飞书审批机器人" or "GitHub 导入功能".'),
         board_id: z
           .string()
           .optional()
@@ -1467,6 +1489,12 @@ export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): 
     async ({ idea, board_id, project_id, project_dir }) => {
       const ctx = await promptProject({ project_id, project_dir });
       if (!ctx) return unboundPrompt('design_blueprint', project_dir);
+      if (!idea?.trim()) {
+        return promptText([
+          `项目：${ctx.name}，project_id "${ctx.id}"。要梳理框架蓝图，还缺少 idea：你想做的系统或功能（例如 "飞书审批机器人"）。`,
+          `请先问清楚要做什么，再重新获取本提示词：design_blueprint({ project_id: "${ctx.id}", idea })。`,
+        ]);
+      }
       const ids = ctx.store.boardIds();
       const hasJourney = ids.includes('journey');
       const hasLive = ids.includes('live');

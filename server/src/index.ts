@@ -3,7 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startServer, type RunningServer, type StartServerOptions } from './server.js';
 
-export { startServer, type RunningServer, type StartServerOptions } from './server.js';
+export { ConfigError, resolveServerConfig, startServer, startupExitCode, type RunningServer, type StartServerOptions } from './server.js';
+export { DaemonLockError } from './daemon.js';
 export { GLASSPIPE_VERSION, PROTOCOL_VERSION, STATE_SCHEMA } from './version.js';
 
 /**

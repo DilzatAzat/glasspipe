@@ -465,8 +465,14 @@ async function parseClaude(file: string, size: number, roots: string[], owns: Ow
     const ts = typeof j.timestamp === 'string' ? j.timestamp : null;
     if (!ts || Number.isNaN(Date.parse(ts)) || !Array.isArray(message?.content)) continue;
     const cwd = typeof j.cwd === 'string' ? j.cwd : null;
-    // A session working in a separately registered nested project belongs to that project.
-    if (cwd && path.isAbsolute(cwd) && !owns(path.resolve(cwd)) && roots.some((r) => isInside(path.resolve(cwd), r))) continue;
+    // Claude's folder name flattens every non [A-Za-z0-9-] character, so two different roots
+    // can share one folder: the event's own cwd must lie inside one of this project's roots,
+    // and no separately registered project may be a longer (closer) match for it.
+    if (cwd && path.isAbsolute(cwd)) {
+      const abs = path.resolve(cwd);
+      if (!roots.some((r) => isInside(abs, r))) continue;
+      if (!owns(abs)) continue;
+    }
     for (const c of message.content as Array<Record<string, unknown>>) {
       if (c?.type !== 'tool_use' || typeof c.name !== 'string') continue;
       const d = describeClaude(c.name, (c.input as Record<string, unknown>) ?? {}, cwd);
