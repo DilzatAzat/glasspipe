@@ -1098,7 +1098,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
         const ctx = await pinWritable(args.project_id);
         const run = await ctx.runs.start(validateNewRun({ harness: args.harness, title: args.title, trigger: args.trigger }, 'mcp'));
         manager.runsChanged(ctx);
-        return ok({ project_id: ctx.id, run, next: `Call record_span({ project_id: "${ctx.id}", run_id: "${run.id}", … }) for each step, then finish_run.` });
+        return ok({ project_id: ctx.id, run: manager.enrichRun(ctx, run), next: `Call record_span({ project_id: "${ctx.id}", run_id: "${run.id}", … }) for each step, then finish_run.` });
       }),
   );
 

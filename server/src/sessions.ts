@@ -160,8 +160,11 @@ export function stripGitRef(token: string): string {
   if (!m) return token;
   const [, rev, rest] = m;
   if (rest.startsWith('//') || /^[A-Za-z]$/.test(rev)) return token;
+  // `Makefile:12`, `src/a.ts:3:7` (line numbers) and `localhost:3100/...` (ports) are not revisions.
+  if (/^\d+([:/]|$)/.test(rest) || rev === 'localhost') return token;
   const sha = /^[0-9a-f]{4,40}([~^]\d*)*$/i.test(rev);
-  const head = /^(HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD|@)([~^]\d*|@\{[^}]*\})*$/.test(rev);
+  // HEAD-like names, and bare reflog / upstream forms: @{1}, @{u}, @{-1}, @{upstream}.
+  const head = /^((HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD|@)([~^]\d*|@\{[^}]*\})*|@\{[^}]*\}([~^]\d*)*)$/.test(rev);
   const ref = /^(?![./])[A-Za-z0-9._/-]+([~^]\d*|@\{[^}]*\})*$/.test(rev) && !rev.includes('.') && !rev.endsWith('/');
   return sha || head || ref ? rest : token;
 }

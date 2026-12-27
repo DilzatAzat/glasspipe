@@ -40,11 +40,30 @@ function commandWords(cmd: string): string[] {
     .trim();
   const words = line.split(/\s+/).filter(Boolean);
   while (words.length && ['sudo', 'env', 'time', 'npx', 'pnpm', 'yarn', 'bunx', 'uv', 'poetry'].includes(words[0]) && words.length > 1) {
-    // Keep the package manager for "pnpm test" / "yarn build" style commands.
-    if (['pnpm', 'yarn'].includes(words[0]) && /^(run|test|build|lint|typecheck|exec)$/.test(words[1] ?? '')) break;
+    // Keep the package manager when its own command or options follow (pnpm -C web build).
+    if (['pnpm', 'yarn'].includes(words[0]) && /^(run|test|build|lint|typecheck|exec|-)/.test(words[1] ?? '')) break;
     words.shift();
   }
   return words.map((w) => w.replace(/^["']|["']$/g, ''));
+}
+
+/** git global options that take the next word as their value (`git -C dir status`). */
+const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--super-prefix', '--config-env']);
+/** npm / pnpm / yarn options before the command that take a value (`npm --prefix server run build`). */
+const PM_VALUE_OPTS = new Set(['--prefix', '-C', '--dir', '--cwd', '--filter', '-F', '--workspace', '-w']);
+
+/**
+ * Index of the first word after `start` that is not a global option. Options in `valueOpts`
+ * consume the following word too; `--opt=value` and other flags (`--no-pager`, `--bare`,
+ * `-p`) consume only themselves.
+ */
+function skipOptions(words: string[], start: number, valueOpts: Set<string>): number {
+  let i = start;
+  while (i < words.length && words[i].startsWith('-')) {
+    const w = words[i];
+    i += !w.includes('=') && valueOpts.has(w) ? 2 : 1;
+  }
+  return i;
 }
 
 const READ_ONLY_EXE = new Set([
@@ -67,9 +86,10 @@ export function classifyCommand(cmd: string): MacroPhaseKind {
   if (!exe) return 'other';
   if (exe === 'sed' && /(^|\s)-i\b/.test(rest)) return 'implement';
   if (exe === 'git') {
-    if (READ_ONLY_GIT.has(sub)) return 'explore';
-    if (REVIEW_GIT.has(sub)) return 'review';
-    if (sub === 'apply') return 'implement';
+    const gitSub = w[skipOptions(w, 1, GIT_VALUE_OPTS)] ?? '';
+    if (READ_ONLY_GIT.has(gitSub)) return 'explore';
+    if (REVIEW_GIT.has(gitSub)) return 'review';
+    if (gitSub === 'apply') return 'implement';
     return 'execute';
   }
   if (READ_ONLY_EXE.has(exe)) return 'explore';
@@ -81,16 +101,11 @@ export function classifyCommand(cmd: string): MacroPhaseKind {
     return 'verify';
   }
   if (/^(npm|pnpm|yarn)$/.test(exe)) {
-    const script = sub === 'run' || sub === 'run-script' ? (w[2] ?? '') : sub;
-    const scriptName = script.replace(/^--/, '');
-    if (/^(--prefix|-C)$/.test(script)) {
-      // npm --prefix server run build
-      const i = w.findIndex((x) => x === 'run');
-      const named = i >= 0 ? (w[i + 1] ?? '') : (w[3] ?? '');
-      return /^(build|test|typecheck|check|lint|e2e|verify|tsc)(:|$)/.test(named) ? 'verify' : 'execute';
-    }
-    if (/^(build|test|typecheck|check|lint|e2e|verify|tsc|t)(:|$)/.test(scriptName)) return 'verify';
-    return 'execute';
+    // npm --prefix server run build, npm --prefix=server test, pnpm -C web build, yarn --cwd x lint
+    const at = skipOptions(w, 1, PM_VALUE_OPTS);
+    const cmd0 = w[at] ?? '';
+    const script = cmd0 === 'run' || cmd0 === 'run-script' ? (w[skipOptions(w, at + 1, PM_VALUE_OPTS)] ?? '') : cmd0;
+    return /^(build|test|typecheck|check|lint|e2e|verify|tsc|t)(:|$)/.test(script) ? 'verify' : 'execute';
   }
   if (/^(node|python3?|tsx|ts-node)$/.test(exe)) {
     // Test harnesses: *-it.mjs, *.test.*, *.spec.*, test_*.py, e2e scripts, smoke checks.
@@ -444,15 +459,24 @@ function fileCount(spans: RunSpan[]): number {
 }
 
 function phaseSummary(kind: MacroPhaseKind, spans: RunSpan[], modules: TouchedModule[], status: SpanStatus): string {
-  const verb = VERBS[kind][status === 'running' ? 0 : 1];
+  const n = spans.length;
   const names = moduleNames(modules);
   const files = fileCount(spans);
+  if (status === 'skipped') {
+    // Every step was skipped: nothing was looked at or changed.
+    return names.count > 0 ? `跳过了${names.text}相关的 ${n} 步操作` : `跳过了 ${n} 步操作`;
+  }
+  const running = status === 'running';
+  const verb = VERBS[kind][running ? 0 : 1];
   const fileText = files > 0 ? `（${files} 个文件）` : '';
   const failed = status === 'error' ? '，有步骤失败' : status === 'retry' ? '，经过重试' : '';
   if (names.count > 0) return `${verb}${names.text}${fileText}${failed}`;
-  if (kind === 'verify') return `${status === 'running' ? '正在运行' : '运行了'} ${spans.length} 次构建或测试${failed}`;
+  if (kind === 'verify') return `${running ? '正在运行' : '运行了'} ${n} 次构建或测试${failed}`;
   if (files > 0) return `${verb} ${files} 个文件（暂未对应到地图模块）${failed}`;
-  return `${verb.replace(/了$/, '')}完成 ${spans.length} 步操作${failed}`.replace('正在处理完成', '正在处理');
+  // No modules and no files: describe the steps themselves.
+  //   running: 正在查看（1 步）   ok: 完成了 2 步操作   error: 执行了 2 步操作，有步骤失败
+  if (running) return `${verb}（已进行 ${n} 步）`;
+  return `${status === 'ok' ? '完成了' : '执行了'} ${n} 步操作${failed}`;
 }
 
 function buildPhases(groups: Group[], boards: Readonly<Record<string, PipelineBoard>>, index: FileIndex, session: boolean): {
