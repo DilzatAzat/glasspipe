@@ -453,6 +453,49 @@ export interface HarnessRun {
   started_at: string;
   ended_at?: string | null;
   updated_at: string;
+  /** Computed on read (docs/CONTRACT.md §6.4): one line of what the run is doing. Never stored. */
+  macro_summary?: string;
+  /** Computed on read: consecutive steps grouped into human work phases. Never stored. */
+  phases?: MacroPhase[];
+  /** Computed on read: map modules the run touched, deduplicated, with their dominant activity. */
+  touched_modules?: TouchedModule[];
+}
+
+// ---------------------------------------------------------------------------
+// V1.2.1 macro work white-box (docs/CONTRACT.md §6.4)
+// ---------------------------------------------------------------------------
+
+export type MacroPhaseKind = 'explore' | 'implement' | 'verify' | 'review' | 'execute' | 'other';
+export const MACRO_PHASE_KINDS = ['explore', 'implement', 'verify', 'review', 'execute', 'other'] as const;
+
+export type ModuleActivity = 'reading' | 'editing' | 'testing' | 'running' | 'retry' | 'error' | 'ok';
+export const MODULE_ACTIVITIES = ['reading', 'editing', 'testing', 'running', 'retry', 'error', 'ok'] as const;
+
+export interface TouchedModule {
+  board_id: string;
+  node_id: string;
+  /** Module label: short_title || title. */
+  title: string;
+  dimension: BoardDimension;
+  activity: ModuleActivity;
+  span_count: number;
+}
+
+export interface MacroPhase {
+  /** "PH-01". */
+  id: string;
+  /** 1-based phase order. */
+  seq: number;
+  kind: MacroPhaseKind;
+  /** Plain-language phase title; never a raw shell command. */
+  title: string;
+  /** One sentence naming the affected modules. */
+  summary: string;
+  status: SpanStatus;
+  modules: TouchedModule[];
+  span_ids: string[];
+  duration_ms?: number | null;
+  cost_label?: string | null;
 }
 
 /** Server -> browser WebSocket messages (docs/CONTRACT.md §1.4, §5, §6). */
