@@ -308,6 +308,8 @@ export interface SnapshotPayload {
   mcp_connected: boolean;
   /** Client names seen in MCP initialize, e.g. ["claude-code", "codex"]. */
   mcp_clients: string[];
+  /** Harness runs, newest first: persisted runs plus runs synthesized from local AI sessions. */
+  runs: HarnessRun[];
 }
 
 export type AiRequestState = 'open' | 'claimed' | 'review' | 'done';
@@ -387,3 +389,77 @@ export interface TraceStep {
 export function boardDimension(board: Pick<PipelineBoard, 'board_id' | 'dimension'>): BoardDimension {
   return board.dimension ?? (board.board_id === 'journey' ? 'journey' : 'architecture');
 }
+
+// ---------------------------------------------------------------------------
+// V1.2 Harness runtime white-box (docs/CONTRACT.md §6)
+// ---------------------------------------------------------------------------
+
+export type RunStatus = 'running' | 'ok' | 'error' | 'cancelled';
+export const RUN_STATUSES = ['running', 'ok', 'error', 'cancelled'] as const;
+
+export type SpanStatus = 'running' | 'ok' | 'retry' | 'error' | 'skipped';
+export const SPAN_STATUSES = ['running', 'ok', 'retry', 'error', 'skipped'] as const;
+
+export type ToolKind = 'mcp' | 'http' | 'cli' | 'browser' | 'llm' | 'file' | 'feishu' | 'db' | 'other';
+export const TOOL_KINDS = ['mcp', 'http', 'cli', 'browser', 'llm', 'file', 'feishu', 'db', 'other'] as const;
+
+export type RunSource = 'api' | 'mcp' | 'session';
+export const RUN_SOURCES = ['api', 'mcp', 'session'] as const;
+
+/** One tool invocation (or decision) inside a run. */
+export interface RunSpan {
+  /** e.g. "SP-01". */
+  id: string;
+  /** 1-based execution order. */
+  seq: number;
+  stage?: string;
+  tool_kind: ToolKind;
+  /** e.g. "POST /v3/task", "Playwright.click", "Edit". */
+  tool_name: string;
+  title: string;
+  /** Secret-redacted key input. */
+  input_summary?: string;
+  /** Secret-redacted key output or error. */
+  output_summary?: string;
+  /** Why this branch or tool was chosen. */
+  decision_reason?: string;
+  status: SpanStatus;
+  board_id?: string | null;
+  node_id?: string | null;
+  /** Repo-relative paths relevant to this step. */
+  files?: string[];
+  duration_ms?: number | null;
+  /** e.g. "12 credits", "1.8k tokens". */
+  cost_label?: string | null;
+  started_at: string;
+  ended_at?: string | null;
+}
+
+/** One execution of a harness, agent session or pipeline. */
+export interface HarnessRun {
+  /** "RUN-01", or "session-<agent>" for runs synthesized from local AI sessions. */
+  id: string;
+  project_id: string;
+  source: RunSource;
+  /** e.g. "AuditBot E2E", "Claude Code", "Codex". */
+  harness: string;
+  title: string;
+  trigger?: string;
+  status: RunStatus;
+  summary?: string | null;
+  total_duration_ms?: number | null;
+  total_cost_label?: string | null;
+  spans: RunSpan[];
+  started_at: string;
+  ended_at?: string | null;
+  updated_at: string;
+}
+
+/** Server -> browser WebSocket messages (docs/CONTRACT.md §1.4, §5, §6). */
+export type WsMessage =
+  | ({ type: 'snapshot'; timestamp: string } & SnapshotPayload)
+  | { type: 'board_updated'; project_id: string; timestamp: string; [key: string]: unknown }
+  | { type: 'activity_updated'; project_id: string; timestamp: string; [key: string]: unknown }
+  | { type: 'requests_updated'; project_id: string; requests: AiRequest[]; projects: ProjectSummary[]; timestamp: string }
+  | { type: 'runs_updated'; project_id: string; runs: HarnessRun[]; timestamp: string }
+  | { type: 'pong'; timestamp: string };

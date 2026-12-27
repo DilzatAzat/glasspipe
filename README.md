@@ -48,7 +48,7 @@ mkdir -p ~/.agents/skills && cp -R skills/glasspipe ~/.agents/skills/
 
 Cursor 等其他工具：把 [`skills/glasspipe/SKILL.md`](skills/glasspipe/SKILL.md) 的内容加进项目规则。
 
-## 三种用法
+## 四种用法
 
 ### ① 接手一个项目，3 分钟看清架构和每一种报错
 
@@ -85,6 +85,23 @@ AI 会先问你几个问题（谁在用、从哪开始、成功是什么样、�
 
 没接 MCP 时，同一个位置会给出「复制修改要求给 AI」，粘贴到任何 AI 对话里都能用。
 
+### ④ 看 AI 和自动化脚本这次到底做了什么（运行白盒）
+
+切到顶部的「运行白盒」：左边是一次次运行，右边是这次运行的每一步。调用了哪个工具（MCP、接口、命令行、浏览器、大模型、文件、飞书、数据库）、输入输出是什么、为什么走这一步、成功还是重试、花了多久多少钱。点「在图上定位」会回到流程图，把这次运行经过的步骤按顺序点亮。
+
+- **本机的 Claude Code / Codex**：不用做任何配置。Glasspipe 读本机会话记录，自动把它在这个项目里的工具调用排成一条运行记录（只读）。
+- **你自己的测试脚本、E2E、流水线**：接了 MCP 的 AI 用 `start_run` → `record_span` → `finish_run` 上报；其他脚本用 HTTP：
+
+```bash
+RUN=$(curl -s -X POST localhost:3100/api/runs -H 'Content-Type: application/json' \
+  -d '{"harness":"AuditBot E2E","title":"导入回归"}' | jq -r .run.id)
+curl -s -X POST localhost:3100/api/runs/$RUN/spans -H 'Content-Type: application/json' \
+  -d '{"tool_kind":"http","tool_name":"POST /v3/task","title":"提交导入任务","files":["src/routes/github.ts"]}'
+curl -s -X POST localhost:3100/api/runs/$RUN/finish -H 'Content-Type: application/json' -d '{"status":"ok"}'
+```
+
+带上 `files`，这一步会自动关联到代码覆盖这些文件的那张卡片。文字里的密钥、Token 会在保存前打码；每个项目最多保留 30 条运行记录，存在 `~/.glasspipe/projects/<项目>/runs.json`，不写进你的仓库。
+
 ---
 
 ## 给 AI 用的 MCP 接口
@@ -99,8 +116,9 @@ AI 会先问你几个问题（谁在用、从哪开始、成功是什么样、�
 | Tool | `check_drift` | 哪些卡片和代码对不上了 |
 | Tool | `get_pipeline_context` | 读某张图或某个节点的完整上下文 |
 | Tool | `list_requests` / `claim_request` / `complete_request` | 地图上标记的修改：查看、领取（同一条只会被一个 AI 领走）、回报 |
+| Tool | `start_run` / `record_span` / `finish_run` / `list_runs` | 运行白盒：上报一次运行的每一步（工具、输入输出、决策原因、耗时、成本），或者读回来 |
 
-浏览器和其他工具用的 REST 接口：`GET /api/boards`、`/api/search`、`/api/file`、`/api/diff`、`/api/requests`。完整定义见 [`docs/CONTRACT.md`](docs/CONTRACT.md)。
+浏览器和其他工具用的 REST 接口：`GET /api/boards`、`/api/search`、`/api/file`、`/api/diff`、`/api/requests`、`/api/runs`。完整定义见 [`docs/CONTRACT.md`](docs/CONTRACT.md)。
 
 ## 常用设置
 

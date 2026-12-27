@@ -7,10 +7,11 @@ import { ProjectFiles } from './files.js';
 import { computeFreshness, type FreshnessResult } from './freshness.js';
 import { Mutex } from './mutex.js';
 import { RequestStore, SNAPSHOT_REQUEST_LIMIT } from './requests.js';
+import { mergeRuns, RunStore, synthesizeSessionRuns } from './runs.js';
 import { scanColdStart } from './scanner.js';
-import { createSeedBoards } from './seed.js';
+import { createSeedBoards, createSeedRuns } from './seed.js';
 import { BoardStore, REPO_ROOT, StoreError, type MutationResult } from './store.js';
-import type { ColdStartDiscovery, LiveActivity, PipelineBoard, ProjectSummary, SnapshotPayload } from './types.js';
+import type { ColdStartDiscovery, HarnessRun, LiveActivity, PipelineBoard, ProjectSummary, SnapshotPayload } from './types.js';
 import { ActivityWatcher } from './watcher.js';
 
 /**
@@ -58,6 +59,8 @@ export interface ProjectContext {
   derive: Mutex;
   /** AI request queue of this project (read-only for the demo). */
   requests: RequestStore;
+  /** Harness runs reported over REST / MCP (read-only seed runs for the demo). */
+  runs: RunStore;
 }
 
 /** Board state that was published together with a freshness result. */
@@ -98,6 +101,8 @@ export interface ManagerEvents {
   onBoardUpdated: (event: string, ctx: ProjectContext, update: BoardUpdate) => void;
   /** The request queue of a project changed. */
   onRequestsUpdated?: (ctx: ProjectContext) => void;
+  /** A reported run of a project changed. */
+  onRunsUpdated?: (ctx: ProjectContext) => void;
 }
 
 export interface ManagerOptions {
@@ -206,7 +211,7 @@ export class ProjectManager {
   async stop(): Promise<void> {
     if (this.freshnessTimer) clearTimeout(this.freshnessTimer);
     await Promise.allSettled(
-      [...this.contexts.values()].map((c) => Promise.all([c.watcher?.stop(), c.store.flush(), c.requests.flush()])),
+      [...this.contexts.values()].map((c) => Promise.all([c.watcher?.stop(), c.store.flush(), c.requests.flush(), c.runs.flush()])),
     );
   }
 
@@ -324,8 +329,8 @@ export class ProjectManager {
         { memoryBoards: createSeedBoards(new Date().toISOString()) },
       );
       await store.init();
-      const ctx: ProjectContext = { id, name: DEMO_NAME, dir: null, isDemo: true, store, files: null, watcher: null, coldStart: null, freshness: emptyFreshness(), freshRev: 0, publishedRev: 0, derive: new Mutex(), requests: new RequestStore(null, DEMO_ID) };
-      await ctx.requests.init();
+      const ctx: ProjectContext = { id, name: DEMO_NAME, dir: null, isDemo: true, store, files: null, watcher: null, coldStart: null, freshness: emptyFreshness(), freshRev: 0, publishedRev: 0, derive: new Mutex(), requests: new RequestStore(null, DEMO_ID), runs: new RunStore(null, DEMO_ID, createSeedRuns(new Date().toISOString())) };
+      await Promise.all([ctx.requests.init(), ctx.runs.init()]);
       ctx.freshness = await computeFreshness(store.boardsView(), null, null);
       ctx.freshRev = store.revision;
       return ctx;
@@ -354,8 +359,9 @@ export class ProjectManager {
       publishedRev: 0,
       derive: new Mutex(),
       requests: new RequestStore(path.join(this.stateDir(id), 'requests.json'), id),
+      runs: new RunStore(path.join(this.stateDir(id), 'runs.json'), id),
     };
-    await ctx.requests.init();
+    await Promise.all([ctx.requests.init(), ctx.runs.init()]);
     const [coldStart] = await Promise.all([scanColdStart(entry.project_dir).catch(() => null), this.refresh(ctx, true)]);
     ctx.coldStart = coldStart;
     return ctx;
@@ -539,7 +545,7 @@ export class ProjectManager {
     if (!entry || !this.isOnline(entry)) throw new ProjectError(404, `Project directory is offline: ${existing.dir}`);
     if (this.dataFileFor(entry) !== existing.store.filePath) {
       // Storage location changed (e.g. a .pipeline/boards.json appeared): finish pending writes first.
-      await existing.store.flush();
+      await Promise.all([existing.store.flush(), existing.requests.flush(), existing.runs.flush()]);
       return this.buildContext(id);
     }
     await existing.store.reload();
@@ -636,6 +642,7 @@ export class ProjectManager {
       cold_start: ctx.coldStart,
       live_activity: ctx.watcher?.current() ?? null,
       requests: ctx.requests.list(SNAPSHOT_REQUEST_LIMIT),
+      runs: this.runsOf(ctx),
       mcp_connected: this.mcpClients.size > 0 || this.mcpSeen,
       mcp_clients: [...this.mcpClients].sort(),
     };
@@ -663,5 +670,16 @@ export class ProjectManager {
   /** Called after a change to ctx.requests; broadcasts only for the active project. */
   requestsChanged(ctx: ProjectContext): void {
     if (ctx === this.activeCtx) this.events.onRequestsUpdated?.(ctx);
+  }
+
+  /** Persisted runs plus runs synthesized from this project's local AI sessions, newest first. */
+  runsOf(ctx: ProjectContext): HarnessRun[] {
+    const session = ctx.isDemo ? [] : synthesizeSessionRuns(ctx.id, ctx.watcher?.current() ?? null, ctx.store.boardsView());
+    return mergeRuns(ctx.runs.list(), session);
+  }
+
+  /** Called after a change to ctx.runs; broadcasts only for the active project. */
+  runsChanged(ctx: ProjectContext): void {
+    if (ctx === this.activeCtx) this.events.onRunsUpdated?.(ctx);
   }
 }

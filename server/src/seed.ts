@@ -1,5 +1,5 @@
 import { autoLayout, LAYOUT_X_GAP, LAYOUT_Y_GAP } from './layout.js';
-import type { BoardDimension, BoardViewMode, NodeStatus, PipelineBoard, PipelineEdge, PipelineNode } from './types.js';
+import type { BoardDimension, BoardViewMode, HarnessRun, NodeStatus, PipelineBoard, PipelineEdge, PipelineNode, RunSpan } from './types.js';
 
 /** Grid cell in the architecture layout, so pinned seed cards follow the spacing constants. */
 function at(col: number, row: number): { x: number; y: number } {
@@ -604,4 +604,128 @@ export function createSeedBoards(now: string): Record<string, PipelineBoard> {
     'live-canvas-flow': canvasFlowBoard(now),
     'ref-rag-agent': ragReferenceBoard(now),
   };
+}
+
+/**
+ * Built-in example run for the read-only demo (docs/CONTRACT.md §6): an AI asked to draw the
+ * project map, step by step, linked to the demo's journey and architecture nodes. Timestamps
+ * end at `now` so the example always looks recent.
+ */
+export function createSeedRuns(now: string): HarnessRun[] {
+  const end = Date.parse(now);
+  const steps: Array<Omit<RunSpan, 'id' | 'seq' | 'started_at' | 'ended_at'> & { at: number }> = [
+    {
+      at: 0,
+      stage: '外部服务',
+      tool_kind: 'mcp',
+      tool_name: 'get_cold_start_context',
+      title: '取项目入口与报错线索',
+      input_summary: '{ project_id: "demo" }',
+      output_summary: '7 个入口、12 条报错原文、已有画布 0 张',
+      decision_reason: '先拿到代码里的入口和报错原文，避免全仓搜索',
+      status: 'ok',
+      board_id: 'journey-map-flow',
+      node_id: 'map-drawn',
+      files: ['server/src/tools.ts'],
+      duration_ms: 180,
+      cost_label: null,
+    },
+    {
+      at: 2_400,
+      stage: '读代码',
+      tool_kind: 'file',
+      tool_name: 'Read',
+      title: '读搜索接口与待办队列',
+      input_summary: 'server/src/search.ts, server/src/requests.ts',
+      output_summary: '找到 search()、RequestStore 两个入口',
+      status: 'ok',
+      board_id: 'journey',
+      node_id: 'search',
+      files: ['server/src/search.ts', 'server/src/requests.ts'],
+      duration_ms: 950,
+      cost_label: null,
+    },
+    {
+      at: 6_100,
+      stage: '意图判断',
+      tool_kind: 'llm',
+      tool_name: 'claude-opus',
+      title: '决定先画用户全流程，再画系统架构',
+      input_summary: '入口清单 + 两个核心文件',
+      output_summary: '用户全流程 7 个入口，系统架构 6 个模块',
+      decision_reason: '用户第一次打开最想知道「怎么用」，所以 journey 作为默认首页',
+      status: 'ok',
+      board_id: 'journey',
+      node_id: 'open-map',
+      duration_ms: 8_400,
+      cost_label: '3.2k tokens',
+    },
+    {
+      at: 15_000,
+      stage: '写入地图',
+      tool_kind: 'mcp',
+      tool_name: 'sync_pipeline',
+      title: '写入「用户全流程」画布',
+      input_summary: '{ board_id: "journey", dimension: "journey", nodes: 7 }',
+      output_summary: '写入成功，1 条警告：「点 Logo」未写 return_target',
+      status: 'retry',
+      board_id: 'journey',
+      node_id: 'logo-home',
+      duration_ms: 320,
+      cost_label: null,
+    },
+    {
+      at: 16_200,
+      stage: '写入地图',
+      tool_kind: 'mcp',
+      tool_name: 'upsert_nodes',
+      title: '补上「回到首页」并写入系统架构',
+      input_summary: '{ board_id: "journey", nodes: [{ id: "logo-home", return_target: "首页" }] }',
+      output_summary: '两张图都已写入',
+      decision_reason: '只补缺的字段，用增量更新，不覆盖整张图',
+      status: 'ok',
+      board_id: 'live',
+      node_id: 'canvas',
+      duration_ms: 260,
+      cost_label: null,
+    },
+    {
+      at: 17_500,
+      stage: '自检',
+      tool_kind: 'cli',
+      tool_name: 'check_drift',
+      title: '核对每张卡片都对得上代码',
+      output_summary: 'ok 18 · stale 0 · missing 0',
+      status: 'ok',
+      board_id: 'journey-map-flow',
+      node_id: 'map-drawn',
+      files: ['server/src/store.ts'],
+      duration_ms: 640,
+      cost_label: null,
+    },
+  ];
+  const start = end - 18_200;
+  const spans: RunSpan[] = steps.map(({ at, ...rest }, i) => {
+    const started = new Date(start + at).toISOString();
+    const ended = new Date(start + at + (rest.duration_ms ?? 0)).toISOString();
+    return { id: `SP-${String(i + 1).padStart(2, '0')}`, seq: i + 1, ...rest, started_at: started, ended_at: ended };
+  });
+  return [
+    {
+      id: 'RUN-DEMO-01',
+      project_id: 'demo',
+      source: 'mcp',
+      harness: 'Claude Code',
+      title: '画出 Glasspipe 的用户全流程和系统架构',
+      trigger: '用户在 AI 对话里说：用 Glasspipe 画出这个项目的整体框架和核心流程',
+      status: 'ok',
+      summary: '6 步完成：读入口 → 判断 → 写两张图 → 补字段重试一次 → 自检全部通过',
+      total_duration_ms: 18_200,
+      total_cost_label: '3.2k tokens',
+      spans,
+      started_at: new Date(start).toISOString(),
+      ended_at: now,
+      updated_at: now,
+    },
+  ];
 }

@@ -7,6 +7,7 @@ import { optionsFromEnv, ProjectError, ProjectManager, type ProjectContext } fro
 import { DEFAULT_LIMIT, search } from './search.js';
 import { fileDiff } from './diff.js';
 import { RequestError, validateNewRequest, validateRequestPatch } from './requests.js';
+import { RunError, validateFinish, validateNewRun, validateSpan } from './runs.js';
 import { ReadOnlyError, StoreError } from './store.js';
 import { createMcpServer } from './tools.js';
 import { WsHub } from './wsHub.js';
@@ -42,6 +43,7 @@ async function main(): Promise<void> {
     onActivity: (ctx, activity) => hub.broadcastActivity(ctx, activity),
     onBoardUpdated: (event, ctx, update) => hub.broadcast(event, ctx, update),
     onRequestsUpdated: (ctx) => hub.broadcastRequests(ctx),
+    onRunsUpdated: (ctx) => hub.broadcastRuns(ctx),
   });
   const hub = new WsHub(manager);
   await manager.init();
@@ -127,6 +129,63 @@ async function main(): Promise<void> {
       manager.assertProject(ctx, searchParams.get('project_id'));
       if (ctx.isDemo || !ctx.dir) throw new HttpError(404, 'Demo project has no local repository');
       return sendJson(res, 200, await fileDiff(ctx.dir, searchParams.get('path') ?? '', searchParams.get('base')));
+    }
+    // Harness runs (docs/CONTRACT.md §6.2).
+    if (pathname === '/api/runs' || pathname === '/api/runs/start') {
+      manager.assertProject(ctx, searchParams.get('project_id'));
+      if (pathname === '/api/runs' && req.method === 'GET') return sendJson(res, 200, { project_id: ctx.id, runs: manager.runsOf(ctx) });
+      if (req.method === 'POST') {
+        const writable = manager.writableContext(ctx);
+        const input = validateNewRun(await readBody(req), 'api');
+        const run = await writable.runs.start(input);
+        manager.runsChanged(writable);
+        return sendJson(res, 201, { run, runs: manager.runsOf(writable) });
+      }
+      res.setHeader('Allow', pathname === '/api/runs' ? 'GET, POST, OPTIONS' : 'POST, OPTIONS');
+      throw new HttpError(405, `Method ${req.method} not allowed`);
+    }
+    const runRoute = /^\/api\/runs\/([^/]+)(?:\/(spans|finish))?\/?$/.exec(pathname);
+    if (runRoute) {
+      manager.assertProject(ctx, searchParams.get('project_id'));
+      const runId = decode(runRoute[1]);
+      const action = runRoute[2];
+      // Order: unsupported method (405) -> read-only demo (403) -> read-only session run (400).
+      const allowed = action ? req.method === 'POST' : req.method === 'GET' || req.method === 'DELETE';
+      if (!allowed) {
+        res.setHeader('Allow', action ? 'POST, OPTIONS' : 'GET, DELETE, OPTIONS');
+        throw new HttpError(405, `Method ${req.method} not allowed`);
+      }
+      if (req.method !== 'GET') manager.writableContext(ctx);
+      if (req.method !== 'GET' && runId.startsWith('session-')) {
+        throw new HttpError(400, 'Runs from local AI sessions are captured automatically and cannot be changed or deleted');
+      }
+      if (!action && req.method === 'GET') {
+        const run = manager.runsOf(ctx).find((r) => r.id === runId);
+        if (!run) throw new HttpError(404, `Run "${runId}" not found`);
+        return sendJson(res, 200, { run });
+      }
+      if (!action && req.method === 'DELETE') {
+        const writable = manager.writableContext(ctx);
+        await writable.runs.remove(runId);
+        manager.runsChanged(writable);
+        return sendJson(res, 200, { deleted: true, runs: manager.runsOf(writable) });
+      }
+      if (action === 'spans' && req.method === 'POST') {
+        const writable = manager.writableContext(ctx);
+        const input = validateSpan(await readBody(req));
+        const { span, run } = await writable.runs.recordSpan(runId, input, writable.store.boardsView());
+        manager.runsChanged(writable);
+        return sendJson(res, 201, { span, run, runs: manager.runsOf(writable) });
+      }
+      if (action === 'finish' && req.method === 'POST') {
+        const writable = manager.writableContext(ctx);
+        const input = validateFinish(await readBody(req));
+        const run = await writable.runs.finish(runId, input);
+        manager.runsChanged(writable);
+        return sendJson(res, 200, { run, runs: manager.runsOf(writable) });
+      }
+      res.setHeader('Allow', action ? 'POST, OPTIONS' : 'GET, DELETE, OPTIONS');
+      throw new HttpError(405, `Method ${req.method} not allowed`);
     }
     if (pathname === '/api/requests') {
       manager.assertProject(ctx, searchParams.get('project_id'));
@@ -263,6 +322,7 @@ function errorStatus(err: unknown): number | null {
   if (err instanceof ReadOnlyError) return 403;
   if (err instanceof NoteError) return err.status;
   if (err instanceof RequestError) return err.status;
+  if (err instanceof RunError) return err.status;
   if (err instanceof StoreError) return 400;
   return null;
 }
