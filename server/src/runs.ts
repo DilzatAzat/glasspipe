@@ -1,7 +1,7 @@
-import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import path from 'node:path';
-import { effectiveAnchors } from './anchors.js';
+import { readFile } from 'node:fs/promises';
+import { writeJsonAtomic } from './atomic.js';
+import { NodeIndex } from './nodeindex.js';
+import { cleanRepoPath } from './paths.js';
 import { Mutex } from './mutex.js';
 import { redact } from './sessions.js';
 import { StoreError } from './store.js';
@@ -144,12 +144,13 @@ function files(value: unknown): string[] | undefined {
   const out = new Set<string>();
   for (const f of value) {
     if (typeof f !== 'string') throw new RunError(400, '"files" must be an array of repo-relative paths');
-    if (f.includes('\0')) throw new RunError(400, '"files" entries must not contain NUL');
-    const p = f.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+|\/+$/g, '');
+    const c = cleanRepoPath(f);
+    if ('problem' in c) {
+      throw new RunError(400, c.problem === 'traversal' ? `"files" entry "${f}" must stay inside the project (no "..")` : c.problem === 'nul' ? '"files" entries must not contain NUL' : '"files" entries must be at most 400 characters');
+    }
+    const p = c.path;
     if (!p) continue;
-    if (p.split('/').some((seg) => seg === '..')) throw new RunError(400, `"files" entry "${f}" must stay inside the project (no "..")`);
     if (redact(p) !== p) throw new RunError(400, '"files" entry looks like it contains a secret; pass repo-relative paths only');
-    if (p.length > 400) throw new RunError(400, '"files" entries must be at most 400 characters');
     out.add(p);
     if (out.size >= MAX_FILES) break;
   }
@@ -215,53 +216,16 @@ export function validateFinish(body: Record<string, unknown>): FinishInput {
 // Matching files to map nodes
 // ---------------------------------------------------------------------------
 
-function covers(anchorPath: string, file: string): boolean {
-  const a = anchorPath.replace(/\/+$/, '');
-  return file === a || file.startsWith(`${a}/`);
-}
-
 /**
- * Best (board_id, node_id) for a set of repo-relative files: the node whose anchors cover
- * the most of the files, preferring exact file anchors over directories, journey boards over
- * architecture boards, and then board / node order. Null when nothing matches.
+ * Best (board_id, node_id) for a set of repo-relative files (see NodeIndex.best): the node
+ * whose anchors cover the most files, preferring exact file anchors, deeper anchors and
+ * journey boards. Null when nothing matches.
  */
 export function matchNode(
   boards: Readonly<Record<string, PipelineBoard>>,
   paths: string[],
 ): { board_id: string; node_id: string } | null {
-  if (paths.length === 0) return null;
-  // Compared left to right: more files covered, more exact file anchors, deeper (more
-  // specific) matching anchors, journey before architecture, fewer anchors, then board id
-  // and node order, so the same input always picks the same node.
-  type Cand = { board_id: string; node_id: string; key: number[] };
-  let best: Cand | null = null;
-  const better = (a: number[], b: number[]) => {
-    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] > b[i];
-    return false;
-  };
-  const ordered = Object.values(boards).sort((a, b) => a.board_id.localeCompare(b.board_id));
-  for (const board of ordered) {
-    const journey = boardDimension(board) === 'journey' ? 1 : 0;
-    (board.nodes ?? []).forEach((node, ni) => {
-      const anchors = effectiveAnchors(node);
-      if (anchors.length === 0) return;
-      let hits = 0;
-      let exact = 0;
-      let depth = 0;
-      for (const f of paths) {
-        const hit = anchors.filter((a) => covers(a.path, f));
-        if (hit.length === 0) continue;
-        hits += 1;
-        if (hit.some((a) => a.path === f)) exact += 1;
-        depth += Math.max(...hit.map((a) => a.path.split('/').length));
-      }
-      if (hits === 0) return;
-      const key = [hits, exact, depth, journey, -anchors.length, -ni];
-      if (!best || better(key, best.key)) best = { board_id: board.board_id, node_id: node.id, key };
-    });
-  }
-  const found = best as Cand | null;
-  return found ? { board_id: found.board_id, node_id: found.node_id } : null;
+  return paths.length === 0 ? null : new NodeIndex(boards).best(paths);
 }
 
 // ---------------------------------------------------------------------------
@@ -501,15 +465,7 @@ export class RunStore {
       if (!this.loaded) throw new StoreError('Run store not initialized');
       const draft = structuredClone(this.data);
       const value = mutator(draft, new Date().toISOString());
-      await mkdir(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-      try {
-        await writeFile(tmp, `${JSON.stringify(draft, null, 2)}\n`, 'utf8');
-        await rename(tmp, file);
-      } catch (err) {
-        await unlink(tmp).catch(() => undefined);
-        throw err;
-      }
+      await writeJsonAtomic(file, draft);
       this.data = draft;
       return structuredClone(value);
     });

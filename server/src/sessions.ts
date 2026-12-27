@@ -1,3 +1,4 @@
+import { isInside } from './paths.js';
 import { open, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -102,10 +103,6 @@ function commandForSummary(cmd: string): string {
 // ---------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------
-
-function isInside(child: string, parent: string): boolean {
-  return child === parent || child.startsWith(parent.endsWith('/') ? parent : `${parent}/`);
-}
 
 /** Repo-relative path for an absolute path inside one of the roots, else null. */
 function toRepoPath(abs: string, roots: string[]): string | null {

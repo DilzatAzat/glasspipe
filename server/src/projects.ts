@@ -1,6 +1,7 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { writeJsonAtomic } from './atomic.js';
 import os from 'node:os';
 import path from 'node:path';
 import { ProjectFiles } from './files.js';
@@ -8,7 +9,7 @@ import { computeFreshness, type FreshnessResult } from './freshness.js';
 import { Mutex } from './mutex.js';
 import { RequestStore, SNAPSHOT_REQUEST_LIMIT } from './requests.js';
 import { mergeRuns, RunStore, synthesizeSessionRuns } from './runs.js';
-import { enrichRunMacro } from './macro.js';
+import { enrichRunMacro, unmappedHotFiles } from './macro.js';
 import { scanColdStart } from './scanner.js';
 import { createSeedBoards, createSeedRuns } from './seed.js';
 import { BoardStore, REPO_ROOT, StoreError, type MutationResult } from './store.js';
@@ -54,6 +55,8 @@ export interface ProjectContext {
   freshness: FreshnessResult;
   /** Store revision `freshness` was computed for. */
   freshRev: number;
+  /** Dirty files + latest commit the last watcher-triggered freshness ran for. */
+  gitSig?: string;
   /** Highest store revision already sent to clients (board_updated or snapshot). */
   publishedRev: number;
   /** Serializes freshness computation and publication for this project. */
@@ -292,13 +295,9 @@ export class ProjectManager {
       projects: [...this.registry.values()],
     };
     const file = this.registryPath();
-    await mkdir(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     try {
-      await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-      await rename(tmp, file);
+      await writeJsonAtomic(file, data);
     } catch (err) {
-      await unlink(tmp).catch(() => undefined);
       console.warn('[projects] could not save registry:', (err as Error).message);
     }
   }
@@ -383,8 +382,15 @@ export class ProjectManager {
     if (ctx !== this.activeCtx) return;
     // Dirty files and new commits change freshness too; publish inside the derive queue so
     // this activity_updated can never overtake a newer board_updated.
+    // Freshness depends on the boards (tracked by revision) and on git: dirty files and HEAD.
+    // Most watcher changes are only new session events, so the four git calls run only when
+    // the working tree or the latest commit moved, or the boards changed since last time.
+    const sig = JSON.stringify([activity.dirty_files, activity.recent_commits[0]?.hash ?? null]);
     await ctx.derive.run(async () => {
-      await this.computeLatest(ctx);
+      if (sig !== ctx.gitSig || ctx.freshRev !== ctx.store.revision) {
+        await this.computeLatest(ctx);
+        ctx.gitSig = sig;
+      }
       if (ctx === this.activeCtx && ctx.watcher) this.events.onActivity(ctx, activity);
     });
   }
@@ -678,6 +684,11 @@ export class ProjectManager {
     const session = ctx.isDemo ? [] : synthesizeSessionRuns(ctx.id, ctx.watcher?.current() ?? null, ctx.store.boardsView());
     const boards = ctx.store.boardsView();
     return mergeRuns(ctx.runs.list(), session).map((r) => enrichRunMacro(r, boards));
+  }
+
+  /** Recently touched files that no anchor covers (see unmappedHotFiles). */
+  unmappedHotFiles(ctx: ProjectContext): Array<{ path: string; touches: number }> {
+    return ctx.isDemo ? [] : unmappedHotFiles(ctx.watcher?.current() ?? null, ctx.store.boardsView());
   }
 
   /** One run with its macro fields, for responses that return a single run. */

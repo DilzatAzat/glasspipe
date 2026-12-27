@@ -470,7 +470,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     {
       title: 'Assign task',
       description:
-        'Take over an architecture module: set the assignee, optionally describe the current task, ' +
+        'Deprecated: use claim_request / complete_request for marked work and start_run / record_span for progress. Take over an architecture module: set the assignee, optionally describe the current task, ' +
         'and optionally merge fields into the module spec. Omit spec to keep the existing definition.',
       inputSchema: {
         project_id: projectId.optional(),
@@ -500,7 +500,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     {
       title: 'Update node',
       description:
-        'Update live takeover state, architecture metadata or behavior details on a node. ' +
+        'Prefer upsert_nodes, which updates anchors and trace together. Update live takeover state, architecture metadata or behavior details on a node. ' +
         'assignee: null releases the node. "" or null clears current_task, layer, module_path, child_board_id, ' +
         'trigger and outcome; error_cases: [] clears the error list.',
       inputSchema: {
@@ -566,7 +566,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     {
       title: 'Log detail',
       description:
-        'Merge work details into a node: summary, files_changed, blocker. Pass blocker as "" or null to clear it.',
+        'Deprecated: use start_run / record_span / finish_run to report work. Merge work details into a node: summary, files_changed, blocker. Pass blocker as "" or null to clear it.',
       inputSchema: {
         project_id: projectId.optional(),
         board_id: boardId,
@@ -858,6 +858,11 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           missing_nodes: missing,
           ok_count: okCount,
           planned_count: plannedCount,
+          // Files local AI sessions keep touching that the map does not cover yet.
+          ...(() => {
+            const hot = manager.unmappedHotFiles(ctx);
+            return hot.length ? { unmapped_hot_files: hot } : {};
+          })(),
         });
       }),
   );
@@ -866,7 +871,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     'map_entry_flow',
     {
       title: 'Map an entry into a behavior tree',
-      description: 'Trace one real entry (route, event, command, page) through the code and record it as a verified tree board.',
+      description: 'Deprecated: map_project covers this. Trace one real entry (route, event, command, page) through the code and record it as a verified tree board.',
       argsSchema: {
         entry_path: z.string().describe('Repo-relative file of the entry, e.g. "apps/server/src/routes/skills.ts".'),
         entry_label: z.string().describe('Entry label, e.g. "POST /skills/import-github/preview".'),
@@ -942,6 +947,10 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           packages: cs?.packages ?? [],
           entries: (cs?.entries ?? []).slice(0, args.max_entries),
           error_literals: (cs?.error_literals ?? []).slice(0, args.max_error_literals),
+          ...(() => {
+            const hot = manager.unmappedHotFiles(ctx);
+            return hot.length ? { unmapped_hot_files: hot } : {};
+          })(),
           next_step: Object.keys(boards).length === 0
             ? 'No map yet. Draw both dimensions: board "journey" (dimension "journey", view_mode "tree": what people do, Level 1 entries -> Level 2 pages/cards -> Level 3 results, with state_effect and trace) and board "live" (dimension "architecture": 6-10 modules). Then check_drift.'
             : `A map exists (${[...new Set(Object.values(boards).map((b) => boardDimension(b)))].join(' + ')}). Patch it with upsert_nodes instead of rewriting it${boards.journey ? '' : '; the 用户全流程 board "journey" is still missing'}${boards.live ? '' : '; the 系统架构 board "live" is still missing'}. Run check_drift afterwards.`,
@@ -1241,7 +1250,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
         projectLine(ctx),
         '',
         '步骤：',
-        `1. 先调用 get_cold_start_context({ project_id: "${ctx.id}" })，拿到入口、报错线索、包结构和已有画布；只读需要的文件，不要全仓 grep。`,
+        `1. 先调用 get_cold_start_context({ project_id: "${ctx.id}" })，拿到入口、报错线索、包结构和已有画布；只读需要的文件，不要全仓 grep。返回里有 unmapped_hot_files 时，优先把这些最近常改却没上图的文件补成节点或补进已有节点的 anchors。`,
         `2. 用户全流程：board_id "journey"，dimension "journey"，view_mode "tree"。${write('journey', hasJourney)}`,
         '   - 从人的第一个动作开始（「打开首页」「在飞书发消息」「运行命令」）。',
         '   - 第一层：用户能直接做的入口动作（kind "page" / "action"），每个 spec.responsibility 写一句话说明它干什么。',

@@ -221,6 +221,12 @@ async function main(): Promise<void> {
       res.setHeader('Allow', 'PATCH, DELETE, OPTIONS');
       throw new HttpError(405, `Method ${req.method} not allowed`);
     }
+    // Legacy routes (V0.5 notes, V0.6 verify): the current web app does not call them; kept for
+    // older clients and marked deprecated. Changes for an AI go through /api/requests.
+    if (/^\/api\/boards\/[^/]+\/nodes\/[^/]+\/(verify|notes)(\/|$)/.test(pathname)) {
+      res.setHeader('Deprecation', 'true');
+      res.setHeader('Link', '</api/requests>; rel="successor-version"');
+    }
     const verify = /^\/api\/boards\/([^/]+)\/nodes\/([^/]+)\/verify\/?$/.exec(pathname);
     if (verify) {
       if (req.method !== 'POST') {
