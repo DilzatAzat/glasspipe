@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowLeft, X } from 'lucide-react'
-import { BoardHeader } from './BoardHeader'
+import { BoardHeader, ProjectLinks } from './BoardHeader'
 import { CodePreview, CopyButton } from './CodePreview'
 import { GlobalSearch } from './GlobalSearch'
 import { HarnessView, type WorkMemory } from './HarnessView'
@@ -9,21 +9,30 @@ import { NodeInspector } from './NodeInspector'
 import { Welcome } from './Welcome'
 import type { Navigate } from './hierarchy'
 import { title, topology } from './model'
-import type { BoardDimension, PipelineBoard, PipelineNode, SearchHit, SnapshotPayload } from './pipeline'
+import type {
+  BoardDimension,
+  PipelineBoard,
+  PipelineNode,
+  ProjectSummary,
+  SearchHit,
+  SnapshotPayload,
+} from './pipeline'
 import { boardRunOverlay, sortRuns, macroRun, resolvePhase, type PhaseChoice } from './runs'
-import { switchedMessage, useBoards, type BoardActions } from './useBoards'
+import { projectPrompt } from './projectPrompt'
+import { parseProjectRoute, pushProjectUrl, replaceProjectUrl, subscribeProjectRoute } from './projectRoute'
+import { useBoards, useProjectList, type BoardActions } from './useBoards'
 import { WorkspaceBar, dimensions, type View } from './WorkspaceBar'
 import { useWorkspaceContext, type Highlight } from './workContext'
-function MissingMap({ dimension, project }: { dimension: BoardDimension; project: string }) {
+function MissingMap({ dimension, project }: { dimension: BoardDimension; project: SnapshotPayload }) {
   const { name, icon: Icon, prompt } = dimensions[dimension]
-  const instruction = `用 Glasspipe 为「${project}」补画${name}，${prompt}，保留已有地图。`
+  const instruction = `用 Glasspipe 为「${project.project_name}」补画${name}，${prompt}，保留已有地图。`
   return (
     <section className="missing-map">
       <Icon size={28} />
       <h1>还没有{name}图</h1>
       <p>在项目的 AI 对话里发送这句话：</p>
       <blockquote>{instruction}</blockquote>
-      <CopyButton text={instruction} label="复制给 AI" />
+      <CopyButton text={`${projectPrompt(project)}\n${instruction}`} label="复制给 AI" />
     </section>
   )
 }
@@ -294,7 +303,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
               <Welcome snapshot={s} />
             )
           ) : !board || !t ? (
-            <MissingMap dimension={dimension} project={s.project_name} />
+            <MissingMap dimension={dimension} project={s} />
           ) : (
             <>
               <div className="map-title">
@@ -412,22 +421,67 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     </>
   )
 }
-export function App() {
-  const actions = useBoards(),
-    s = actions.snapshot
+function ProjectPicker({
+  reason,
+  retry,
+  projects,
+  id,
+}: {
+  reason: string
+  retry: () => void
+  projects?: ProjectSummary[]
+  id?: string | null
+}) {
+  return (
+    <main className="popover projects">
+      <h3>选择项目</h3>
+      <p role="alert">{reason}</p>
+      <button className="btn" onClick={retry}>
+        重试
+      </button>
+      <ProjectLinks projects={projects} choose={(next) => (next === id ? retry() : pushProjectUrl(next))} />
+    </main>
+  )
+}
+
+const routeMessages: Record<string, string> = {
+  PROJECT_UNKNOWN: '找不到这个项目。请核对链接，或在项目目录运行 glasspipe 后重试。',
+  PROJECT_OFFLINE: '项目目录离线。请恢复目录后重试，或选择其他项目。',
+  DAEMON_DRAINING: '项目服务正在重启，请稍后重试。未自动重发写入操作。',
+  INVALID_SELECTOR: '项目链接无效，请核对项目编号。',
+}
+
+function ProjectPage({ id }: { id: string | null }) {
+  const actions = useBoards(id, replaceProjectUrl)
+  const { snapshot: s, routeError, retry } = actions
+  if (!s && (routeError || actions.failed)) {
+    const reason = routeError
+      ? (routeMessages[routeError.code] ?? routeError.message)
+      : '无法连接项目服务，请确认服务已启动。'
+    return <ProjectPicker reason={reason} retry={retry} projects={actions.projects} id={id} />
+  }
   return (
     <>
-      {actions.projectChanged && (
-        <button className="toast" onClick={actions.dismissChange}>
-          {switchedMessage}
+      {actions.notice && (
+        <button className="toast" onClick={actions.dismissNotice}>
+          {actions.notice}
           <X />
         </button>
       )}
       {s ? (
         <Workspace key={s.project_id} snapshot={s} actions={actions} />
       ) : (
-        <div className="loading">{actions.failed ? '无法连接项目服务，正在重试…' : '正在打开项目地图…'}</div>
+        <div className="loading">正在打开项目地图…</div>
       )}
     </>
   )
+}
+
+export function App() {
+  const search = useSyncExternalStore(subscribeProjectRoute, () => window.location.search)
+  const route = parseProjectRoute(search)
+  const projects = useProjectList(route.kind === 'invalid')
+  if (route.kind === 'invalid')
+    return <ProjectPicker projects={projects} reason={route.reason} retry={() => window.location.reload()} />
+  return <ProjectPage id={route.kind === 'valid' ? route.projectId : null} />
 }
