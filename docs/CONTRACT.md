@@ -333,4 +333,49 @@ export interface HarnessRun {
    - Clicking a touched node opens `NodeInspector` showing a **「本次运行实录」** section (tool kind, tool name, input/output, decision reason, status) right above the static white-box trace!
    - Strictly 0 occurrences of all 7 banned jargon terms across `web/src` and `web/dist`.
 
+### 6.4 V1.2.1 Macro Work White-Box & Module Intervention Upgrade (宏观工作白盒 + 从模块干涉)
+Engineers already see raw CLI commands in their terminal; Glasspipe MUST surface **macro work phases and touched business modules** rather than raw shell command logs, and let humans **intervene on any module directly**.
+
+```ts
+export type MacroPhaseKind = 'explore' | 'implement' | 'verify' | 'review' | 'execute' | 'other';
+export const MACRO_PHASE_KINDS = ['explore', 'implement', 'verify', 'review', 'execute', 'other'] as const;
+
+export type ModuleActivity = 'reading' | 'editing' | 'testing' | 'running' | 'retry' | 'error' | 'ok';
+
+export interface TouchedModule {
+  board_id: string;
+  node_id: string;
+  /** Human-readable module label (short_title || title). */
+  title: string;
+  dimension: BoardDimension;
+  activity: ModuleActivity;
+  span_count: number;
+}
+
+export interface MacroPhase {
+  id: string;                 // "PH-01"
+  seq: number;                // 1-based macro phase order
+  kind: MacroPhaseKind;
+  /** Clean human macro phase title — NEVER raw shell commands (e.g. "调研核心模块", "改造业务实现", "构建与测试验证"). */
+  title: string;
+  /** 1-sentence human macro summary naming affected business modules. */
+  summary: string;
+  status: SpanStatus;
+  modules: TouchedModule[];
+  span_ids: string[];
+  duration_ms?: number | null;
+  cost_label?: string | null;
+}
+```
+- `HarnessRun` adds optional computed fields:
+  - `macro_summary?: string` — 1-line human summary of what the run is doing macroscopically (e.g. `"正在调研「HTTP / WS」「项目管理」等 2 个模块"`).
+  - `phases?: MacroPhase[]` — 2–6 clean macro phases derived server-side for BOTH local `session` runs (grouping consecutive explore/implement/verify actions into human phases, stripping `<gitref>:` prefixes in `sessions.ts` so `git show rev:path` maps accurately to project modules, and sanitizing raw shell strings out of primary titles) AND `api`/`mcp` runs (grouping consecutive spans by `stage`).
+  - `touched_modules?: TouchedModule[]` — deduplicated run-level list of business modules touched and their dominant activity.
+- **Web UX Rules**:
+  1. Top 3rd tab label is **`工作白盒`**.
+  2. Primary canvas of `HarnessView` is a **Horizontal Macro Phase Pipeline** (`① 调研现状 → ② 改造模块 → ③ 构建与测试`) + **「涉及模块 · 可直接干涉」** action cards (`干涉此模块 →` jumps to the module on the map, opens `NodeInspector`, and auto-focuses the `想改哪里？` intervention input!).
+  3. Raw underlying `RunSpan[]` (tool calls / CLI commands / payloads) are **collapsed by default** inside an accordion (`▸ 查看底层执行明细（N 条）`) so primary UI stays 100% macro and noise-free.
+  4. On `用户全流程` / `系统架构` maps, when any active/recent run touches modules, display a slim **Macro Live Bar** showing who is currently working on which Chinese module names, with 1-click module jump & intervention.
+
+
 
