@@ -34,6 +34,7 @@ import {
   topology,
 } from './model'
 import { layout } from './layout'
+import { formatOverlayBadge, SPAN_STATUS_LABELS, type NodeRunOverlay } from './runs'
 
 function icon(n: Step, guard: boolean) {
   if (n.state_effect === 'return') return Undo2
@@ -62,8 +63,20 @@ interface Props {
   setOpen: (ids: string[]) => void
   details: (n: Step) => void
   enter: (n: Step) => void
+  runOverlay?: Map<string, NodeRunOverlay>
 }
-export function MapView({ graph, board, selected, list, journey, open, setOpen, details, enter }: Props) {
+export function MapView({
+  graph,
+  board,
+  selected,
+  list,
+  journey,
+  open,
+  setOpen,
+  details,
+  enter,
+  runOverlay,
+}: Props) {
   const surface = useRef<HTMLDivElement>(null)
   const [size, resize] = useState([0, 0])
   const tree = board.view_mode === 'tree'
@@ -140,12 +153,25 @@ export function MapView({ graph, board, selected, list, journey, open, setOpen, 
         : text
     const action = child ? () => enter(n) : count && !list ? () => toggle(n) : () => details(n)
     const kind = guard ? 'guard' : n.kind || 'module'
+    const runState = runOverlay?.get(n.id)
+    const runTitle = runState
+      ? runState.spans
+          .map((sp) => `#${sp.seq} [${SPAN_STATUS_LABELS[sp.status]}] ${sp.title}`)
+          .join('\n')
+      : undefined
     return (
       <>
         <button
-          className={`card ${kind} ${Icon === PanelTop ? 'window' : ''} ${plan ? 'planned' : ''}`}
+          className={`card ${kind} ${Icon === PanelTop ? 'window' : ''} ${plan ? 'planned' : ''} ${runState ? 'run-touched' : ''}`}
           data-effect={n.state_effect}
-          title={journey && description ? `${n.title} · ${description}` : n.title}
+          data-run-status={runState?.status}
+          title={
+            runTitle
+              ? `${n.title}\n${runTitle}`
+              : journey && description
+                ? `${n.title} · ${description}`
+                : n.title
+          }
           aria-expanded={count && !list ? expanded : undefined}
           onClick={action}
         >
@@ -173,7 +199,12 @@ export function MapView({ graph, board, selected, list, journey, open, setOpen, 
             !!count &&
             !list && <span className={`plus ${expanded ? 'minus' : ''}`}>{expanded ? '−' : `+${count}`}</span>
           )}
-          {plan && <span className="plan-label">规划中</span>}
+          {plan && <span className={`plan-label ${runState ? 'with-run' : ''}`}>规划中</span>}
+          {runState && (
+            <span className={`run-badge status-${runState.status}`} title={runTitle}>
+              {formatOverlayBadge(runState)}
+            </span>
+          )}
           {signal?.size ? (
             <span className="signal">
               <Zap size={12} />

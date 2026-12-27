@@ -249,6 +249,7 @@ export interface SearchHit {
 
 export interface SnapshotPayload {
   requests: AiRequest[]
+  runs?: HarnessRun[]
   mcp_connected: boolean
   mcp_clients: string[]
   version: 1
@@ -262,6 +263,51 @@ export interface SnapshotPayload {
   node_freshness: Record<string, NodeFreshness>
   cold_start: ColdStartDiscovery | null
   live_activity: LiveActivity | null
+}
+export const RUN_STATUSES = ['running', 'ok', 'error', 'cancelled'] as const
+export type RunStatus = (typeof RUN_STATUSES)[number]
+
+export const SPAN_STATUSES = ['running', 'ok', 'retry', 'error', 'skipped'] as const
+export type SpanStatus = (typeof SPAN_STATUSES)[number]
+
+export const TOOL_KINDS = ['mcp', 'http', 'cli', 'browser', 'llm', 'file', 'feishu', 'db', 'other'] as const
+export type ToolKind = (typeof TOOL_KINDS)[number]
+
+export interface RunSpan {
+  id: string
+  seq: number
+  stage?: string
+  tool_kind: ToolKind
+  tool_name: string
+  title: string
+  input_summary?: string
+  output_summary?: string
+  decision_reason?: string
+  status: SpanStatus
+  board_id?: string | null
+  node_id?: string | null
+  files?: string[]
+  duration_ms?: number | null
+  cost_label?: string | null
+  started_at: string
+  ended_at?: string | null
+}
+
+export interface HarnessRun {
+  id: string
+  project_id: string
+  source: 'api' | 'mcp' | 'session'
+  harness: string
+  title: string
+  trigger?: string
+  status: RunStatus
+  summary?: string | null
+  total_duration_ms?: number | null
+  total_cost_label?: string | null
+  spans: RunSpan[]
+  started_at: string
+  ended_at?: string | null
+  updated_at: string
 }
 export type AiRequestState = 'open' | 'claimed' | 'review' | 'done'
 export interface AiRequest {
