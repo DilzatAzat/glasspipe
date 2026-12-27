@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { autoLayout } from './layout.js';
 import { defaultBoardTitle } from './seed.js';
 import { summarizeChildBoard } from './rollup.js';
-import { anchorsFromModulePath, cleanAnchors, modulePathFromAnchors } from './anchors.js';
+import { anchorsFromModulePath, cleanAnchors, effectiveAnchors, modulePathFromAnchors } from './anchors.js';
 import { readGitState } from './freshness.js';
 import type { ProjectContext, ProjectManager } from './projects.js';
 import { StoreError, type MutationResult } from './store.js';
@@ -111,10 +111,10 @@ const returnTarget = z.string().max(40).nullable().describe('Where a "return" la
 const traceSchema = z
   .array(
     z.object({
-      stage: z.string().min(1).max(40).describe('Stage tag, e.g. 前端界面 / 飞书入口 / 接口路由 / 意图判断 / 核心服务 / 数据存储 / 外部服务 / 用户看到.'),
-      title: z.string().min(1).max(200).describe('What happens at this step, in plain words.'),
-      detail: z.string().max(500).optional().describe('HTTP route, card type, condition, table…'),
-      anchor_id: z.string().min(1).optional().describe('Id of one of this node\'s anchors, so the step opens that code line.'),
+      stage: z.string().trim().min(1).max(40).describe('Stage tag, e.g. 前端界面 / 飞书入口 / 接口路由 / 意图判断 / 核心服务 / 数据存储 / 外部服务 / 用户看到.'),
+      title: z.string().trim().min(1).max(200).describe('What happens at this step, in plain words.'),
+      detail: z.string().trim().max(500).optional().describe('HTTP route, card type, condition, table…'),
+      anchor_id: z.string().trim().min(1).optional().describe('Id of one of this node\'s anchors, so the step opens that code line. Omit for a step with no code of its own.'),
     }),
   )
   .max(30)
@@ -164,14 +164,26 @@ function applyStateFields(node: PipelineNode, input: { state_effect?: StateEffec
   }
 }
 
-/** Every trace step's anchor_id must name one of the node's anchors. */
-function checkTraceAnchors(nodes: PipelineNode[]): void {
+/**
+ * Anchor ids are unique within a node, and every trace step's anchor_id names exactly one
+ * of the node's anchors (as they will be stored, i.e. after normalization). The same id
+ * on different nodes is fine. Throws inside the mutator, so the whole write is rolled back.
+ */
+function checkTraceAnchors(nodes: PipelineNode[], hint = ''): void {
   for (const n of nodes) {
+    const stored = effectiveAnchors(n);
+    const count = new Map<string, number>();
+    for (const a of stored) if (a.id) count.set(a.id, (count.get(a.id) ?? 0) + 1);
+    const dup = [...count].filter(([, c]) => c > 1).map(([id]) => id);
+    if (dup.length > 0) {
+      throw new StoreError(`Node "${n.id}": anchor id${dup.length > 1 ? 's' : ''} ${dup.map((d) => `"${d}"`).join(', ')} used by more than one anchor. Give each anchor of a node its own id.`);
+    }
     if (!n.trace?.length) continue;
-    const ids = new Set((n.anchors ?? []).map((a) => a.id).filter(Boolean));
     for (const t of n.trace) {
-      if (t.anchor_id && !ids.has(t.anchor_id)) {
-        throw new StoreError(`Node "${n.id}": trace step "${t.title}" references anchor_id "${t.anchor_id}", which is not one of its anchors (${[...ids].join(', ') || 'none with ids'}).`);
+      if (t.anchor_id && !count.has(t.anchor_id)) {
+        throw new StoreError(
+          `Node "${n.id}": trace step "${t.title}" references anchor_id "${t.anchor_id}", which is not one of its anchors (${[...count.keys()].join(', ') || 'none with ids'}).${hint}`,
+        );
       }
     }
   }
@@ -527,7 +539,11 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           if (args.layer !== undefined) node.layer = clearable(args.layer);
           // A new module_path replaces the anchors it is derived from; otherwise the old
           // anchors would win on normalization and the change would be silently dropped.
-          if (args.module_path !== undefined) Object.assign(node, anchorFields(undefined, args.module_path));
+          if (args.module_path !== undefined) {
+            Object.assign(node, anchorFields(undefined, args.module_path));
+            // Paths from module_path carry no ids; never leave trace steps pointing at nothing.
+            checkTraceAnchors([node], ' Changing module_path replaces the anchors; use upsert_nodes to update anchors (with ids) and trace together.');
+          }
           if (args.kind !== undefined) node.kind = args.kind;
           if (args.child_board_id !== undefined) node.child_board_id = clearable(args.child_board_id);
           if (args.trigger !== undefined) node.trigger = clearable(args.trigger);
@@ -1122,34 +1138,56 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     'design_blueprint',
     {
       title: '先和 AI 梳理框架蓝图',
-      description: 'Plan a new project or feature as planned:true blueprint modules and branch trees before any code is written.',
+      description:
+        'Plan a new project or feature as planned:true blueprint nodes before any code is written. Draws whichever root is ' +
+        'missing (用户全流程 "journey", 系统架构 "live"); with both roots in place, the feature gets its own new journey tree.',
       argsSchema: {
         idea: z.string().describe('What to build, e.g. "飞书审批机器人" or "GitHub 导入功能".'),
-        board_id: z.string().optional().describe('Board to write; defaults to "live" for a new project, else a new id derived from the idea.'),
+        board_id: z
+          .string()
+          .optional()
+          .describe(
+            'Board id for the feature\'s own journey tree, used only when both roots exist. Must be a new id: not "journey" or "live", and not taken. Defaults to a free "plan-…" id derived from the idea.',
+          ),
       },
     },
     ({ idea, board_id }) => {
       const ctx = manager.active();
       const ids = ctx.store.boardIds();
-      const hasMap = ids.length > 0;
-      const clash = !!board_id && ids.includes(board_id);
-      // New project: the two root boards. New feature in a mapped project: one new journey tree.
-      const journeyId = board_id || (hasMap ? freeBoardId(ctx, `plan-${ideaSlug(idea)}`) : 'journey');
+      const hasJourney = ids.includes('journey');
+      const hasLive = ids.includes('live');
+      const bothRoots = hasJourney && hasLive;
+      const wanted = board_id?.trim();
+      const reserved = wanted === 'journey' || wanted === 'live';
+      const taken = !!wanted && !reserved && ids.includes(wanted);
+      // A custom id only names the feature tree, and only a new one; anything else falls back.
+      const featureId = wanted && !reserved && !taken ? wanted : freeBoardId(ctx, `plan-${ideaSlug(idea)}`);
+      const notes: string[] = [];
+      if (wanted && reserved) notes.push(`你给的 board_id "${wanted}" 是保留的根画布，不能当功能子图用，改用 "${featureId}"。`);
+      if (wanted && taken) notes.push(`你给的 board_id "${wanted}" 已经被占用，不能覆盖，改用 "${featureId}"。`);
+      if (wanted && !bothRoots && !reserved && !taken) notes.push(`两张根画布还没齐，board_id "${wanted}" 暂不使用；先补齐根画布。`);
+
+      const journeyStep = hasJourney
+        ? bothRoots
+          ? `2. 先画「用户全流程」：这是新功能，用 upsert_nodes 新建 board_id "${featureId}"，dimension "journey"，view_mode "tree"。在 "journey" 上新增一个 planned: true 的入口节点，child_board_id 指向 "${featureId}"；不要替换已有节点的 child_board_id。`
+          : `2. 先画「用户全流程」：board "journey" 已存在，用 upsert_nodes 在上面新增这个功能的 planned: true 入口节点；需要更深的流程就新建 board_id "${featureId}"（dimension "journey"，view_mode "tree"）挂在入口节点的 child_board_id 上。不要改动已有节点。`
+        : `2. 先画「用户全流程」：还没有 "journey"，用 upsert_nodes 新建 board_id "journey"，dimension "journey"，view_mode "tree"。${hasLive ? '项目已有系统架构图，但这张是独立的根画布，不要挂在 "live" 下面。' : ''}`;
+      const liveStep = hasLive
+        ? '4. 再画「系统架构」："live" 已存在，用 upsert_nodes 增加这个功能需要的新模块（planned: true），不改动已有模块。'
+        : '4. 再画「系统架构」：还没有 "live"，用 upsert_nodes 新建 board_id "live"，dimension "architecture"，view_mode "architecture"，6–10 个模块，边用动词短语。';
       return promptText([
         `我想在 Glasspipe 里先梳理「${idea}」的框架和分支流程，先画蓝图，暂不写代码。`,
         projectLine(ctx),
+        ...notes,
         '',
         '请这样做：',
         '1. 先用 3–5 个问题和我确认：谁在用、从哪里开始（第一个动作）、成功是什么样、会有哪些失败、哪些操作会回到首页或原地生效。问题要具体，一次问完。',
-        `2. 我回答后先画「用户全流程」：用 upsert_nodes 写 board_id "${journeyId}"，dimension "journey"，view_mode "tree"。${hasMap ? '这是新功能：在已有的用户全流程（"journey"，没有就在根图相关模块）上挂一个规划中的入口节点，child_board_id 指向这张图；入口已有 child_board_id 时不要替换。' : ''}`,
-        ...(clash ? [`   - 注意：board_id "${board_id}" 已经存在，只能按 id 增量补充，不要覆盖已有节点。`] : []),
-        '   - 第一层是用户能做的动作，第二层是看到的页面/弹窗/卡片，第三层是成功（outcome）和每种失败（error，error_cases 写好将来的提示原文）。',
-        '   - 回到首页/待命用 state_effect "return" + return_target，原地切换用 "inline"，安静忽略用 "silent"；旁路用边 kind "guard"。',
-        '   - 关键步骤写 trace（幕后经过的 3–7 步：stage + title + detail），先不填 anchor_id，代码还不存在。',
-        `3. 再画「系统架构」：${hasMap ? '在已有的 "live" 上用 upsert_nodes 增加这个功能需要的新模块（planned: true），不改动已有模块。' : 'board_id "live"，dimension "architecture"，view_mode "architecture"，6–10 个模块，边用动词短语。'}`,
-        '4. 两张图里每个新节点都设 planned: true，不填 anchors。',
-        '5. 画完让我在地图上看并调整。不要生成业务代码，不要创建文件。',
-        '6. 等我说开始实现，再逐个节点写代码；每完成一个，就用 upsert_nodes 给它补上真实 anchors（带 id），把 trace 的 anchor_id 指过去，不传 planned，它会从「规划中」变成正常状态，然后跑 check_drift。',
+        journeyStep,
+        '3. 用户全流程的写法：第一层是用户能做的动作，第二层是看到的页面/弹窗/卡片，第三层是成功（outcome）和每种失败（error，error_cases 写好将来的提示原文）。回到首页/待命用 state_effect "return" + return_target，原地切换用 "inline"，安静忽略用 "silent"；旁路用边 kind "guard"。关键步骤写 trace（幕后经过的 3–7 步：stage + title + detail），先不填 anchor_id，代码还不存在。',
+        liveStep,
+        '5. 两张图里每个新节点都设 planned: true，不填 anchors。',
+        '6. 画完让我在地图上看并调整。不要生成业务代码，不要创建文件。',
+        '7. 等我说开始实现，再逐个节点写代码；每完成一个，就用 upsert_nodes 给它补上真实 anchors（每个 anchor 一个节点内不重复的 id），把 trace 的 anchor_id 指过去，不传 planned，它会从「规划中」变成正常状态，然后跑 check_drift。',
       ]);
     },
   );

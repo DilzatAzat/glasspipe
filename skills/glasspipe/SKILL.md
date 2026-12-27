@@ -59,8 +59,9 @@ Every Glasspipe tool takes an optional `project_id`. Get it once at the start of
   - `"return"`: back to a global state, with `return_target` (`点 Logo → 首页`, `命令结束 → 待命`).
   - `"inline"`: changes in place without leaving the page (`切换深浅色`, `展开收起`).
   - `"silent"`: quietly ignored (`普通群聊消息`, `重复点击`).
-- `trace` lists 3–7 steps behind a key node, in order: `[{ stage, title, detail?, anchor_id? }]`. `stage` is a short tag such as `前端界面`, `飞书入口`, `接口路由`, `意图判断`, `核心服务`, `数据存储`, `外部服务`, `用户看到`. `detail` carries the route, card type, condition or table. `anchor_id` must be the `id` of one of the node's own anchors (give anchors ids for that); the write is rejected otherwise.
-- In `upsert_nodes`, omitting `state_effect`, `return_target`, `trace` or a board's `dimension` keeps them; `null`, `""` or `[]` clears them; a new `trace` replaces the whole list.
+- `trace` lists 3–7 steps behind a key node, in order: `[{ stage, title, detail?, anchor_id? }]`. `stage` is a short tag such as `前端界面`, `飞书入口`, `接口路由`, `意图判断`, `核心服务`, `数据存储`, `外部服务`, `用户看到`. `detail` carries the route, card type, condition or table. `anchor_id` must be the `id` of one of the node's own anchors (give anchors ids for that); leave it out for a step with no code of its own. Anchor ids must be unique within a node (the same id on different nodes is fine). A write that breaks either rule is rejected as a whole.
+- In `upsert_nodes`, omitting a field keeps it. To clear: `state_effect: null`, `return_target: null` or `""`, `trace: []`, board `dimension: null`. A new `trace` replaces the whole list.
+- Change a node's code location with `upsert_nodes` (anchors and trace together). `update_node` with a new `module_path` replaces the anchors with id-less ones, so it is refused when the node's trace points at an anchor id.
 
 **Anchors are evidence.** `anchors: [{ id?, path, symbol?, text? }]`, one path per anchor, repo-relative. Use `symbol` for a function, class or constant name and `text` for an exact literal (an error message, an event key). Never join paths with `+`. A card with no code yet is a blueprint (`planned`), not a guess.
 
@@ -69,8 +70,11 @@ Every Glasspipe tool takes an optional `project_id`. Get it once at the start of
 Use this before code exists, so the engineer can see and adjust the framework first.
 
 1. Ask 3–5 concrete questions in one message: who uses it, where it starts (the first action), what success looks like, which failures matter, what returns to the home screen or changes in place.
-2. Draw the 用户全流程 first with `upsert_nodes`, every node `planned: true`, no `anchors`. New project → `board_id: "journey"`, `dimension: "journey"`, `view_mode: "tree"`. New feature in a mapped project → its own new tree board (an id that is not taken yet), linked from a new planned entry node on `"journey"`; never replace an existing `child_board_id`. Use `state_effect` and the future error messages in `error_cases`; sketch `trace` steps without `anchor_id`.
-3. Then the 系统架构: new project → `board_id: "live"`, `dimension: "architecture"`, 6–10 planned modules; mapped project → add the new modules to `"live"` as planned nodes without touching existing ones.
+2. Check the two roots separately and draw what is missing, every new node `planned: true`, no `anchors`:
+   - No `"journey"` yet → create it (`dimension: "journey"`, `view_mode: "tree"`). It is its own root; never hang it under `"live"`.
+   - Both roots exist → the feature gets its own new journey tree (a new id, never `"journey"`, `"live"` or a taken id), linked from a new planned entry node on `"journey"`; never replace an existing `child_board_id`.
+   - Use `state_effect` and the future error messages in `error_cases`; sketch `trace` steps without `anchor_id`.
+3. Then the 系统架构: no `"live"` yet → create it (`dimension: "architecture"`, `view_mode: "architecture"`, 6–10 planned modules); it exists → add the new modules as planned nodes without touching existing ones.
 4. Stop and let the engineer review the map. Do not write code or create files until they say to start.
 5. While implementing, after each node works: `upsert_nodes` it with real `anchors` (with ids), point its `trace` steps at them with `anchor_id`, and leave out `planned`. It turns from "规划中" into a normal card. Run `check_drift`.
 

@@ -25,6 +25,21 @@ function clip(s: string): string {
   return t.length > SNIPPET_CHARS ? `${t.slice(0, SNIPPET_CHARS - 1)}…` : t;
 }
 
+/**
+ * `prefix · text`, with text cut to a window around the first match of `q` so the matched
+ * words are always visible, however long the text is.
+ */
+function clipAround(prefix: string, text: string, q: string): string {
+  const t = text.replace(/\s+/g, ' ').trim();
+  const room = SNIPPET_CHARS - prefix.length - 3;
+  if (t.length <= room) return `${prefix} · ${t}`;
+  const at = Math.max(0, t.toLowerCase().indexOf(q));
+  // Some text before the match, then as much after it as fits (room - 2 leaves space for "…").
+  const start = Math.max(0, Math.min(at - Math.floor(room / 4), t.length - (room - 2)));
+  const end = Math.min(t.length, start + room - 2);
+  return `${prefix} · ${start > 0 ? '…' : ''}${t.slice(start, end)}${end < t.length ? '…' : ''}`;
+}
+
 /** Board titles from the root down to `boardId`, following parent_board_id (cycle-safe). */
 function breadcrumb(boards: Readonly<Record<string, PipelineBoard>>, boardId: string): string[] {
   const parentOf = new Map<string, string>();
@@ -120,18 +135,21 @@ export function search(
       // White-box steps (docs/CONTRACT.md §5.2): "签名校验" finds the node whose trace mentions it.
       const traceHit = !matched ? node.trace?.find((t) => has(t.title) || has(t.detail)) : undefined;
       const traceAnchor = traceHit?.anchor_id ? anchors.find((a) => a.id === traceHit.anchor_id) : undefined;
+      let traceSnippet: string | null = null;
       if (traceHit) {
-        matched = ['trace', `${traceHit.stage} · ${has(traceHit.title) ? traceHit.title : traceHit.detail}`];
+        matched = ['trace', traceHit.title];
+        traceSnippet = clipAround(traceHit.stage, has(traceHit.title) ? traceHit.title : traceHit.detail!, q);
       }
       if (matched) {
-        const a = traceAnchor ?? anchorHit ?? firstAnchor;
+        // A trace step with no code of its own points at the node only, never at an unrelated file.
+        const a = traceHit ? traceAnchor : (anchorHit ?? firstAnchor);
         scored.push({
           score: FIELD_SCORE[matched[0]] + (node.title.toLowerCase() === q ? 10 : 0),
           hit: {
             kind: 'node',
             ...base,
             matched_field: matched[0],
-            snippet: clip(matched[1]),
+            snippet: traceSnippet ?? clip(matched[1]),
             ...(a ? { anchor: { path: a.path, ...(a.symbol ? { symbol: a.symbol } : {}), ...(a.text ? { text: a.text } : {}), ...lineOf(a) } } : {}),
           },
         });
