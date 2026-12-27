@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Button } from './ui'
 import { ArrowUp, Check, Copy, Folder, TriangleAlert } from 'lucide-react'
 import type { FileReadResponse } from './pipeline'
 import { location, occurrences, previewKey, type Evidence, type Target } from './anchors'
@@ -26,10 +27,10 @@ export function CopyButton({ label, text, disabled }: { label: string; text: str
     }
   }
   return (
-    <button type="button" className="copy-button btn" disabled={disabled} onClick={copy} aria-live="polite">
+    <Button className="copy-button" disabled={disabled} onClick={copy} aria-live="polite">
       {feedback === '已复制' ? <Check size={15} /> : <Copy size={15} />}
       {feedback || label}
-    </button>
+    </Button>
   )
 }
 
@@ -38,27 +39,16 @@ interface Props {
   projectRequest: BoardActions['projectRequest']
   explicitLine?: number
   onLine: (line: number) => void
-  jump?: number
   errorCase?: boolean
   onEvidence?: (data?: Evidence) => void
-  reveal?: boolean
 }
 
-export function CodePreview({
-  target,
-  projectRequest,
-  explicitLine,
-  onLine,
-  jump,
-  errorCase,
-  onEvidence,
-  reveal,
-}: Props) {
+export function CodePreview({ target, projectRequest, explicitLine, onLine, errorCase, onEvidence }: Props) {
   const [history, setHistory] = useState<string[]>([])
   const [source, setSource] = useState<Source>()
   const [error, setError] = useState('')
   const [initialFocus] = useState(target.focus_line)
-  const line = explicitLine ?? (errorCase ? undefined : initialFocus)
+  const line = explicitLine ?? initialFocus
   const key = previewKey(target, explicitLine)
   const area = useRef<HTMLDivElement>(null)
   const path = history.at(-1) ?? target.path
@@ -83,7 +73,6 @@ export function CodePreview({
         (start === 1 && end === file.line_count) ||
         (target.unverified && !!target.issue)))
   const notFound = !history.length && !!file && !!(target.text || target.symbol) && !lines.length && !focus
-  // Only an explicit re-selection (jump), not a new WS anchor object, repeats the lookup.
   useEffect(() => {
     const controller = new AbortController()
     setError('')
@@ -96,22 +85,27 @@ export function CodePreview({
         if (!controller.signal.aborted) setError(e.message)
       })
     return () => controller.abort()
-  }, [url, projectRequest, jump])
+  }, [url, projectRequest])
   useEffect(() => {
     if (!file || history.length) {
       onEvidence?.()
       return
     }
-    onEvidence?.({ key, path: file.path, line: focus, warning, notFound: notFound && !partial })
-  }, [key, file, focus, warning, onEvidence, history.length, notFound, partial])
+    onEvidence?.({ key, line: focus, notFound: notFound && !partial })
+  }, [key, file, focus, onEvidence, history.length, notFound, partial])
   useEffect(() => {
     const view = area.current
     if (!view) return
     const mark = view.querySelector<HTMLElement>('[data-focus=true]')
-    view.scrollTop = mark ? mark.offsetTop - (view.clientHeight - mark.offsetHeight) / 2 : 0
+    const drawer = view.closest<HTMLElement>('.drawer-body')
+    if (drawer && mark) {
+      const area = drawer.getBoundingClientRect(),
+        line = mark.getBoundingClientRect()
+      if (line.top < area.top || line.bottom > area.bottom)
+        drawer.scrollTop += line.top - area.top - area.height / 2
+    } else view.scrollTop = mark ? mark.offsetTop - (view.clientHeight - mark.offsetHeight) / 2 : 0
     view.scrollLeft = 0
-    if (reveal) view.closest('section')?.scrollIntoView({ block: 'nearest' })
-  }, [file, reveal])
+  }, [file])
   return (
     <div className="source-browser">
       <div className="source-head row wrap">

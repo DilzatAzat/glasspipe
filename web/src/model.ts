@@ -88,13 +88,15 @@ export function topology(board: Board) {
   }
   const entry = roots[0]
   const choices = entry ? next(entry.id).filter((e) => !side(e)) : []
-  const decision = choices.length === 1 && next(choices[0].target).length ? choices[0].target : entry?.id
+  const edge = choices.length === 1 ? choices[0] : undefined
+  const decision = edge && next(edge.target).length ? edge.target : entry?.id
+  const verb = edge?.label?.trim().replace(/^点(?:击)?/, '').trim()
   const action =
-    choices.length === 1 && choices[0].label
-      ? label(choices[0]).replace(/^点(?:击)?/, '')
-      : entry
-        ? title(entry)
-        : board.title
+    verb ||
+    (edge?.label && title(nodes.get(edge.target)!)) ||
+    (entry && title(entry)) ||
+    board.title.trim() ||
+    '打开模块'
   return { nodes, edges, next, roots, path, entry, decision, action, parents }
 }
 export function directCount(b: Board) {

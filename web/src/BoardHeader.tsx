@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { Activity, Check, ChevronDown, Ellipsis, History, PanelLeft, Search } from 'lucide-react'
+import { CircleHelp, Check, ChevronDown, Ellipsis, Inbox, PanelLeft, Search } from 'lucide-react'
 import type { BoardActions, ProjectTarget } from './useBoards'
 import { requestHit, type Hierarchy, type Navigate } from './hierarchy'
 import { title } from './model'
-
+import type { WorkContext } from './workContext'
 interface Props {
+  context: WorkContext
   graph: Hierarchy
   actions: BoardActions
   go: Navigate
@@ -13,7 +14,7 @@ interface Props {
   list: boolean
   toggle: () => void
 }
-export function BoardHeader({ graph, actions, go, menu, setMenu, list, toggle }: Props) {
+export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, toggle }: Props) {
   const { project_id, project_name, is_demo, projects, requests, boards } = graph.snapshot
   const [dir, setDir] = useState(''),
     [error, fail] = useState(''),
@@ -25,7 +26,13 @@ export function BoardHeader({ graph, actions, go, menu, setMenu, list, toggle }:
   }
   useEffect(() => {
     const outside = (e: PointerEvent) => {
-      if (menu && menu !== 'search' && !header.current?.contains(e.target as Node)) setMenu('')
+      if (
+        menu &&
+        menu !== 'search' &&
+        !header.current?.contains(e.target as Node) &&
+        !(e.target as Element).closest('.context')
+      )
+        setMenu('')
     }
     window.addEventListener('pointerdown', outside)
     return () => window.removeEventListener('pointerdown', outside)
@@ -43,17 +50,13 @@ export function BoardHeader({ graph, actions, go, menu, setMenu, list, toggle }:
       busy(false)
     }
   }
-  const reviews = requests.filter((r) => r.state === 'review').length,
-    claimed = requests.filter((r) => r.state === 'claimed').length
-  const event = graph.edits[0]?.event
-  const seconds = event ? Math.max(0, Math.floor((Date.now() - Date.parse(event.timestamp)) / 1000)) : 0
-  const summary = reviews
-    ? `${reviews} 处改动待确认`
-    : event
-      ? `${event.agent} · ${seconds} 秒前编辑关联文件`
-      : claimed
-        ? `${claimed} 处正在处理`
-        : ''
+  const { reviews, reviewCount } = context
+  function inbox() {
+    const r = reviews[0]
+    const n = r && boards[r.board_id]?.nodes.find((n) => n.id === r.node_id)
+    if (reviewCount === 1 && n) go(r.board_id, r.node_id, requestHit(r, n))
+    else pop('activity')
+  }
   return (
     <header ref={header}>
       <div className="row left">
@@ -75,9 +78,22 @@ export function BoardHeader({ graph, actions, go, menu, setMenu, list, toggle }:
         <kbd>⌘ K</kbd>
       </button>
       <div className="row right">
-        <button className={summary ? 'pulse' : ''} aria-label="最近改动" onClick={() => pop('activity')}>
-          {summary ? <Activity size={18} /> : <History size={17} />}
-          <span>{summary || '最近改动'}</span>
+        {actions.connection !== 'connected' && (
+          <span className="offline" role="status">
+            已断开 · 重连中
+          </span>
+        )}
+        <button
+          data-tone={reviewCount ? 'review' : undefined}
+          aria-label={`AI 待办${reviewCount ? `，待确认 ${reviewCount}` : ''}`}
+          title="AI 待办"
+          onClick={inbox}
+        >
+          <Inbox size={18} />
+          {reviewCount > 0 && `待确认 ${reviewCount}`}
+        </button>
+        <button aria-label="帮助" onClick={() => pop('help')}>
+          <CircleHelp size={18} />
         </button>
         <button aria-label="更多" onClick={() => pop('more')}>
           <Ellipsis size={21} />
@@ -127,6 +143,14 @@ export function BoardHeader({ graph, actions, go, menu, setMenu, list, toggle }:
           ))}
         </nav>
       )}
+      {menu === 'help' && (
+        <div className="popover more">
+          <h3>地图操作</h3>
+          <p>实线表示业务关系，虚线表示部署或旁路。蓝线标出当前路径。</p>
+          <p>点击卡片进入下一级，＋展开分支，文档图标查看详情或提要求。</p>
+          <p>⌘ / Ctrl K 搜索，Esc 关闭面板或返回上一层。</p>
+        </div>
+      )}
       {menu === 'more' && (
         <div className="popover more">
           {!is_demo && (
@@ -142,20 +166,22 @@ export function BoardHeader({ graph, actions, go, menu, setMenu, list, toggle }:
           >
             {list ? '返回图形地图' : '切换无障碍文字列表'}
           </button>
-          <p>{actions.connection === 'connected' ? '实时连接正常' : '连接中断，正在重连…'}</p>
+          <button onClick={() => pop('activity')}>全部 AI 待办与记录</button>
           <p>
-            {graph.snapshot.mcp_connected
-              ? `MCP 已连接 ${graph.snapshot.mcp_clients.join(' / ')}`
-              : 'MCP 未连接'}
+            {actions.connection !== 'connected'
+              ? 'MCP 连接状态未知'
+              : graph.snapshot.mcp_connected
+                ? `MCP 已连接 ${graph.snapshot.mcp_clients.join(' / ')}`
+                : 'MCP 未连接'}
           </p>
           {error}
         </div>
       )}
       {menu === 'activity' && (
         <div className="popover more">
-          <h3>AI 待办与最近编辑</h3>
-          {!requests.length && !event && <p>目前没有待办或近期编辑。</p>}
-          {requests.map((r) => {
+          <h3>AI 待办与记录</h3>
+          {!requests.length && <p>目前没有待办。</p>}
+          {[...reviews, ...requests.filter((r) => r.state !== 'review')].map((r) => {
             const n = boards[r.board_id]?.nodes.find((n) => n.id === r.node_id)
             return (
               <button
@@ -163,16 +189,12 @@ export function BoardHeader({ graph, actions, go, menu, setMenu, list, toggle }:
                 disabled={!n}
                 onClick={() => n && go(r.board_id, r.node_id, requestHit(r, n))}
               >
-                {r.id} · {r.node_title} ·{' '}
+                {r.id} · {r.node_title}
+                {!n && '（模块已移除）'} ·{' '}
                 {{ open: '等待领取', claimed: '已领取', review: '待确认', done: '已通过' }[r.state]}
               </button>
             )
           })}
-          {graph.edits.map(({ event, board, node }) => (
-            <button key={`${board.board_id}:${node.id}`} onClick={() => go(board.board_id, node.id)}>
-              {event.agent} 编辑关联文件 · {title(node)}
-            </button>
-          ))}
         </div>
       )}
     </header>

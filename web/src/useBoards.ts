@@ -66,13 +66,11 @@ function normalize(boards: SnapshotPayload['boards']) {
         view_mode:
           board.view_mode ?? (board.dimension === 'journey' || id === 'journey' ? 'tree' : 'architecture'),
         edges: board.edges ?? [],
-        nodes: board.nodes.map((n, index) => {
+        nodes: board.nodes.map((n) => {
           const anchors = n.anchors?.length ? n.anchors : legacyAnchors(n.module_path ?? '')
           return {
             ...n,
-            position: n.position ?? { x: 0, y: index * 200 },
             anchors,
-            module_path: n.module_path || anchors.map((a) => a.path).join(' + '),
           }
         }),
       },
@@ -113,8 +111,7 @@ function replaceSnapshot(prev: SnapshotPayload | undefined, next: SnapshotPayloa
 
 function applyUpdate(prev: SnapshotPayload, message: SocketMessage): SnapshotPayload {
   if (message.project_id && message.project_id !== prev.project_id) return prev
-  const boards =
-    message.boards ?? (message.board ? { ...prev.boards, [message.board.board_id]: message.board } : null)
+  const boards = message.boards ?? (message.board ? { [message.board.board_id]: message.board } : null)
   if (boards && olderBoards(prev, boards)) return prev
   if (
     message.activity &&
@@ -128,7 +125,11 @@ function applyUpdate(prev: SnapshotPayload, message: SocketMessage): SnapshotPay
     runs: message.runs ?? prev.runs ?? [],
     mcp_clients: message.mcp_clients ?? prev.mcp_clients,
     mcp_connected: message.mcp_connected ?? prev.mcp_connected,
-    boards: boards ? normalize(boards) : prev.boards,
+    boards: message.boards
+      ? normalize(message.boards)
+      : boards
+        ? { ...prev.boards, ...normalize(boards) }
+        : prev.boards,
     projects: message.projects ?? prev.projects,
     head_commit: message.head_commit === undefined ? prev.head_commit : message.head_commit,
     node_freshness: message.node_freshness ?? prev.node_freshness,

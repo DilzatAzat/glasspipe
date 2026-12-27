@@ -95,12 +95,6 @@ export interface PipelineBoard {
   updated_at: string
 }
 
-export interface BoardsStore {
-  version: 1
-  project_name?: string
-  boards: Record<string, PipelineBoard>
-}
-
 export interface DetectedAgentProcess {
   pid: number
   agent: string
@@ -235,6 +229,8 @@ export interface ColdStartDiscovery {
 
 export interface SearchHit {
   kind: 'node' | 'error_case' | 'discovered_entry' | 'discovered_literal'
+  trace_index?: number
+  request_revision?: number
   request_id?: string
   board_id?: string
   board_title?: string
@@ -293,12 +289,13 @@ export interface RunSpan {
   ended_at?: string | null
 }
 
-export type MacroPhaseKind = 'explore' | 'implement' | 'verify' | 'review' | 'execute' | 'other'
+export type MacroPhaseKind = (typeof MACRO_PHASE_KINDS)[number]
 export const MACRO_PHASE_KINDS = ['explore', 'implement', 'verify', 'review', 'execute', 'other'] as const
 
 export type ModuleActivity = 'reading' | 'editing' | 'testing' | 'running' | 'retry' | 'error' | 'ok'
 
 export interface TouchedModule {
+  inferred?: boolean
   board_id: string
   node_id: string
   /** Human-readable module label (short_title || title). */
@@ -309,6 +306,7 @@ export interface TouchedModule {
 }
 
 export interface MacroPhase {
+  detail?: string
   id: string // "PH-01"
   seq: number // 1-based macro phase order
   kind: MacroPhaseKind

@@ -11,23 +11,30 @@ export type Target = Pick<ResolvedAnchor, 'path'> & Partial<ResolvedAnchor> & { 
 export interface Evidence {
   key: string
   notFound: boolean
-  path: string
   line?: number
-  warning: string
 }
-export const targetKey = (a: Target) => a.anchor_id || JSON.stringify([a.path, a.symbol, a.text])
 export const previewKey = (a: Target, explicitLine?: number) =>
-  JSON.stringify([a.path, a.symbol, a.text, explicitLine])
+  JSON.stringify([a.path, a.symbol, a.text, a.focus_line, explicitLine])
 export const unavailable = (a: Target) => a.exists === false || (!a.unverified && a.kind === 'missing')
 export const invalid = (a: Target) => unavailable(a) || (!a.unverified && !!a.issue)
 export const location = (path: string, line?: number) => (line ? `${path}:${line}` : path)
 
 export function targets(node: PipelineNode, freshness?: NodeFreshness): Target[] {
   const resolved = freshness?.resolved_anchors
-  if (resolved?.length)
-    return freshness?.state === 'unverified'
-      ? resolved.map((a) => ({ ...a, unverified: a.exists !== false }))
-      : resolved
+  if (resolved?.length) {
+    const verified =
+      freshness?.state === 'unverified'
+        ? resolved.map((a) => ({ ...a, unverified: a.exists !== false }))
+        : resolved
+    const missing = (node.anchors ?? []).filter(
+      (a) =>
+        !resolved.some(
+          (r) =>
+            r.path === a.path && (a.id ? r.anchor_id === a.id : r.text === a.text && r.symbol === a.symbol),
+        ),
+    )
+    return [...verified, ...missing.map((a) => ({ ...a, anchor_id: a.id, unverified: true }))]
+  }
   return (node.anchors ?? []).map((a) => ({
     ...a,
     anchor_id: a.id,
@@ -75,7 +82,10 @@ export function targetFor(
   if (error) {
     // The anchor chooses the file, never the line. Even a linked anchor can
     // describe a symbol or a different literal from the selected error.
-    return { ...a, symbol: undefined, match_lines: undefined, text: error.message, focus_line: undefined }
+    const exact = anchors.find((t) => t.path === a.path && t.text === error.message && !t.symbol)
+    return (
+      exact ?? { ...a, symbol: undefined, match_lines: undefined, text: error.message, focus_line: undefined }
+    )
   }
   return hit
     ? {

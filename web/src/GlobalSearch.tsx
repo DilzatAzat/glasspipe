@@ -1,5 +1,5 @@
 import { title } from './model'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Search, X } from 'lucide-react'
 import type { BoardActions } from './useBoards'
 import type { Hierarchy } from './hierarchy'
@@ -16,78 +16,95 @@ const priority = (h: SearchHit) =>
           : 3
       : 4
 
-function localHits(graph: Hierarchy, q: string): SearchHit[] {
-  const found: SearchHit[] = []
-  const includes = (s?: string | null) => s?.toLowerCase().includes(q.toLowerCase())
+function buildIndex(graph: Hierarchy) {
+  const rows: { hit: SearchHit; text: string }[] = []
+  function add(hit: SearchHit, ...terms: (string | null | undefined)[]) {
+    rows.push({ hit, text: terms.join(' ').toLowerCase() })
+  }
   const { boards, cold_start, node_freshness } = graph.snapshot
   for (const board of Object.values(boards))
     for (const n of board.nodes) {
-      const base = {
-        board_id: board.board_id,
-        node_id: n.id,
-        node_title: n.title,
-        breadcrumb: graph.trail(board).map((b) => b.title),
+      const base = { board_id: board.board_id, node_id: n.id, node_title: n.title }
+      const resolved = node_freshness[`${board.board_id}:${n.id}`]?.resolved_anchors
+      function source(id?: string) {
+        if (!id) return
+        const a = resolved?.find((a) => a.anchor_id === id)
+        return a ? { ...a, line: a.focus_line } : n.anchors?.find((a) => a.id === id)
       }
-      const anchors = node_freshness[`${board.board_id}:${n.id}`]?.resolved_anchors
-      for (const e of n.error_cases ?? [])
-        if ([e.condition, e.message, e.code].some(includes)) {
-          const a =
-            anchors?.find((a) => a.text === e.message || (e.anchor_id && a.anchor_id === e.anchor_id)) ??
-            anchors?.[0]
-          found.push({
+      for (const e of n.error_cases ?? []) {
+        const a = source(e.anchor_id) ?? resolved?.find((a) => a.text === e.message) ?? resolved?.[0]
+        add(
+          {
             ...base,
             kind: 'error_case',
             matched_field: 'error_case',
             snippet: e.message,
-            anchor: a && { path: a.path, symbol: a.symbol, text: e.message },
-          })
-        }
-      const step = n.trace?.find((step) => includes(step.title) || includes(step.detail))
-      const fields = {
+            anchor: a && { path: a.path, text: e.message },
+          },
+          e.condition,
+          e.message,
+          e.code,
+        )
+      }
+      for (const [field, value] of Object.entries({
         title: n.title,
         alias: title(n),
-        anchor: n.anchors?.flatMap((a) => [a.path, a.symbol, a.text]).join(' '),
         trigger: n.trigger,
         outcome: n.outcome,
-        trace: step && `${step.stage} · ${includes(step.title) ? step.title : step.detail}`,
-      }
-      const hit = Object.entries(fields).find(([, v]) => includes(v))
-      if (hit) {
-        const trace = hit[0] === 'trace'
-        const a = trace
-          ? anchors?.find((a) => step?.anchor_id && a.anchor_id === step.anchor_id)
-          : anchors?.find((a) => [a.path, a.symbol, a.text].some(includes)) ?? anchors?.[0]
-        const fallback = trace
-          ? n.anchors?.find((a) => step?.anchor_id && a.id === step.anchor_id)
-          : n.anchors?.[0]
-        found.push({
-          ...base,
-          kind: 'node',
-          matched_field: hit[0],
-          snippet: hit[1]!,
-          anchor: a ? { ...a, line: a.focus_line } : fallback,
-        })
-      }
+      }))
+        if (value) add({ ...base, kind: 'node', matched_field: field, snippet: value }, value)
+      for (const a of n.anchors ?? [])
+        add(
+          { ...base, kind: 'node', matched_field: 'anchor', snippet: n.title, anchor: source(a.id) ?? a },
+          a.path,
+          a.text,
+          a.symbol,
+        )
+      n.trace?.forEach((step, i) =>
+        add(
+          {
+            ...base,
+            kind: 'node',
+            matched_field: 'trace',
+            trace_index: i,
+            snippet: `${step.stage} · ${step.title}`,
+            anchor: source(step.anchor_id),
+          },
+          step.stage,
+          step.title,
+          step.detail,
+        ),
+      )
     }
   for (const e of cold_start?.entries ?? [])
-    if ([e.label, e.anchor.path, e.anchor.symbol].some(includes)) {
-      found.push({
-        kind: 'discovered_entry',
-        matched_field: 'cold_start',
-        snippet: e.label,
-        anchor: e.anchor,
-      })
-    }
+    add(
+      { kind: 'discovered_entry', matched_field: 'cold_start', snippet: e.label, anchor: e.anchor },
+      e.label,
+      e.anchor.path,
+      e.anchor.symbol,
+    )
   for (const e of cold_start?.error_literals ?? [])
-    if ([e.message, e.code].some(includes)) {
-      found.push({
+    add(
+      {
         kind: 'discovered_literal',
         matched_field: 'cold_start',
         snippet: e.message,
         anchor: { ...e.occurrences[0], text: e.message },
-      })
-    }
-  return found.sort((a, b) => priority(a) - priority(b)).slice(0, 30)
+      },
+      e.message,
+      e.code,
+    )
+  return rows
+}
+function resultId(h: SearchHit) {
+  return JSON.stringify([
+    h.kind,
+    h.board_id,
+    h.node_id,
+    h.trace_index,
+    h.kind === 'node' ? null : h.anchor?.text || h.snippet,
+    h.node_id ? null : h.anchor?.path,
+  ])
 }
 
 function withLine(graph: Hierarchy, hit: SearchHit): SearchHit {
@@ -108,6 +125,9 @@ function cleanHits(graph: Hierarchy, results: SearchHit[]) {
   const seen = new Set<string>(),
     literals = new Set<string>()
   const hits: SearchHit[] = []
+  const steps = new Set(
+    results.filter((h) => h.trace_index != null).map((h) => JSON.stringify([h.board_id, h.node_id])),
+  )
   for (const row of results) {
     const h = withLine(graph, row),
       a = h.anchor,
@@ -115,10 +135,11 @@ function cleanHits(graph: Hierarchy, results: SearchHit[]) {
       n = b?.nodes.find((n) => n.id === h.node_id)
     const key = JSON.stringify([h.board_id, h.node_id]),
       literal = JSON.stringify([a?.path, a?.text || h.snippet])
-    const identity = h.kind === 'error_case' ? key + literal : n ? key : literal
+    const identity = resultId(h)
+    if (h.matched_field === 'trace' && h.trace_index == null && steps.has(key)) continue
     if (
       seen.has(identity) ||
-      (h.kind === 'node' && literals.has(key + literal)) ||
+      (h.kind === 'node' && h.trace_index == null && literals.has(key + literal)) ||
       (h.kind === 'discovered_literal' && literals.has(literal))
     )
       continue
@@ -144,7 +165,13 @@ function cleanHits(graph: Hierarchy, results: SearchHit[]) {
       breadcrumb: path,
     })
   }
-  return hits
+  const groups = new Map<string, SearchHit[]>()
+  for (const h of hits) {
+    const group = h.node_id ? JSON.stringify([h.board_id, h.node_id]) : resultId(h)
+    if (!groups.has(group)) groups.set(group, [])
+    groups.get(group)!.push(h)
+  }
+  return [...groups.values()].flat().slice(0, 40)
 }
 
 export function GlobalSearch({
@@ -160,12 +187,24 @@ export function GlobalSearch({
 }) {
   const [value, setValue] = useState('')
   const [results, setResults] = useState<SearchHit[]>([])
-  const [cursor, setCursor] = useState(0)
+  const [selected, setSelected] = useState<string>()
   const dialog = useRef<HTMLDialogElement>(null)
   const q = value.trim()
-  // The server knows source titles, but older snapshots don't index display aliases.
-  const aliases = q ? localHits(graph, q).filter((h) => h.matched_field === 'alias') : []
-  const hits = cleanHits(graph, [...results, ...aliases])
+  const { boards, cold_start, node_freshness } = graph.snapshot
+  const index = useMemo(() => buildIndex(graph), [boards, cold_start, node_freshness])
+  const hits = useMemo(() => {
+    if (!q) return []
+    const query = q.toLowerCase()
+    const local = index.filter((row) => row.text.includes(query)).map((row) => row.hit)
+    return cleanHits(
+      graph,
+      [...local, ...results].sort((a, b) => priority(a) - priority(b)),
+    )
+  }, [index, q, results])
+  const cursor = Math.max(
+    0,
+    hits.findIndex((h) => resultId(h) === selected),
+  )
   useEffect(() => {
     dialog.current?.showModal()
   }, [])
@@ -181,8 +220,7 @@ export function GlobalSearch({
           },
         )
         if (!controller.signal.aborted) {
-          setResults(hits.sort((a, b) => priority(a) - priority(b)))
-          setCursor(0)
+          setResults(hits)
         }
       } catch {
         /* The local index remains available offline. */
@@ -209,21 +247,30 @@ export function GlobalSearch({
       <div className="search-input row">
         <Search size={18} />
         <input
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="search-hits"
+          aria-activedescendant={hits.length ? `hit-${cursor}` : undefined}
           autoFocus
           placeholder="搜功能、粘贴报错原文或输入文件名"
           value={value}
           onChange={(e) => {
             const value = e.target.value
             setValue(value)
-            setCursor(0)
-            if (value.trim() !== q) setResults(value.trim() ? localHits(graph, value.trim()) : [])
+            setSelected(undefined)
+            if (value.trim() !== q) setResults([])
           }}
           onKeyDown={(e) => {
             if (!hits.length) return
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) choose(hits[cursor] || hits[0])
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              choose(hits[cursor] || hits[0])
+            }
             if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
               e.preventDefault()
-              setCursor((cursor + (e.key === 'ArrowDown' ? 1 : -1) + hits.length) % hits.length)
+              setSelected(
+                resultId(hits[(cursor + (e.key === 'ArrowDown' ? 1 : -1) + hits.length) % hits.length]),
+              )
             }
           }}
         />
@@ -231,15 +278,24 @@ export function GlobalSearch({
           <X size={17} />
         </button>
       </div>
-      <div className="search-results" role="listbox">
+      <div id="search-hits" className="search-results" role="listbox">
         {!hits.length && (
           <p className="empty">
             {q ? '暂无匹配项，试试关键词或错误码。' : `在 ${graph.snapshot.project_name} 的地图和代码中查找`}
           </p>
         )}
         {hits.map((h, i) => (
-          <button key={i} role="option" aria-selected={i === cursor} onClick={() => choose(h)}>
-            <strong>{h.snippet}</strong>
+          <button
+            key={resultId(h)}
+            id={`hit-${i}`}
+            role="option"
+            aria-selected={i === cursor}
+            onClick={() => choose(h)}
+          >
+            <strong>
+              {h.trace_index != null && `第 ${h.trace_index + 1} 步 · `}
+              {h.snippet}
+            </strong>
             <span className="meta">
               {h.breadcrumb?.join(' › ') || '代码线索'}
               {h.anchor && (

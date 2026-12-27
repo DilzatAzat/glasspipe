@@ -1,0 +1,254 @@
+.drawer {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  width: clamp(360px, 32vw, 430px);
+  background: white;
+  border-left: 1px solid var(--line);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  animation: appear 0.16s;
+  container-type: inline-size;
+}
+.drawer-head,
+.drawer-actions,
+.demo {
+  padding: 16px 20px;
+  flex: none;
+}
+.drawer-head {
+  border-bottom: 1px solid var(--line);
+}
+.drawer-head .row,
+.drawer-actions .row,
+.review > .row {
+  justify-content: space-between;
+}
+.close {
+  margin-left: auto;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  align-self: start;
+  color: var(--soft);
+  border-radius: 6px;
+}
+.close:hover {
+  background: var(--bg);
+}
+.drawer select {
+  margin-top: 8px;
+  font-size: 13px;
+  padding: 7px;
+}
+.drawer-body {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 20px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+}
+.drawer-body p {
+  line-height: 1.55;
+}
+.drawer-body details {
+  margin-block: 8px;
+}
+.quote {
+  font-size: 16px;
+  font-weight: 550;
+  line-height: 24px;
+  margin-bottom: 8px;
+}
+.drawer-actions,
+.demo {
+  border-top: 1px solid var(--line);
+}
+.drawer-actions {
+  display: grid;
+  gap: 10px;
+}
+.drawer-actions textarea {
+  resize: none;
+  height: 92px;
+}
+.drawer-actions .btn {
+  flex: 1;
+}
+.intent h3 + button {
+  font-size: 13px;
+  color: var(--soft);
+}
+.source-panel > .row {
+  gap: 6px;
+  margin-block: 14px;
+}
+.source-panel .btn {
+  padding-inline: 8px;
+}
+.trace,
+.runtime {
+  border-top: 1px solid var(--line);
+  margin-block: 18px;
+  padding-top: 16px;
+}
+.trace ol {
+  list-style: none;
+  padding: 0;
+  margin: 12px 0;
+}
+.trace li {
+  position: relative;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 10px;
+  padding-bottom: 14px;
+}
+.trace li:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: 11px;
+  width: 1px;
+  top: 24px;
+  bottom: 0;
+  background: var(--line);
+}
+.trace-number {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+  border-radius: 50%;
+  color: var(--soft);
+  background: #edf2f8;
+}
+.trace [data-current='true'] .trace-number {
+  background: var(--blue);
+  color: white;
+}
+.trace strong {
+  display: block;
+  font-weight: 550;
+}
+.trace p,
+.trace summary,
+.trace details {
+  font-size: 13px;
+  margin: 2px 0;
+}
+.source-link,
+.trace button,
+.runtime button {
+  gap: 6px;
+  font-size: 13px;
+  color: var(--blue);
+}
+.source-link code {
+  color: var(--soft);
+}
+.source-link button {
+  padding: 3px 0;
+}
+.source-link [aria-pressed='true'] {
+  text-decoration: underline;
+}
+.request-link {
+  display: block;
+  width: 100%;
+  padding-block: 10px;
+  border-top: 1px solid var(--line);
+  text-align: left;
+  font-size: 13px;
+}
+.request {
+  margin: 14px 0;
+}
+.request p {
+  margin-top: 8px;
+}
+.review > code {
+  display: block;
+  color: var(--soft);
+  margin: 10px 0;
+}
+.source-head {
+  justify-content: space-between;
+  margin-block: 10px;
+}
+.notice {
+  font-size: 14px;
+  padding: 8px;
+  background: #fff8e9;
+  border-radius: 6px;
+}
+.notice button,
+.directory button {
+  background: white;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.directory {
+  display: grid;
+}
+.source-meta {
+  color: var(--soft);
+  font-size: 13px;
+  margin: 6px 0;
+}
+.code-window,
+.diff pre {
+  position: relative;
+  overflow: auto;
+
+  background: #f6f8fc;
+  white-space: pre;
+  font:
+    13px/1.75 Menlo,
+    monospace;
+}
+.code-window > div,
+.diff pre > span {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  padding-inline: 6px;
+}
+.code-window span {
+  display: inline-block;
+  width: 45px;
+  color: var(--soft);
+  user-select: none;
+}
+.code-window [data-focus='true'] {
+  background: #dce9ff;
+}
+.add {
+  color: #005d34;
+  background: #d9f9e6;
+}
+.del {
+  color: #96182a;
+  background: #ffe4e6;
+}
+.hunk {
+  color: var(--blue);
+  background: #e3edff;
+}
+
+.harness .code-window {
+  max-height: 295px;
+}
+.drawer .source-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 0;
+  background: white;
+}
+.drawer .source-head code {
+  flex: 1;
+  min-width: 120px;
+}

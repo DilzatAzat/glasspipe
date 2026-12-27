@@ -1,0 +1,88 @@
+.btn {
+  min-height: 30px;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--ink);
+  background: white;
+  font-weight: 550;
+  font-size: 13px;
+  line-height: 18px;
+}
+.btn[data-size='md'],
+.options section > .btn {
+  min-height: 36px;
+  font-size: 14px;
+  padding: 6px 12px;
+}
+.btn[data-intent='quiet'] {
+  background: transparent;
+  color: var(--blue);
+  border-color: transparent;
+}
+.btn:hover,
+.notice button[aria-pressed='true'] {
+  border-color: #a7bfe9;
+  background: #f0f5ff;
+  color: var(--blue);
+}
+.btn[data-intent='primary'],
+.options section > .btn {
+  background: var(--blue);
+  color: white;
+  border-color: transparent;
+}
+.btn[data-intent='primary']:hover,
+.options section > .btn:hover {
+  background: #1644a7;
+}
+.btn svg {
+  width: 15px;
+  height: 15px;
+}
+[data-tone] {
+  --tone: var(--soft);
+  --tint: #edf2f7;
+}
+[data-tone='error'] {
+  --tone: var(--red);
+  --tint: #fff0f1;
+}
+[data-tone='running'] {
+  --tone: #126578;
+  --tint: #e4f6fa;
+}
+[data-tone='review'] {
+  --tone: var(--purple);
+  --tint: #f4edff;
+}
+[data-tone='ok'] {
+  --tone: var(--green);
+  --tint: #e7f7f0;
+}
+[data-tone='retry'] {
+  --tone: #945c0c;
+  --tint: #fff5da;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 16px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--tint);
+  color: var(--tone);
+  white-space: nowrap;
+  flex: none;
+}
+.status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tone);
+  animation: appear 0.24s;
+}
