@@ -51,12 +51,15 @@ export interface NodeRunOverlay {
 
 export function sortRuns(runs: HarnessRun[] = []): HarnessRun[] {
   return [...runs].sort((a, b) => {
-    const ta = Date.parse(a.started_at || a.updated_at || '') || 0
-    const tb = Date.parse(b.started_at || b.updated_at || '') || 0
-    if (tb !== ta) return tb - ta
-    const ua = Date.parse(a.updated_at || '') || 0
-    const ub = Date.parse(b.updated_at || '') || 0
-    return ub - ua
+    const aRunning = a.status === 'running' ? 1 : 0
+    const bRunning = b.status === 'running' ? 1 : 0
+    if (bRunning !== aRunning) return bRunning - aRunning
+    const ua = Date.parse(a.updated_at || a.started_at || '') || 0
+    const ub = Date.parse(b.updated_at || b.started_at || '') || 0
+    if (ub !== ua) return ub - ua
+    const sa = Date.parse(a.started_at || '') || 0
+    const sb = Date.parse(b.started_at || '') || 0
+    return sb - sa
   })
 }
 

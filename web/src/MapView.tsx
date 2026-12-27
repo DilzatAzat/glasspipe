@@ -199,10 +199,14 @@ export function MapView({
             !!count &&
             !list && <span className={`plus ${expanded ? 'minus' : ''}`}>{expanded ? '−' : `+${count}`}</span>
           )}
-          {plan && <span className={`plan-label ${runState ? 'with-run' : ''}`}>规划中</span>}
-          {runState && (
-            <span className={`run-badge status-${runState.status}`} title={runTitle}>
-              {formatOverlayBadge(runState)}
+          {(runState || plan) && (
+            <span className="card-top-badges">
+              {runState && (
+                <span className={`run-badge status-${runState.status}`} title={runTitle}>
+                  {formatOverlayBadge(runState)}
+                </span>
+              )}
+              {plan && <span className="plan-label">规划中</span>}
             </span>
           )}
           {signal?.size ? (

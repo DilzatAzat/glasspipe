@@ -37,6 +37,7 @@ import {
   SPAN_STATUS_LABELS,
   TOOL_KIND_LABELS,
   formatDuration,
+  formatRelativeTime,
   sortRuns,
   sortSpans,
 } from './runs'
@@ -327,19 +328,22 @@ function RuntimeSpanItem({ span }: { span: RunSpan }) {
 function RuntimeSection({
   run,
   spans,
+  isOverlay,
   onOpenRun,
 }: {
   run: HarnessRun
   spans: RunSpan[]
+  isOverlay: boolean
   onOpenRun?: (runId: string) => void
 }) {
+  const rel = formatRelativeTime(run.updated_at || run.started_at)
   return (
-    <section className="runtime-section" aria-label="本次运行实录">
+    <section className="runtime-section" aria-label={isOverlay ? '本次运行实录' : '最近一次运行实录'}>
       <div className="runtime-head">
         <div>
-          <h3>本次运行实录</h3>
+          <h3>{isOverlay ? '本次运行实录' : `最近一次运行：${run.title}`}</h3>
           <small>
-            {run.harness} · {run.title}
+            {isOverlay ? `${run.harness} · ${run.title}` : [run.harness, rel].filter(Boolean).join(' · ')}
           </small>
         </div>
         {onOpenRun && (
@@ -551,7 +555,12 @@ function Work({
   return (
     <>
       {runtimeRun && runtimeSpans.length > 0 && (
-        <RuntimeSection run={runtimeRun} spans={runtimeSpans} onOpenRun={onOpenRun} />
+        <RuntimeSection
+          run={runtimeRun}
+          spans={runtimeSpans}
+          isOverlay={!!overlayRun}
+          onOpenRun={onOpenRun}
+        />
       )}
       {!!node.trace?.length && (
         <TraceTimeline

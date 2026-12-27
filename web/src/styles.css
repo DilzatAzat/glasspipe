@@ -1565,11 +1565,20 @@ main {
   background: #f5f8fc;
 }
 
-.run-badge {
+.card-top-badges {
   position: absolute;
   left: 9px;
   top: -13px;
   z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 18px);
+}
+.card-top-badges .plan-label {
+  position: static;
+}
+.run-badge {
   font-size: 12px;
   font-weight: 650;
   line-height: 1.4;
@@ -1603,11 +1612,10 @@ main {
   color: var(--soft);
   border: 1px solid #cfdbe9;
 }
-.plan-label.with-run {
-  left: 72px;
-}
-.dense .card.run-touched .signal {
-  left: 76px;
+.dense .card:has(.card-top-badges) .signal {
+  top: auto;
+  bottom: -13px;
+  left: 6px;
   right: auto;
 }
 

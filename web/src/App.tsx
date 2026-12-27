@@ -90,7 +90,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
       : 'architecture'
     : requested && requested !== 'runs'
       ? requested
-      : graph.journeyRoot
+      : graph.journeyRoot || !graph.archRoot
         ? 'journey'
         : 'architecture'
   const activeTab: WorkspaceView = isRunsView ? 'runs' : dimension
@@ -179,6 +179,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
         if (menu) setMenu('')
         else if (node || hit) close()
         else if (frames.length > 1) back(frames.length - 1)
+        else if (!isRunsView && overlayRun) setOverlayRunId(undefined)
       }
     }
     window.addEventListener('keydown', keys)
@@ -206,7 +207,6 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     t = board && topology(board)
   const runOverlay = useMemo(() => boardRunOverlay(board, overlayRun), [board, overlayRun])
   const journeyHome = journey && frames.length === 1
-  const showDimensionBar = !!graph.home || runs.length > 0 || isRunsView
   const crumbs = frames.flatMap((f, i) => {
     const parent = s.boards[frames[i - 1]?.board],
       via = parent?.nodes.find((n) => n.id === f.via)
@@ -261,13 +261,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
         }}
       />
       <div className="workspace">
-        {!showDimensionBar ? (
-          s.is_demo ? (
-            <main>示例 · 只读</main>
-          ) : (
-            <Welcome snapshot={s} />
-          )
-        ) : isRunsView ? (
+        {isRunsView ? (
           <main className="harness-main">
             {dimensionSwitcher}
             <HarnessView
@@ -386,7 +380,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
         {isRunsView
           ? '运行白盒按执行顺序展示每一步工具调用、分支判断与输入输出（自动脱敏）。'
           : overlayRun
-            ? `正在叠加回放「${overlayRun.title}」的运行轨迹。　Esc 返回上一步`
+            ? `正在叠加回放「${overlayRun.title}」的运行轨迹。　${frames.length > 1 ? 'Esc 返回上一步' : 'Esc 退出回放'}`
             : tree
               ? '高亮的是你选中的路径，不是线上运行记录。　 Esc 返回上一步'
               : board
