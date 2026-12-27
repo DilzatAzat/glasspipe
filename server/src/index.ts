@@ -139,7 +139,7 @@ async function main(): Promise<void> {
         const input = validateNewRun(await readBody(req), 'api');
         const run = await writable.runs.start(input);
         manager.runsChanged(writable);
-        return sendJson(res, 201, { run, runs: manager.runsOf(writable) });
+        return sendJson(res, 201, { run: manager.enrichRun(writable, run), runs: manager.runsOf(writable) });
       }
       res.setHeader('Allow', pathname === '/api/runs' ? 'GET, POST, OPTIONS' : 'POST, OPTIONS');
       throw new HttpError(405, `Method ${req.method} not allowed`);
@@ -175,14 +175,14 @@ async function main(): Promise<void> {
         const input = validateSpan(await readBody(req));
         const { span, run } = await writable.runs.recordSpan(runId, input, writable.store.boardsView());
         manager.runsChanged(writable);
-        return sendJson(res, 201, { span, run, runs: manager.runsOf(writable) });
+        return sendJson(res, 201, { span, run: manager.enrichRun(writable, run), runs: manager.runsOf(writable) });
       }
       if (action === 'finish' && req.method === 'POST') {
         const writable = manager.writableContext(ctx);
         const input = validateFinish(await readBody(req));
         const run = await writable.runs.finish(runId, input);
         manager.runsChanged(writable);
-        return sendJson(res, 200, { run, runs: manager.runsOf(writable) });
+        return sendJson(res, 200, { run: manager.enrichRun(writable, run), runs: manager.runsOf(writable) });
       }
       res.setHeader('Allow', action ? 'POST, OPTIONS' : 'GET, DELETE, OPTIONS');
       throw new HttpError(405, `Method ${req.method} not allowed`);

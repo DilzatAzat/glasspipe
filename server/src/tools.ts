@@ -1161,7 +1161,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
         if (run_id.startsWith('session-')) throw new StoreError(SESSION_READ_ONLY);
         const run = await ctx.runs.finish(run_id, validateFinish(body));
         manager.runsChanged(ctx);
-        return ok({ project_id: ctx.id, run });
+        return ok({ project_id: ctx.id, run: manager.enrichRun(ctx, run) });
       }),
   );
 

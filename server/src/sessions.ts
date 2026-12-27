@@ -149,8 +149,25 @@ function stripHeredocs(cmd: string): string {
   return cmd.replace(/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n[\s\S]*?\n\s*\2\s*(?=\n|$)/g, ' ');
 }
 
+/**
+ * `<rev>:<path>` as used by `git show HEAD:web/src/App.tsx`, `git show aa35ba2:server/x.ts`,
+ * `git diff main:a.ts origin/dev:a.ts`: returns the path part. Revisions are a hex sha, HEAD /
+ * FETCH_HEAD / ORIG_HEAD with ~N / ^N suffixes, `@{…}` forms, or a ref name. URLs, Windows
+ * drive letters and `host:path` with a dot in the host are left alone.
+ */
+export function stripGitRef(token: string): string {
+  const m = /^([^:\s]+):(.+)$/.exec(token);
+  if (!m) return token;
+  const [, rev, rest] = m;
+  if (rest.startsWith('//') || /^[A-Za-z]$/.test(rev)) return token;
+  const sha = /^[0-9a-f]{4,40}([~^]\d*)*$/i.test(rev);
+  const head = /^(HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD|@)([~^]\d*|@\{[^}]*\})*$/.test(rev);
+  const ref = /^(?![./])[A-Za-z0-9._/-]+([~^]\d*|@\{[^}]*\})*$/.test(rev) && !rev.includes('.') && !rev.endsWith('/');
+  return sha || head || ref ? rest : token;
+}
+
 /** Tokens in a shell command that look like file paths. `cd` targets are not touched files. */
-function pathTokens(cmd: string): string[] {
+export function pathTokens(cmd: string): string[] {
   const out = new Set<string>();
   for (let token of stripHeredocs(cmd).replace(CD_SEGMENT, '$1').split(/[\s;|&<>()`]+/)) {
     token = token.replace(/^["']+|["',]+$/g, '');
@@ -160,6 +177,8 @@ function pathTokens(cmd: string): string[] {
       token = token.slice(eq + 1);
     }
     if (!token || token.includes('://') || token.includes('$') || token.includes('*')) continue;
+    token = stripGitRef(token);
+    if (!token) continue;
     if (token.includes('/') || /\.[A-Za-z0-9]{1,10}$/.test(token)) out.add(token);
     if (out.size >= MAX_COMMAND_CANDIDATES) break;
   }

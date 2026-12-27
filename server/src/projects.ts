@@ -8,6 +8,7 @@ import { computeFreshness, type FreshnessResult } from './freshness.js';
 import { Mutex } from './mutex.js';
 import { RequestStore, SNAPSHOT_REQUEST_LIMIT } from './requests.js';
 import { mergeRuns, RunStore, synthesizeSessionRuns } from './runs.js';
+import { enrichRunMacro } from './macro.js';
 import { scanColdStart } from './scanner.js';
 import { createSeedBoards, createSeedRuns } from './seed.js';
 import { BoardStore, REPO_ROOT, StoreError, type MutationResult } from './store.js';
@@ -675,7 +676,13 @@ export class ProjectManager {
   /** Persisted runs plus runs synthesized from this project's local AI sessions, newest first. */
   runsOf(ctx: ProjectContext): HarnessRun[] {
     const session = ctx.isDemo ? [] : synthesizeSessionRuns(ctx.id, ctx.watcher?.current() ?? null, ctx.store.boardsView());
-    return mergeRuns(ctx.runs.list(), session);
+    const boards = ctx.store.boardsView();
+    return mergeRuns(ctx.runs.list(), session).map((r) => enrichRunMacro(r, boards));
+  }
+
+  /** One run with its macro fields, for responses that return a single run. */
+  enrichRun(ctx: ProjectContext, run: HarnessRun): HarnessRun {
+    return enrichRunMacro(run, ctx.store.boardsView());
   }
 
   /** Called after a change to ctx.runs; broadcasts only for the active project. */

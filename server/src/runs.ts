@@ -613,6 +613,9 @@ export function synthesizeSessionRuns(
         tool_kind: toolKind(e),
         tool_name: e.tool,
         title: redact(e.summary || e.tool),
+        // The raw (redacted) description, kept for troubleshooting; enrichRunMacro gives the
+        // step a plain title built from its kind and files.
+        input_summary: redact(e.summary || e.tool),
         ...(e.files.length ? { files: e.files } : {}),
         status: e.is_live && !next ? 'running' : 'ok',
         board_id: match?.board_id ?? null,
