@@ -369,7 +369,7 @@ export interface MacroPhase {
 ```
 - `HarnessRun` adds optional computed fields:
   - `macro_summary?: string` — 1-line human summary of what the run is doing macroscopically (e.g. `"正在调研「HTTP / WS」「项目管理」等 2 个模块"`).
-  - `phases?: MacroPhase[]` — 2–6 clean macro phases derived server-side for BOTH local `session` runs (grouping consecutive explore/implement/verify actions into human phases, stripping `<gitref>:` prefixes in `sessions.ts` so `git show rev:path` maps accurately to project modules, and sanitizing raw shell strings out of primary titles) AND `api`/`mcp` runs (grouping consecutive spans by `stage`).
+  - `phases?: MacroPhase[]` — 1–5 clean macro phases for local `session` runs (grouping consecutive explore/implement/verify actions into human phases, stripping `<gitref>:` prefixes in `sessions.ts` so `git show rev:path` maps accurately to project modules, and sanitizing raw shell strings out of primary titles) and 1–6 macro phases for `api`/`mcp` runs (grouping consecutive spans by `stage`).
   - `touched_modules?: TouchedModule[]` — deduplicated run-level list of business modules touched and their dominant activity.
 - **Web UX Rules**:
   1. Top 3rd tab label is **`工作白盒`**.
