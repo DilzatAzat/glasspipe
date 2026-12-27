@@ -53,6 +53,13 @@ JS
   )
 }
 if probe check; then
+  if ! code=$(curl --noproxy '*' -sS --max-time 3 -o /dev/null -w '%{http_code}' \
+      -X OPTIONS -H "Origin: http://localhost:${WEB_PORT}" "http://127.0.0.1:${PORT}/api/boards") ||
+      [[ "$code" != 2?? ]]; then
+    echo "Cannot verify development Origin http://localhost:${WEB_PORT}. Existing daemon left running." >&2
+    echo "Open http://127.0.0.1:${PORT} directly or use a separate PIPELINE_STATE_DIR and PORT for development." >&2
+    exit 4
+  fi
   echo 'Reusing existing daemon; it will not be stopped. For backend development select another PIPELINE_STATE_DIR and PORT.'
 else
   code=$?

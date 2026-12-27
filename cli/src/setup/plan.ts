@@ -92,6 +92,7 @@ export function plan(ctx: Context, source: string): Plan {
   const { opts, targets } = ctx;
   const result: Plan = { clients: [], changes: [], dependencies: new Map() };
   const inspect = (path: string) => {
+    ctx.checkDestination(path);
     if (!result.dependencies.has(path)) result.dependencies.set(path, read(path));
     return result.dependencies.get(path)!;
   };

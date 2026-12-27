@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { extname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -39,6 +39,7 @@ const mime = {
   '.wasm': 'application/wasm',
   '.txt': 'text/plain',
 };
+const manifest = 'glasspipe-manifest.json';
 const files = [];
 function copyTree(name, prefix = '') {
   const src = join(root, name, 'dist', prefix);
@@ -51,7 +52,7 @@ function copyTree(name, prefix = '') {
       continue;
     }
     if (!entry.isFile()) throw new Error(`Unexpected build entry: ${path}`);
-    if (name === 'web' && path === 'manifest.json') throw new Error('Reserved asset name: manifest.json');
+    if (name === 'web' && path === manifest) throw new Error(`Reserved asset name: ${manifest}`);
     const dest = join(dist, name, path);
     copyFileSync(join(src, entry.name), dest);
     if (name === 'web') {
@@ -71,5 +72,14 @@ mkdirSync(join(dist, 'skills/glasspipe'), { recursive: true });
 copyFileSync(join(root, 'skills/glasspipe/SKILL.md'), join(dist, 'skills/glasspipe/SKILL.md'));
 copyFileSync(join(root, 'README.md'), join(root, 'cli/README.md'));
 const write = (path, data) => writeFileSync(join(dist, path), JSON.stringify(data, null, 2) + '\n');
-write('web/manifest.json', { files: files.sort((a, b) => a.path.localeCompare(b.path)) });
+write(`web/${manifest}`, { files: files.sort((a, b) => a.path.localeCompare(b.path)) });
 write('version.json', { version: cli.version, protocol: 1, state_schema: 1 });
+
+// Check the published tree independently of the source traversal, including unexpected files.
+const web = join(dist, 'web');
+const listed = JSON.parse(readFileSync(join(web, manifest), 'utf8')).files.map((file) => file.path);
+const actual = readdirSync(web, { recursive: true, withFileTypes: true })
+  .filter((entry) => !entry.isDirectory())
+  .map((entry) => relative(web, join(entry.parentPath, entry.name)).split(sep).join('/'))
+  .filter((path) => path !== manifest);
+if (!isDeepStrictEqual(listed.sort(), actual.sort())) throw new Error('Web manifest does not match release files');

@@ -8,7 +8,7 @@ import type { SetupClientId } from './setup/index.js';
 
 const usage = `glasspipe [dir] [--no-open] [--json] [--port N]
 glasspipe status | stop [--json]
-glasspipe mcp
+glasspipe mcp [--port N]
 glasspipe setup [--client codex,claude,cursor,agy] [--dry-run] [--yes] [--json] [--undo receipt]`;
 function invalid(): never {
   throw new CliError(2, usage);
@@ -19,7 +19,7 @@ const flags = {
   open: { json: bool, 'no-open': bool, port: str },
   status: { json: bool },
   stop: { json: bool },
-  mcp: {},
+  mcp: { port: str },
   setup: { client: str, 'dry-run': bool, yes: bool, json: bool, undo: str },
   daemon: { port: str, host: str, 'state-dir': str },
 };
@@ -35,8 +35,9 @@ function parse(args: string[]) {
     });
     if (Object.keys(values).some((key) => !Object.hasOwn(flags[command], key))) invalid();
     if (positionals.length > 1 || Object.values(values).includes('')) invalid();
-    const port = values.port === undefined ? undefined : Number(values.port);
-    if (port !== undefined && (!/^\d+$/.test(String(values.port)) || port < 1 || port > 65535)) invalid();
+    const rawPort = values.port ?? (command === 'mcp' ? process.env.GLASSPIPE_PORT : undefined);
+    const port = rawPort === undefined ? undefined : Number(rawPort);
+    if (port !== undefined && (!/^\d+$/.test(String(rawPort)) || port < 1 || port > 65535)) invalid();
     return { command, values, dir: positionals[0] ?? process.cwd(), port };
   } catch {
     invalid();
@@ -145,7 +146,7 @@ async function main(args: string[]) {
     }
     case 'mcp': {
       const { proxy } = await import('./mcpProxy.js');
-      await proxy();
+      await proxy(port);
       break;
     }
     case 'open': {

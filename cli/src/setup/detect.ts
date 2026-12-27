@@ -1,7 +1,7 @@
 import { accessSync, constants, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
-import { absolute, inside, stat, uid } from './actions.js';
+import { absolute, inside, stat, uid, workspaceGuard } from './actions.js';
 import { clients, Conflict, type SetupClientId, type SetupCommandOptions } from './types.js';
 
 export interface Target {
@@ -19,21 +19,25 @@ export interface Context {
   env: NodeJS.ProcessEnv;
   state: string;
   targets: Target[];
+  checkDestination: (path: string) => void;
 }
 function trusted(path: string, directory = false) {
   try {
-    const full = realpathSync(path);
-    if (inside(realpathSync('.'), full)) return;
+    const full = absolute(realpathSync(path));
+    if (dirname(full) === full) return;
     if (!directory) accessSync(full, constants.X_OK);
     for (let p = full; dirname(p) !== p; p = dirname(p)) {
       const info = stat(p);
       if (!info || (p === full && !(directory ? info.isDirectory() : info.isFile()))) return;
-      if (
-        uid !== undefined &&
-        ((info.uid !== 0 && info.uid !== uid) || (info.mode & 0o022 && !(info.mode & 0o1000)))
-      )
-        return;
-      if (info.isDirectory() && stat(join(p, '.git'))) return;
+      if (uid === undefined) continue;
+      if (info.uid !== 0 && info.uid !== uid) return;
+      // The executable itself must never be group/world writable. Homebrew's
+      // parent directories may be writable by macOS administrators (gid 80).
+      if (p === full && info.mode & 0o022) return;
+      if (info.isDirectory() && !(info.mode & 0o1000)) {
+        if (info.mode & 0o002) return;
+        if (info.mode & 0o020 && !(process.platform === 'darwin' && info.gid === 80)) return;
+      }
     }
     return full;
   } catch {
@@ -53,6 +57,8 @@ const skill = (base: string) => join(base, 'skills', 'glasspipe', 'SKILL.md');
 export function context(opts: SetupCommandOptions): Context {
   const home = absolute(opts.homeDir ?? homedir()),
     state = absolute(opts.stateRoot);
+  const checkDestination = workspaceGuard(home);
+  checkDestination(state);
   const isolated = home !== absolute(homedir());
   // Never inherit host config paths or run host binaries when targeting a fixture HOME.
   const env: NodeJS.ProcessEnv = {
@@ -109,5 +115,5 @@ export function context(opts: SetupCommandOptions): Context {
         : {}),
     };
   });
-  return { opts, home, env, state, targets };
+  return { opts, home, env, state, targets, checkDestination };
 }

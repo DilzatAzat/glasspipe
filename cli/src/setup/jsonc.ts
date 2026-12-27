@@ -106,7 +106,14 @@ export function jsonEdit(text: string, entry: ServerEntry): Insertion | undefine
     group = servers(root);
   const old = group?.members!.get('glasspipe');
   if (old) {
-    if (!isDeepStrictEqual(old.node.value, entry)) throw new Conflict('已有不同的 glasspipe MCP 配置');
+    // Native Claude may materialize omitted defaults. Compare a copy only:
+    // receipts and undo must continue to verify the exact bytes on disk.
+    if (!old.node.members) fail();
+    const actual = { ...(old.node.value as Record<string, unknown>) };
+    for (const key of ['env', 'headers']) {
+      if (isDeepStrictEqual(actual[key], {})) delete actual[key];
+    }
+    if (!isDeepStrictEqual(actual, entry)) throw new Conflict('已有不同的 glasspipe MCP 配置');
     return;
   }
   const parent = group ?? root;

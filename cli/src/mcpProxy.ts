@@ -17,14 +17,14 @@ import {
 import { inspect, origin, version } from './control.js';
 import { ensureDaemon } from './daemon.js';
 
-export async function proxy() {
-  let daemon = await ensureDaemon();
+export async function proxy(port?: number) {
+  let daemon = await ensureDaemon(port);
   const server = new Server({ name: 'glasspipe', version }, { capabilities: { tools: {}, prompts: {} } });
   let closed = false;
   async function connect() {
     const current = await inspect(daemon.port);
     if (current.status !== 'running' || current.live.instance_id !== daemon.instance_id)
-      daemon = await ensureDaemon(current.status === 'running' ? current.live.port : daemon.port);
+      daemon = await ensureDaemon(port ?? (current.status === 'running' ? current.live.port : daemon.port));
     const info = server.getClientVersion();
     if (!info || closed) throw new Error('MCP client not connected');
     const client = new Client(info);

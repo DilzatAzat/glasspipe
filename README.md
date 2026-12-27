@@ -10,7 +10,7 @@
 
 ## 安装与启动（V1.3）
 
-需要 Node.js 20.19+（或 22.12+）和 Git。从本地发行包安装，文件名按实际下载位置替换：
+需要 Node.js 20.19+（或 22.12+）和 Git。浏览器最低版本为 Chrome 116+ / Safari 17.4+。从本地发行包安装，文件名按实际下载位置替换：
 
 ```bash
 npm install -g /path/to/glasspipe-1.3.0.tgz
@@ -42,7 +42,7 @@ glasspipe setup --client codex,claude,cursor,agy
 | Cursor | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/`（可复用 Codex 的共享 Skill） |
 | Antigravity | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` |
 
-重启客户端，检查工具列表中是否有 `resolve_project`。手动接入时，使用 `glasspipe` 的绝对路径作为 stdio 命令，参数为 `mcp`（即 `glasspipe mcp`）；它会按需唤醒服务。已有 Streamable HTTP 客户端可继续使用运行中服务的 `/mcp`，固定单个项目可用 `/mcp?project_id=<编码后的编号>`。仅连接服务还不代表已选择项目。
+重启客户端，检查工具列表中是否有 `resolve_project`。手动接入时，使用 `glasspipe` 的绝对路径作为 stdio 命令，参数为 `mcp`（即 `glasspipe mcp`）；它会按需唤醒服务。自定义端口可用 `glasspipe mcp --port 3200`，或在客户端环境中设置 `GLASSPIPE_PORT=3200`，命令行参数优先。已有 Streamable HTTP 客户端可继续使用运行中服务的 `/mcp`，固定单个项目可用 `/mcp?project_id=<编码后的编号>`。仅连接服务还不代表已选择项目。
 
 **先确认目录，再操作地图。** AI 第一步调用 `resolve_project({ project_dir: "<工作区绝对路径>" })` 或 `get_cold_start_context({ project_dir: "<工作区绝对路径>" })`，核对返回的目录，保存 `project_id`。此任务的后续工具和提示词都传同一个 `project_id`，不根据当前浏览器标签页猜测。多根工作区先确认目录；目录离线、编号不匹配或写入结果不明时先核对，不自动重发写入。详见 [Skill](skills/glasspipe/SKILL.md)。
 
@@ -144,4 +144,4 @@ npm run build:release               # 构建单端口发行版
 npm run pack:cli                    # 生成可安装的 CLI 包
 ```
 
-开发时若另起 Vite，代理目标为本机服务；将实际开发页面的完整来源加入 `GLASSPIPE_DEV_ORIGINS`，不要使用通配符。`cli/` 负责命令行、客户端配置和 stdio 转发，`server/` 提供本机服务，`web/` 是网页。
+`VITE_API_URL` 和 `VITE_WS_URL` 仅供 Vite 开发时覆盖同源代理。开发时若另起 Vite，代理目标为本机服务；将实际开发页面的完整来源加入 `GLASSPIPE_DEV_ORIGINS`，不要使用通配符。`cli/` 负责命令行、客户端配置和 stdio 转发，`server/` 提供本机服务，`web/` 是网页。

@@ -44,6 +44,7 @@ export function describe(change: Change): RecordEntry {
 export function journal(ctx: Context, entries: RecordEntry[]) {
   const tx = randomUUID();
   const path = join(ctx.state, 'setup', tx, 'receipt.json');
+  ctx.checkDestination(path);
   const receipt: Receipt = { schema: 1, tx, entries };
   let expected = read(path);
   if (expected.hash) throw new Conflict('回执已存在');
@@ -65,6 +66,7 @@ function load(ctx: Context) {
   const path = absolute(ctx.opts.undo!);
   const dir = join(ctx.state, 'setup');
   if (dirname(dirname(path)) !== dir) invalid();
+  ctx.checkDestination(path);
   const original = read(path);
   if (!original.hash || (process.platform !== 'win32' && original.mode & 0o077)) invalid();
   const receipt = parseObject(original.text).value as Receipt;
@@ -91,6 +93,7 @@ function load(ctx: Context) {
       (item.beforeHash !== null && !/^[a-f0-9]{64}$/.test(item.beforeHash))
     )
       invalid();
+    ctx.checkDestination(item.path);
     seen.add(item.path);
   }
   return { receipt, path, original };

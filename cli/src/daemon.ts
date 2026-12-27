@@ -55,7 +55,12 @@ export async function runDaemon(port: number, root: string) {
     mode: 'daemon',
     version,
   }).catch((e: NodeJS.ErrnoException) => {
-    if (e.code === 'EADDRINUSE') conflict();
+    if (
+      e.code === 'EADDRINUSE' ||
+      e.code === 'LOCKED' ||
+      e.name === 'DaemonLockError' ||
+      e.constructor?.name === 'DaemonLockError'
+    ) conflict();
     throw e;
   });
   let closing = false;
@@ -121,14 +126,15 @@ function reap() {
   if (files.length === 1 && /^\d+\.[a-f0-9-]+$/.test(token) && !alive(Number(token.split('.')[0])))
     release(lock, token);
 }
-async function locked<T>(work: () => Promise<T>) {
+async function locked<T>(work: () => Promise<T>, reuse?: () => Promise<T | undefined>) {
   mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
   checkRoot(stateRoot);
   const token = `${process.pid}.${randomUUID()}`;
   const staging = lock + '.' + token;
   mkdirSync(staging, { mode: 0o700 });
   writeFileSync(join(staging, token), '', { flag: 'wx', mode: 0o600 });
-  const deadline = Date.now() + 25000;
+  const deadline = Date.now() + 35000;
+  let nextProbe = Date.now() + 200;
   let acquired = false;
   try {
     while (!acquired) {
@@ -147,6 +153,11 @@ async function locked<T>(work: () => Promise<T>) {
           reap();
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
+        if (reuse && Date.now() >= nextProbe) {
+          const ready = await reuse();
+          if (ready !== undefined) return ready;
+          nextProbe = Date.now() + 250;
         }
         await sleep(30 + Math.random() * 50);
       }
@@ -242,6 +253,15 @@ async function launch(port: number) {
   throw new CliError(7, '守护进程启动失败或超时，请查看 daemon.log。');
 }
 export async function ensureDaemon(requested?: number): Promise<Live> {
+  // Only skip the queue for a fully verified instance that needs no upgrade.
+  const reuse = async () => {
+    if (!existsSync(join(stateRoot, 'daemon.json'))) return;
+    const info = await inspect(requested ?? 3100);
+    if (info.status !== 'running') return;
+    const { live } = info;
+    if (live.state !== 'ready' || (requested !== undefined && live.port !== requested)) return;
+    if (live.protocol === 1 && live.state_schema === 1 && !older(live.version)) return live;
+  };
   return locked(async () => {
     let port = requested ?? 3100;
     const info = await inspect(port);
@@ -257,7 +277,7 @@ export async function ensureDaemon(requested?: number): Promise<Live> {
       accessSync(serverPath(), constants.R_OK);
       if (!process.env.GLASSPIPE_SERVER_MODULE && existsSync(local('../version.json'))) {
         accessSync(local('../web/index.html'), constants.R_OK);
-        accessSync(local('../web/manifest.json'), constants.R_OK);
+        accessSync(local('../web/glasspipe-manifest.json'), constants.R_OK);
       }
       await shutdown(live, 'drain');
     }
@@ -265,5 +285,5 @@ export async function ensureDaemon(requested?: number): Promise<Live> {
     // The server owns daemon.lock and publishes fresh metadata under it. Never
     // unlink daemon.json or control.sock based on a point-in-time CLI probe.
     return launch(port);
-  });
+  }, reuse);
 }

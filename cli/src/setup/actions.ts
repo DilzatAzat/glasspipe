@@ -23,9 +23,32 @@ const unsafe = (): never => {
   throw new Conflict('路径位于项目内、含链接或文件属主/权限异常');
 };
 
+// Only the caller's repository is protected. A git-managed HOME (or its
+// ancestor) is a user configuration location, not a business workspace.
+export function workspaceGuard(home: string) {
+  const cwd = fs.realpathSync('.');
+  let repo: string | undefined;
+  for (let dir = cwd; dirname(dir) !== dir; dir = dirname(dir)) {
+    if (!stat(join(dir, '.git'))) continue; // Directory or linked worktree marker.
+    if (!inside(dir, home)) repo = dir;
+    break;
+  }
+  const projectFiles = new Set([
+    join(cwd, '.mcp.json'),
+    join(cwd, '.cursor/mcp.json'),
+    join(cwd, '.codex/config.toml'),
+    join(cwd, '.claude.json'),
+    join(cwd, '.gemini/config/mcp_config.json'),
+  ]);
+  return (path: string) => {
+    if (repo && inside(repo, path)) unsafe();
+    if (cwd !== home && projectFiles.has(path)) unsafe();
+  };
+}
+
 // Check each component before descending or creating the next directory.
 export function guard(path: string, create = false) {
-  if (path !== absolute(path) || dirname(path) === path || inside(fs.realpathSync('.'), path)) unsafe();
+  if (path !== absolute(path) || dirname(path) === path) unsafe();
   const parts: string[] = [];
   for (let dir = dirname(path); dirname(dir) !== dir; dir = dirname(dir)) parts.unshift(dir);
   for (const dir of parts) {
@@ -37,7 +60,6 @@ export function guard(path: string, create = false) {
     }
     if (!info?.isDirectory() || (uid !== undefined && info.uid !== uid && info.uid !== 0)) unsafe();
     if (uid !== undefined && info!.mode & 0o022 && !(info!.mode & 0o1000)) unsafe();
-    if (stat(join(dir, '.git'))) unsafe();
   }
   const file = stat(path);
   if (file && (!file.isFile() || file.nlink !== 1 || (uid !== undefined && file.uid !== uid))) unsafe();
