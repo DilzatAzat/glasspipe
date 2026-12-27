@@ -545,7 +545,7 @@ export class ProjectManager {
     if (!entry || !this.isOnline(entry)) throw new ProjectError(404, `Project directory is offline: ${existing.dir}`);
     if (this.dataFileFor(entry) !== existing.store.filePath) {
       // Storage location changed (e.g. a .pipeline/boards.json appeared): finish pending writes first.
-      await existing.store.flush();
+      await Promise.all([existing.store.flush(), existing.requests.flush(), existing.runs.flush()]);
       return this.buildContext(id);
     }
     await existing.store.reload();

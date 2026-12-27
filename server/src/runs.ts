@@ -128,20 +128,46 @@ function ref(value: unknown, field: string): string | null | undefined {
   if (value === undefined) return undefined;
   if (value === null || value === '') return null;
   if (typeof value !== 'string') throw new RunError(400, `"${field}" must be a string`);
-  return value.trim().slice(0, MAX_TITLE) || null;
+  const v = value.trim();
+  if (!v) return null;
+  if (v.length > MAX_TITLE) throw new RunError(400, `"${field}" exceeds ${MAX_TITLE} characters`);
+  return v;
 }
 
+/**
+ * Repo-relative file paths: backslashes -> "/", leading "./" and surrounding "/" removed.
+ * Rejects NUL, "..", and anything redact() would change (a token pasted as a path).
+ */
 function files(value: unknown): string[] | undefined {
   if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value)) throw new RunError(400, '"files" must be an array of repo-relative paths');
   const out = new Set<string>();
   for (const f of value) {
     if (typeof f !== 'string') throw new RunError(400, '"files" must be an array of repo-relative paths');
-    const p = f.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '');
-    if (p && p.length <= 400) out.add(p);
+    if (f.includes('\0')) throw new RunError(400, '"files" entries must not contain NUL');
+    const p = f.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+|\/+$/g, '');
+    if (!p) continue;
+    if (p.split('/').some((seg) => seg === '..')) throw new RunError(400, `"files" entry "${f}" must stay inside the project (no "..")`);
+    if (redact(p) !== p) throw new RunError(400, '"files" entry looks like it contains a secret; pass repo-relative paths only');
+    if (p.length > 400) throw new RunError(400, '"files" entries must be at most 400 characters');
+    out.add(p);
     if (out.size >= MAX_FILES) break;
   }
   return [...out];
+}
+
+/**
+ * Caller-chosen step id: 1-80 visible characters without whitespace. Never rewritten: an id
+ * that redact() would mask is refused, so two different ids can never collapse into one.
+ */
+function identifier(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new RunError(400, `"${field}" must be a string`);
+  if (!value || value.length > MAX_LABEL || /[\s\u0000-\u001f\u007f]/.test(value)) {
+    throw new RunError(400, `"${field}" must be 1-${MAX_LABEL} characters without spaces or control characters`);
+  }
+  if (redact(value) !== value) throw new RunError(400, `"${field}" looks like a secret; use a short step id such as "SP-03" or "fetch-1"`);
+  return value;
 }
 
 export function validateNewRun(body: Record<string, unknown>, defaultSource: NewRun['source'] = 'api'): NewRun {
@@ -156,9 +182,8 @@ export function validateNewRun(body: Record<string, unknown>, defaultSource: New
 }
 
 export function validateSpan(body: Record<string, unknown>): SpanInput {
-  const spanId = body.span_id === undefined || body.span_id === null ? undefined : text(body.span_id, 'span_id', MAX_LABEL, true);
   return {
-    span_id: spanId,
+    span_id: identifier(body.span_id, 'span_id'),
     stage: text(body.stage, 'stage', MAX_LABEL, false),
     tool_kind: oneOf(body.tool_kind, 'tool_kind', TOOL_KINDS),
     tool_name: text(body.tool_name, 'tool_name', MAX_TITLE, true)!,
@@ -205,30 +230,37 @@ export function matchNode(
   paths: string[],
 ): { board_id: string; node_id: string } | null {
   if (paths.length === 0) return null;
-  let best: { board_id: string; node_id: string; score: number } | null = null;
-  const ordered = Object.values(boards).sort(
-    (a, b) => Number(boardDimension(b) === 'journey') - Number(boardDimension(a) === 'journey'),
-  );
-  ordered.forEach((board, bi) => {
-    const journey = boardDimension(board) === 'journey';
-    for (const node of board.nodes ?? []) {
+  // Compared left to right: more files covered, more exact file anchors, deeper (more
+  // specific) matching anchors, journey before architecture, fewer anchors, then board id
+  // and node order, so the same input always picks the same node.
+  type Cand = { board_id: string; node_id: string; key: number[] };
+  let best: Cand | null = null;
+  const better = (a: number[], b: number[]) => {
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] > b[i];
+    return false;
+  };
+  const ordered = Object.values(boards).sort((a, b) => a.board_id.localeCompare(b.board_id));
+  for (const board of ordered) {
+    const journey = boardDimension(board) === 'journey' ? 1 : 0;
+    (board.nodes ?? []).forEach((node, ni) => {
       const anchors = effectiveAnchors(node);
-      if (anchors.length === 0) continue;
+      if (anchors.length === 0) return;
       let hits = 0;
       let exact = 0;
+      let depth = 0;
       for (const f of paths) {
         const hit = anchors.filter((a) => covers(a.path, f));
         if (hit.length === 0) continue;
         hits += 1;
         if (hit.some((a) => a.path === f)) exact += 1;
+        depth += Math.max(...hit.map((a) => a.path.split('/').length));
       }
-      if (hits === 0) continue;
-      // Tuple-ish score: coverage first, then exactness, then dimension, then fewer anchors.
-      const score = hits * 1e6 + exact * 1e4 + (journey ? 1e3 : 0) - Math.min(anchors.length, 999) - bi * 1e-3;
-      if (!best || score > best.score) best = { board_id: board.board_id, node_id: node.id, score };
-    }
-  });
-  const found = best as { board_id: string; node_id: string } | null;
+      if (hits === 0) return;
+      const key = [hits, exact, depth, journey, -anchors.length, -ni];
+      if (!best || better(key, best.key)) best = { board_id: board.board_id, node_id: node.id, key };
+    });
+  }
+  const found = best as Cand | null;
   return found ? { board_id: found.board_id, node_id: found.node_id } : null;
 }
 
@@ -278,7 +310,7 @@ export class RunStore {
           this.data = {
             version: 1,
             runs,
-            next_seq: typeof parsed.next_seq === 'number' && parsed.next_seq > 0 ? parsed.next_seq : runs.length + 1,
+            next_seq: Number.isSafeInteger(parsed.next_seq) && (parsed.next_seq as number) > 0 ? (parsed.next_seq as number) : runs.length + 1,
           };
         }
       } catch (err) {
@@ -340,17 +372,30 @@ export class RunStore {
       if (run.status !== 'running') {
         throw new RunError(409, `Run ${run.id} is already ${run.status}; start a new run to record more steps.`);
       }
-      const explicit = input.board_id !== undefined || input.node_id !== undefined;
-      if (input.board_id && !boards[input.board_id]) throw new RunError(400, `Board "${input.board_id}" not found`);
-      if (input.board_id && input.node_id && !boards[input.board_id].nodes.some((n) => n.id === input.node_id)) {
-        throw new RunError(400, `Node "${input.node_id}" not found on board "${input.board_id}"`);
-      }
       const existing = input.span_id ? run.spans.find((s) => s.id === input.span_id) : undefined;
+      // board_id and node_id link a step to one map node, so they are set (or cleared) as a
+      // pair. On an in-place update a missing side is taken from the existing step.
+      const touched = input.board_id !== undefined || input.node_id !== undefined;
+      let link: { board_id: string | null; node_id: string | null } | null = null;
+      if (touched) {
+        const boardId = input.board_id !== undefined ? input.board_id : (existing?.board_id ?? null);
+        const nodeId = input.node_id !== undefined ? input.node_id : (existing?.node_id ?? null);
+        if (!!boardId !== !!nodeId) {
+          throw new RunError(400, 'Pass board_id and node_id together (both null clears the link); or pass files and let Glasspipe match the node');
+        }
+        if (boardId && nodeId) {
+          if (!boards[boardId]) throw new RunError(400, `Board "${boardId}" not found`);
+          if (!boards[boardId].nodes.some((n) => n.id === nodeId)) throw new RunError(400, `Node "${nodeId}" not found on board "${boardId}"`);
+        }
+        link = { board_id: boardId, node_id: nodeId };
+      } else if (input.files?.length) {
+        link = matchNode(boards, input.files);
+      }
       const status = input.status ?? 'ok';
       const finished = status !== 'running';
-      const matched = !explicit && input.files?.length ? matchNode(boards, input.files) : null;
       if (existing) {
         // In-place update: only the fields that were sent change.
+        const statusChanged = existing.status !== status;
         existing.tool_kind = input.tool_kind;
         existing.tool_name = input.tool_name;
         existing.title = input.title;
@@ -359,25 +404,29 @@ export class RunStore {
         if (input.output_summary !== undefined) existing.output_summary = input.output_summary;
         if (input.decision_reason !== undefined) existing.decision_reason = input.decision_reason;
         if (input.files !== undefined) existing.files = input.files;
-        if (input.duration_ms !== undefined) existing.duration_ms = input.duration_ms;
         if (input.cost_label !== undefined) existing.cost_label = input.cost_label;
-        if (explicit) {
-          existing.board_id = input.board_id ?? null;
-          existing.node_id = input.node_id ?? null;
-        } else if (matched) {
-          existing.board_id = matched.board_id;
-          existing.node_id = matched.node_id;
+        if (link) {
+          existing.board_id = link.board_id;
+          existing.node_id = link.node_id;
         }
         existing.status = status;
-        existing.ended_at = finished ? (existing.ended_at ?? now) : null;
-        if (finished && existing.duration_ms == null) {
-          existing.duration_ms = Math.max(0, Date.parse(now) - Date.parse(existing.started_at));
+        if (!finished) existing.ended_at = null;
+        else if (statusChanged || !existing.ended_at) existing.ended_at = now;
+        // Explicit duration wins; otherwise it runs from the step's start to its latest end
+        // (running -> retry -> ok keeps counting, unchanged repeats do not).
+        if (input.duration_ms !== undefined) existing.duration_ms = input.duration_ms;
+        else if (finished && (statusChanged || existing.duration_ms == null)) {
+          existing.duration_ms = Math.max(0, Date.parse(existing.ended_at ?? now) - Date.parse(existing.started_at));
         }
         span = existing;
       } else {
         if (run.spans.length >= MAX_SPANS) throw new RunError(409, `Run ${run.id} already has ${MAX_SPANS} steps`);
         const seq = run.spans.length + 1;
-        const id = input.span_id ?? spanId(seq);
+        // Auto ids skip any id a caller already chose (e.g. a custom "SP-02").
+        const used = new Set(run.spans.map((x) => x.id));
+        let n = seq;
+        while (used.has(spanId(n))) n += 1;
+        const id = input.span_id ?? spanId(n);
         span = {
           id,
           seq,
@@ -389,8 +438,8 @@ export class RunStore {
           ...(input.output_summary ? { output_summary: input.output_summary } : {}),
           ...(input.decision_reason ? { decision_reason: input.decision_reason } : {}),
           status,
-          board_id: explicit ? (input.board_id ?? null) : (matched?.board_id ?? null),
-          node_id: explicit ? (input.node_id ?? null) : (matched?.node_id ?? null),
+          board_id: link?.board_id ?? null,
+          node_id: link?.node_id ?? null,
           ...(input.files?.length ? { files: input.files } : {}),
           duration_ms: input.duration_ms ?? null,
           cost_label: input.cost_label ?? null,
@@ -402,7 +451,9 @@ export class RunStore {
       run.updated_at = now;
       return run;
     });
-    return { span: structuredClone(run.spans.find((s) => s.id === span.id)!), run };
+    // `span` is the object inside the stored draft; the clone returned by write() holds the
+    // same values. Return a copy of this exact step, not the first one with a matching id.
+    return { span: structuredClone(span), run };
   }
 
   async finish(runId: string, input: FinishInput): Promise<HarnessRun> {
@@ -420,6 +471,7 @@ export class RunStore {
         if (s.status === 'running') {
           s.status = input.status === 'ok' ? 'ok' : 'skipped';
           s.ended_at = now;
+          if (s.duration_ms == null) s.duration_ms = Math.max(0, Date.parse(now) - Date.parse(s.started_at));
         }
       }
       run.ended_at = now;
@@ -584,7 +636,8 @@ export function synthesizeSessionRuns(
       trigger: '本机 AI 会话的工具调用（自动采集）',
       status: live ? 'running' : 'ok',
       summary: `${spans.length} 次工具调用${live ? '，仍在进行' : ''}`,
-      total_duration_ms: Math.max(0, Date.parse(last.timestamp) - Date.parse(first.timestamp)),
+      // A live session is still going: leave the total open so the browser counts up.
+      total_duration_ms: live ? null : Math.max(0, Date.parse(last.timestamp) - Date.parse(first.timestamp)),
       total_cost_label: null,
       spans,
       started_at: first.timestamp,

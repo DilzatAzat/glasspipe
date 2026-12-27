@@ -10,6 +10,9 @@ import type { ProjectContext, ProjectManager } from './projects.js';
 import { StoreError, type MutationResult } from './store.js';
 import { cleanFiles } from './requests.js';
 import { validateFinish, validateNewRun, validateSpan } from './runs.js';
+
+const SESSION_READ_ONLY =
+  'Runs named "session-…" are captured automatically from local Claude Code / Codex sessions and are read-only. Use start_run for a run you report yourself.';
 import {
   AI_REQUEST_STATES,
   BOARD_DIMENSIONS,
@@ -1130,6 +1133,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
       guarded(async () => {
         const ctx = await pinWritable(args.project_id);
         const { run_id, project_id: _p, ...body } = args;
+        if (run_id.startsWith('session-')) throw new StoreError(SESSION_READ_ONLY);
         const { span, run } = await ctx.runs.recordSpan(run_id, validateSpan(body), ctx.store.boardsView());
         manager.runsChanged(ctx);
         return ok({ project_id: ctx.id, run_id: run.id, span, step_count: run.spans.length });
@@ -1154,6 +1158,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
       guarded(async () => {
         const ctx = await pinWritable(args.project_id);
         const { run_id, project_id: _p, ...body } = args;
+        if (run_id.startsWith('session-')) throw new StoreError(SESSION_READ_ONLY);
         const run = await ctx.runs.finish(run_id, validateFinish(body));
         manager.runsChanged(ctx);
         return ok({ project_id: ctx.id, run });

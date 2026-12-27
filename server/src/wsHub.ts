@@ -2,9 +2,14 @@ import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { BoardUpdate, ProjectContext, ProjectManager } from './projects.js';
-import type { LiveActivity } from './types.js';
+import type { HarnessRun, LiveActivity } from './types.js';
 
 const HEARTBEAT_MS = 30_000;
+
+/** Comparable form of the session runs in a run list ("[]" when there are none). */
+function sessionSig(runs: HarnessRun[]): string {
+  return JSON.stringify(runs.filter((r) => r.source === 'session'));
+}
 
 type TrackedSocket = WebSocket & { isAlive?: boolean };
 
@@ -41,7 +46,22 @@ export class WsHub {
 
   /** Full state of the active project (project switch, rescan). */
   broadcastSnapshot(): void {
-    this.sendAll({ type: 'snapshot', ...this.manager.snapshot(), timestamp: new Date().toISOString() });
+    const snap = this.manager.snapshot();
+    // The snapshot already carries the session runs: make them the baseline for later diffs.
+    this.lastSessionRuns.set(snap.project_id, sessionSig(snap.runs));
+    this.sendAll({ type: 'snapshot', ...snap, timestamp: new Date().toISOString() });
+  }
+
+  /**
+   * Session runs are derived from the watcher's live events and node matches, which change
+   * on activity polls and on rematch after a board write. Pushes runs_updated only when the
+   * derived session runs differ from what was last sent (no events = "[]").
+   */
+  private syncSessionRuns(ctx: ProjectContext): void {
+    const sig = sessionSig(this.manager.runsOf(ctx));
+    if (sig === (this.lastSessionRuns.get(ctx.id) ?? '[]')) return;
+    this.lastSessionRuns.set(ctx.id, sig);
+    this.broadcastRuns(ctx);
   }
 
   /**
@@ -66,9 +86,11 @@ export class WsHub {
       requests: ctx.requests.list(),
       timestamp: new Date().toISOString(),
     });
+    // rematch() just relinked live events to the new boards: session run steps may now
+    // point at different nodes, and the next poll will not notice (same signature).
+    this.syncSessionRuns(ctx);
   }
 
-  /** Request queue changed (docs/CONTRACT.md §1.4). */
   /** Reported runs changed (docs/CONTRACT.md §6.1). Includes synthesized session runs. */
   broadcastRuns(ctx: ProjectContext): void {
     if (ctx !== this.manager.active()) return;
@@ -80,6 +102,7 @@ export class WsHub {
     });
   }
 
+  /** Request queue changed (docs/CONTRACT.md §1.4). */
   broadcastRequests(ctx: ProjectContext): void {
     if (ctx !== this.manager.active()) return;
     this.sendAll({
@@ -103,12 +126,7 @@ export class WsHub {
       projects: this.manager.projects(),
       timestamp: new Date().toISOString(),
     });
-    // Runs synthesized from local sessions follow the live events; push them only when they move.
-    const sig = JSON.stringify(this.manager.runsOf(ctx).filter((r) => r.source === 'session'));
-    if (sig !== this.lastSessionRuns.get(ctx.id)) {
-      this.lastSessionRuns.set(ctx.id, sig);
-      this.broadcastRuns(ctx);
-    }
+    this.syncSessionRuns(ctx);
   }
 
   close(): Promise<void> {

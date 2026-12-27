@@ -149,7 +149,14 @@ async function main(): Promise<void> {
       manager.assertProject(ctx, searchParams.get('project_id'));
       const runId = decode(runRoute[1]);
       const action = runRoute[2];
-      if (runId.startsWith('session-') && (req.method !== 'GET' || action)) {
+      // Order: unsupported method (405) -> read-only demo (403) -> read-only session run (400).
+      const allowed = action ? req.method === 'POST' : req.method === 'GET' || req.method === 'DELETE';
+      if (!allowed) {
+        res.setHeader('Allow', action ? 'POST, OPTIONS' : 'GET, DELETE, OPTIONS');
+        throw new HttpError(405, `Method ${req.method} not allowed`);
+      }
+      if (req.method !== 'GET') manager.writableContext(ctx);
+      if (req.method !== 'GET' && runId.startsWith('session-')) {
         throw new HttpError(400, 'Runs from local AI sessions are captured automatically and cannot be changed or deleted');
       }
       if (!action && req.method === 'GET') {
