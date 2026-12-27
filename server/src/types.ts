@@ -24,9 +24,9 @@ export interface CodeAnchor {
   note?: string;
 }
 
-export type EdgeKind = 'flow' | 'branch' | 'merge' | 'call' | 'contains' | 'deploy';
+export type EdgeKind = 'flow' | 'branch' | 'merge' | 'call' | 'contains' | 'deploy' | 'guard';
 
-export const EDGE_KINDS = ['flow', 'branch', 'merge', 'call', 'contains', 'deploy'] as const;
+export const EDGE_KINDS = ['flow', 'branch', 'merge', 'call', 'contains', 'deploy', 'guard'] as const;
 
 export interface ErrorCase {
   /** Exact condition that triggers the error, e.g. "File exceeds 20 MB". */
@@ -79,6 +79,10 @@ export interface PipelineNode {
   anchors?: CodeAnchor[];
   /** HEAD when this node's anchors were last verified or updated. */
   verified_at_commit?: string | null;
+  /** Blueprint node: designed, not implemented yet (docs/CONTRACT.md §1.1). */
+  planned?: boolean;
+  /** Concise card label when the title is long. */
+  short_title?: string;
   /** Board to drill down into from this node. */
   child_board_id?: string | null;
   /** User action, event or API call that triggers this node. */
@@ -214,7 +218,7 @@ export interface ProjectSummary {
   missing_count: number;
 }
 
-export type FreshnessState = 'ok' | 'stale' | 'missing' | 'unverified';
+export type FreshnessState = 'ok' | 'stale' | 'missing' | 'unverified' | 'planned';
 
 export interface ResolvedAnchor {
   anchor_id?: string;
@@ -287,6 +291,50 @@ export interface SnapshotPayload {
   node_freshness: Record<string, NodeFreshness>;
   cold_start: ColdStartDiscovery | null;
   live_activity: LiveActivity | null;
+  /** Newest first, at most 50 (docs/CONTRACT.md §1.4). */
+  requests: AiRequest[];
+  /** True once at least one MCP client initialized a session with this process. */
+  mcp_connected: boolean;
+  /** Client names seen in MCP initialize, e.g. ["claude-code", "codex"]. */
+  mcp_clients: string[];
+}
+
+export type AiRequestState = 'open' | 'claimed' | 'review' | 'done';
+export const AI_REQUEST_STATES = ['open', 'claimed', 'review', 'done'] as const;
+
+/** A change an engineer marked on the map for an AI agent (docs/CONTRACT.md §1.3). */
+export interface AiRequest {
+  id: string;
+  project_id: string;
+  board_id: string;
+  board_title: string;
+  node_id: string;
+  node_title: string;
+  error_case_index: number | null;
+  scope_label: string;
+  target_message?: string | null;
+  instruction: string;
+  anchors: CodeAnchor[];
+  state: AiRequestState;
+  claimed_by?: string | null;
+  result_summary?: string | null;
+  /** HEAD when the request was created, re-stamped on each claim: the review diff baseline. */
+  base_commit?: string | null;
+  /** Files the agent reported changing in complete_request. */
+  files_changed?: string[];
+  /** Starts at 1 and increases on every change; PATCH may pass expected_revision. */
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FileDiffResponse {
+  path: string;
+  base_commit: string | null;
+  has_changes: boolean;
+  truncated: boolean;
+  diff: string;
+  stats: { additions: number; deletions: number };
 }
 
 export interface FileReadResponse {

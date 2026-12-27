@@ -6,6 +6,7 @@ import path from 'node:path';
 import { ProjectFiles } from './files.js';
 import { computeFreshness, type FreshnessResult } from './freshness.js';
 import { Mutex } from './mutex.js';
+import { RequestStore, SNAPSHOT_REQUEST_LIMIT } from './requests.js';
 import { scanColdStart } from './scanner.js';
 import { createSeedBoards } from './seed.js';
 import { BoardStore, REPO_ROOT, StoreError, type MutationResult } from './store.js';
@@ -55,6 +56,8 @@ export interface ProjectContext {
   publishedRev: number;
   /** Serializes freshness computation and publication for this project. */
   derive: Mutex;
+  /** AI request queue of this project (read-only for the demo). */
+  requests: RequestStore;
 }
 
 /** Board state that was published together with a freshness result. */
@@ -93,6 +96,8 @@ export interface ManagerEvents {
   onActivity: (ctx: ProjectContext, activity: LiveActivity) => void;
   /** A write was committed and its freshness derived; payload reflects the latest revision. */
   onBoardUpdated: (event: string, ctx: ProjectContext, update: BoardUpdate) => void;
+  /** The request queue of a project changed. */
+  onRequestsUpdated?: (ctx: ProjectContext) => void;
 }
 
 export interface ManagerOptions {
@@ -200,7 +205,9 @@ export class ProjectManager {
 
   async stop(): Promise<void> {
     if (this.freshnessTimer) clearTimeout(this.freshnessTimer);
-    await Promise.allSettled([...this.contexts.values()].map((c) => Promise.all([c.watcher?.stop(), c.store.flush()])));
+    await Promise.allSettled(
+      [...this.contexts.values()].map((c) => Promise.all([c.watcher?.stop(), c.store.flush(), c.requests.flush()])),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -317,7 +324,8 @@ export class ProjectManager {
         { memoryBoards: createSeedBoards(new Date().toISOString()) },
       );
       await store.init();
-      const ctx: ProjectContext = { id, name: DEMO_NAME, dir: null, isDemo: true, store, files: null, watcher: null, coldStart: null, freshness: emptyFreshness(), freshRev: 0, publishedRev: 0, derive: new Mutex() };
+      const ctx: ProjectContext = { id, name: DEMO_NAME, dir: null, isDemo: true, store, files: null, watcher: null, coldStart: null, freshness: emptyFreshness(), freshRev: 0, publishedRev: 0, derive: new Mutex(), requests: new RequestStore(null, DEMO_ID) };
+      await ctx.requests.init();
       ctx.freshness = await computeFreshness(store.boardsView(), null, null);
       ctx.freshRev = store.revision;
       return ctx;
@@ -327,7 +335,8 @@ export class ProjectManager {
     if (!this.isOnline(entry)) throw new ProjectError(404, `Project directory is offline: ${entry.project_dir}`);
     const name = path.basename(entry.project_dir);
     const dataFile = this.dataFileFor(entry);
-    if (this.usesStateRoot(entry, dataFile)) await this.writeStateMeta(entry);
+    // The state dir always holds requests.json, so its owner is recorded for every real project.
+    await this.writeStateMeta(entry);
     const store = new BoardStore({ dataFile, projectDir: entry.project_dir, projectName: name });
     await store.init();
     const files = new ProjectFiles(entry.project_dir);
@@ -344,7 +353,9 @@ export class ProjectManager {
       freshRev: -1,
       publishedRev: 0,
       derive: new Mutex(),
+      requests: new RequestStore(path.join(this.stateDir(id), 'requests.json'), id),
     };
+    await ctx.requests.init();
     const [coldStart] = await Promise.all([scanColdStart(entry.project_dir).catch(() => null), this.refresh(ctx, true)]);
     ctx.coldStart = coldStart;
     return ctx;
@@ -429,6 +440,46 @@ export class ProjectManager {
     return ctx;
   }
 
+  /**
+   * Context for an explicit project_id, independent of which project the page shows (MCP
+   * calls carry it across a claim -> edit -> complete chain). Omitted means the active
+   * project, for older clients. A registered project that was never opened gets its own
+   * context (store, requests, freshness) without a watcher; concurrent callers share one.
+   */
+  async contextFor(projectId?: string | null): Promise<ProjectContext> {
+    const id = projectId?.trim();
+    if (!id) return this.activeCtx;
+    if (id === this.activeCtx.id) return this.activeCtx;
+    const existing = this.contexts.get(id);
+    if (existing) return existing;
+    if (id !== DEMO_ID && !this.registry.has(id)) {
+      throw new ProjectError(404, `Unknown project_id: ${id}. Call get_cold_start_context to see the active project.`);
+    }
+    let pending = this.opening.get(id);
+    if (!pending) {
+      pending = this.buildContext(id)
+        .then((ctx) => {
+          // A concurrent activate() may have registered its own context first; keep that one.
+          const winner = this.contexts.get(id) ?? ctx;
+          if (winner === ctx) {
+            this.contexts.set(id, ctx);
+            this.summaries.delete(id);
+          }
+          return winner;
+        })
+        .finally(() => this.opening.delete(id));
+      this.opening.set(id, pending);
+    }
+    return pending;
+  }
+
+  /** contextFor, refusing the read-only demo. */
+  async writableContextFor(projectId?: string | null): Promise<ProjectContext> {
+    return this.writableContext(await this.contextFor(projectId));
+  }
+
+  private readonly opening = new Map<string, Promise<ProjectContext>>();
+
   /** 409 when a caller-supplied project_id no longer names the pinned context. */
   assertProject(ctx: ProjectContext, projectId: string | null | undefined): void {
     if (projectId !== null && projectId !== undefined && projectId !== ctx.id) {
@@ -479,6 +530,8 @@ export class ProjectManager {
    * write queue per file); its boards are re-read from disk so the switch reflects the file.
    */
   private async openContext(id: string): Promise<ProjectContext> {
+    // An MCP call may be opening this project right now; reuse it (one store per project).
+    if (this.opening.has(id)) await this.opening.get(id)!.catch(() => undefined);
     const existing = this.contexts.get(id);
     if (!existing) return this.buildContext(id);
     if (existing.isDemo || !existing.dir) return existing;
@@ -582,6 +635,33 @@ export class ProjectManager {
       node_freshness: ctx.freshness.node_freshness,
       cold_start: ctx.coldStart,
       live_activity: ctx.watcher?.current() ?? null,
+      requests: ctx.requests.list(SNAPSHOT_REQUEST_LIMIT),
+      mcp_connected: this.mcpClients.size > 0 || this.mcpSeen,
+      mcp_clients: [...this.mcpClients].sort(),
     };
+  }
+
+  // ---------------------------------------------------------------------------
+  // MCP presence (docs/CONTRACT.md §3.3)
+  // ---------------------------------------------------------------------------
+
+  private readonly mcpClients = new Set<string>();
+  private mcpSeen = false;
+
+  /**
+   * Records an MCP client that initialized a session. Returns true when this changed
+   * what clients see, so the caller can push a fresh snapshot.
+   */
+  noteMcpClient(name: string | undefined): boolean {
+    const clean = name?.trim().slice(0, 80);
+    const before = this.mcpSeen && (!clean || this.mcpClients.has(clean));
+    this.mcpSeen = true;
+    if (clean) this.mcpClients.add(clean);
+    return !before;
+  }
+
+  /** Called after a change to ctx.requests; broadcasts only for the active project. */
+  requestsChanged(ctx: ProjectContext): void {
+    if (ctx === this.activeCtx) this.events.onRequestsUpdated?.(ctx);
   }
 }
