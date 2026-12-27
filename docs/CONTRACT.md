@@ -189,3 +189,62 @@ Instead of V0.6's raw regex table (`扫描发现 GET /healthz`), a brand-new pro
      - Gives **1 single sentence** to paste/say to AI: **`用 Glasspipe 画出这个项目的整体框架和核心流程`** (1-click copy; plus `"没配 MCP？复制单次整仓建图提示词"` collapsible fallback — **NEVER** making the user copy 33 endpoints one by one!).
   2. **构思新项目 / 新功能 · 先和 AI 梳理框架蓝图**:
      - Gives **1 single sentence** to say to AI: **`我想在 Glasspipe 先梳理一下我们要做的 [功能/系统] 框架和分支流程，先画蓝图暂不写代码`** (powered by `design_blueprint` prompt & `planned: true` nodes!).
+
+---
+
+## 5. V1.1 Addendum — Two Dimensions (`用户全流程` + `系统架构`), State-Machine Semantics & White-Box Glass Trace
+
+Every project is understood along **two complementary dimensions**:
+1. **`用户全流程` (`dimension: 'journey'`, default landing view when present)**: Starting from human instinct (`打开首页` / `在飞书发消息`), unfolds Level-1 visible entry actions/triggers → Level-2 pages/modals/cards → Level-3 concrete success & failure outcomes, turning the black box into transparent glass.
+2. **`系统架构` (`dimension: 'architecture'`, 1-click switch)**: Shows how frontend, backend gateway, core services, database, object storage, external APIs, and cloud deployment connect together.
+
+### 5.1 Backward-Compatible Schema Additions (`server/src/types.ts` & `web/src/pipeline.ts`)
+```ts
+export type BoardDimension = 'journey' | 'architecture';
+export const BOARD_DIMENSIONS = ['journey', 'architecture'] as const;
+
+export type StateEffect = 'navigate' | 'return' | 'inline' | 'silent';
+export const STATE_EFFECTS = ['navigate', 'return', 'inline', 'silent'] as const;
+
+export interface TraceStep {
+  /** Stage tag, e.g. "前端界面" | "飞书入口" | "接口路由" | "意图判断" | "核心服务" | "数据存储" | "外部服务" | "用户看到". */
+  stage: string;
+  /** Concise human-readable description of what happens at this step. */
+  title: string;
+  /** Optional extra detail (HTTP route, card type, condition, DB table, etc.). */
+  detail?: string;
+  /** Optional reference to one of `node.anchors[].id` so clicking opens CodePreview at that exact code line. */
+  anchor_id?: string;
+}
+```
+- `PipelineBoard` adds optional `dimension?: BoardDimension`.
+  - Root convention: `board_id: "journey"` (`dimension: "journey"`, `view_mode: "tree"`) for **用户全流程**; `board_id: "live"` (`dimension: "architecture"`, `view_mode: "architecture"`) for **系统架构**.
+  - Legacy boards without `dimension` continue to work: `board_id === 'journey'` infers `'journey'`, otherwise `'architecture'` for root architecture boards.
+- `PipelineNode` adds optional:
+  - `state_effect?: StateEffect` (`'return'` = global state-machine return like Logo → Home; `'inline'` = in-place UI toggle like dark/light theme; `'silent'` = quiet ignore/no-op; `'navigate'` = normal step).
+  - `return_target?: string` (e.g. `"首页"`, `"待命"`, used when `state_effect === 'return'`).
+  - `trace?: TraceStep[]` (ordered behind-the-scenes white-box steps for the right drawer).
+
+### 5.2 Server / MCP / Search / Seed Contract (`server/`)
+1. `sync_pipeline` and `upsert_nodes` accept and persist `dimension` on boards and `state_effect`, `return_target`, `trace` on nodes (strict Zod validation, preserving existing values on partial `upsert_nodes` updates when omitted).
+2. `server/src/search.ts` also indexes `node.trace[].title` and `node.trace[].detail` (returning snippet matches pointing to the node so `⌘K` finds behind-the-scenes steps too).
+3. `map_project` & `design_blueprint` MCP prompts + `skills/glasspipe/SKILL.md` + `README.md` guide Agents to draw **both** dimensions (`journey` root tree + key Level-2/3 child trees with `state_effect` and `trace`, AND `live` system architecture board).
+4. `server/src/seed.ts` (built-in read-only `demo` project) includes BOTH `journey` (`dimension: 'journey'`, `view_mode: 'tree'`) and `live` (`dimension: 'architecture'`, `view_mode: 'architecture'`), showcasing `state_effect` (`return`, `inline`, `silent`) and `trace` steps.
+
+### 5.3 Web Dual-Dimension & White-Box UI Contract (`web/`)
+1. **Top Dimension Switcher (`用户全流程` | `系统架构`)**:
+   - Rendered cleanly at the top of `<main>` whenever the project has at least 1 board (also updates breadcrumbs root label to `用户全流程` or `系统架构`).
+   - When a project has a `journey` root board, **`用户全流程` is the default active dimension** on project load; switching to **`系统架构`** opens `live` (the architecture root).
+   - If the user clicks the other dimension when it hasn't been drawn yet, displays a clean 1-card empty prompt with the exact 1-sentence instruction to copy/tell AI (no broken empty page).
+2. **Journey Tree Readability & State-Machine Badges (`MapView.tsx` / `model.ts` / `App.tsx`)**:
+   - On a `journey` root board, headline reads **`<Project> 怎么用？从入口到结果的全部流程`** (drilled child trees keep **`<动作>后，会发生什么？`**).
+   - Level-1 cards on `journey` trees display a concise 1-line subtitle (from `spec.responsibility` / `outcome` / `trigger`) so every button/command is self-explanatory.
+   - State-machine visual badges on cards:
+     - `state_effect === 'return'`: `↺ 回到<return_target || '首页'>` pill + return icon.
+     - `state_effect === 'inline'`: `⟳ 原地生效` pill + toggle/refresh icon.
+     - `state_effect === 'silent'`: muted dashed card style (`静默忽略`).
+3. **White-Box Glass Trace Timeline (`NodeInspector.tsx`)**:
+   - When `node.trace?.length` is present, renders a vertical numbered **「黑盒透视 · 幕后经过这几步」** section inside the Right Drawer.
+   - Each step displays its `stage` badge, `title`, optional `detail`, and — if `anchor_id` matches one of `node.anchors` — a clickable code chip (`file:line`) that opens/focuses `CodePreview` directly on that step's exact anchor!
+   - Nodes without `trace` keep the clean V1.0 drawer layout unchanged.
+
