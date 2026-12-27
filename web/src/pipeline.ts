@@ -293,7 +293,40 @@ export interface RunSpan {
   ended_at?: string | null
 }
 
+export type MacroPhaseKind = 'explore' | 'implement' | 'verify' | 'review' | 'execute' | 'other'
+export const MACRO_PHASE_KINDS = ['explore', 'implement', 'verify', 'review', 'execute', 'other'] as const
+
+export type ModuleActivity = 'reading' | 'editing' | 'testing' | 'running' | 'retry' | 'error' | 'ok'
+
+export interface TouchedModule {
+  board_id: string
+  node_id: string
+  /** Human-readable module label (short_title || title). */
+  title: string
+  dimension: BoardDimension
+  activity: ModuleActivity
+  span_count: number
+}
+
+export interface MacroPhase {
+  id: string // "PH-01"
+  seq: number // 1-based macro phase order
+  kind: MacroPhaseKind
+  /** Clean human macro phase title — NEVER raw shell commands (e.g. "调研核心模块", "改造业务实现", "构建与测试验证"). */
+  title: string
+  /** 1-sentence human macro summary naming affected business modules. */
+  summary: string
+  status: SpanStatus
+  modules: TouchedModule[]
+  span_ids: string[]
+  duration_ms?: number | null
+  cost_label?: string | null
+}
+
 export interface HarnessRun {
+  macro_summary?: string
+  phases?: MacroPhase[]
+  touched_modules?: TouchedModule[]
   id: string
   project_id: string
   source: 'api' | 'mcp' | 'session'

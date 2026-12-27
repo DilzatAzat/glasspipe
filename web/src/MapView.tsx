@@ -144,21 +144,11 @@ export function MapView({
           ? subtitle(n)
           : decision
             ? `${count} 种结果`
-            : n === t.entry && n.title.includes('输入链接')
-              ? '输入仓库链接'
-              : ''
-    const entryTitle =
-      !n.short_title && n === t.entry && n.title.includes('输入链接') && board.title.includes('GitHub')
-        ? 'GitHub 导入'
-        : text
+            : ''
     const action = child ? () => enter(n) : count && !list ? () => toggle(n) : () => details(n)
     const kind = guard ? 'guard' : n.kind || 'module'
     const runState = runOverlay?.get(n.id)
-    const runTitle = runState
-      ? runState.spans
-          .map((sp) => `#${sp.seq} [${SPAN_STATUS_LABELS[sp.status]}] ${sp.title}`)
-          .join('\n')
-      : undefined
+    const runTitle = runState && `本次工作 · ${SPAN_STATUS_LABELS[runState.status]}`
     return (
       <>
         <button
@@ -181,14 +171,14 @@ export function MapView({
           <span className="card-text">
             {effect ? (
               <span className="effect-heading">
-                <strong>{entryTitle}</strong>
+                <strong>{text}</strong>
                 <span className="effect-badges">
                   <span className="effect-label">{effect}</span>
                   {codeBadge}
                 </span>
               </span>
             ) : (
-              <strong>{entryTitle}</strong>
+              <strong>{text}</strong>
             )}
             {description && description !== text && <small>{description}</small>}
           </span>
