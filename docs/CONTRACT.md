@@ -350,6 +350,8 @@ export interface TouchedModule {
   dimension: BoardDimension;
   activity: ModuleActivity;
   span_count: number;
+  /** True when matched by nearest directory fallback because no anchor covers the file yet; omitted for exact hits. */
+  inferred?: boolean;
 }
 
 export interface MacroPhase {
@@ -358,24 +360,27 @@ export interface MacroPhase {
   kind: MacroPhaseKind;
   /** Clean human macro phase title — NEVER raw shell commands (e.g. "调研核心模块", "改造业务实现", "构建与测试验证"). */
   title: string;
-  /** 1-sentence human macro summary naming affected business modules. */
+  /** Concise action + count summary (≤ 16 code points, no repeated module names). */
   summary: string;
   status: SpanStatus;
   modules: TouchedModule[];
   span_ids: string[];
   duration_ms?: number | null;
   cost_label?: string | null;
+  /** Full human-readable sentence (modules named, directory inference / unmapped file counts) for accessible detail & tooltip. */
+  detail?: string;
 }
 ```
-- `HarnessRun` adds optional computed fields:
-  - `macro_summary?: string` — 1-line human summary of what the run is doing macroscopically (e.g. `"正在调研「HTTP / WS」「项目管理」等 2 个模块"`).
-  - `phases?: MacroPhase[]` — 1–5 clean macro phases for local `session` runs (grouping consecutive explore/implement/verify actions into human phases, stripping `<gitref>:` prefixes in `sessions.ts` so `git show rev:path` maps accurately to project modules, and sanitizing raw shell strings out of primary titles) and 1–6 macro phases for `api`/`mcp` runs (grouping consecutive spans by `stage`).
+- `HarnessRun` adds optional computed fields (V1.2.2 evidence-based):
+  - `macro_summary?: string` — 1-line evidence-based conclusion (≤ 40 code points, never concatenates `→` phase chains, never claims pass without matching check evidence). Used directly as the primary headline in `工作白盒`.
+  - `phases?: MacroPhase[]` — 1–5 clean macro phases for local `session` runs (full-command lexical classification via `shell.ts` before display redaction/truncation, stable session span IDs `SS-<sha1>`, per-file directory fallback with `inferred`) and 1–6 macro phases for `api`/`mcp` runs (merging adjacent same-kind stages when > 6).
   - `touched_modules?: TouchedModule[]` — deduplicated run-level list of business modules touched and their dominant activity.
+- `check_drift` and `get_cold_start_context` add optional `unmapped_hot_files` (recently touched repo files with no map anchor coverage, sorted by touch count) so `map_project` prioritizes filling map gaps.
 - **Web UX Rules**:
   1. Top 3rd tab label is **`工作白盒`**.
-  2. Primary canvas of `HarnessView` is a **Horizontal Macro Phase Pipeline** (`① 调研现状 → ② 改造模块 → ③ 构建与测试`) + **「涉及模块 · 可直接干涉」** action cards (`干涉此模块 →` jumps to the module on the map, opens `NodeInspector`, and auto-focuses the `想改哪里？` intervention input!).
-  3. Raw underlying `RunSpan[]` (tool calls / CLI commands / payloads) are **collapsed by default** inside an accordion (`▸ 查看底层执行明细（N 条）`) so primary UI stays 100% macro and noise-free.
-  4. On `用户全流程` / `系统架构` maps, when any active/recent run touches modules, display a slim **Macro Live Bar** showing who is currently working on which Chinese module names, with 1-click module jump & intervention.
+  2. Primary canvas of `HarnessView` is a **Horizontal Macro Phase Pipeline** (`① 调研现状 → ② 改造模块 → ③ 构建与测试`) with conclusion-first H1 (`macro_summary`), accessible `阶段详情` (`phase.detail`), and compact **「涉及模块」** action rows (`干涉此模块` / `请 AI 修复` / `提后续要求` by run status; read-only Demo shows `看位置` only).
+  3. Raw underlying `RunSpan[]` (tool calls / CLI commands / payloads) are **collapsed by default** inside an accordion (`▸ 查看 N 条执行明细`) so primary UI stays 100% macro and noise-free.
+  4. On `用户全流程` / `系统架构` maps, a single mutually-exclusive `WorkspaceBar` context slot (`显式回放 > 有效模块运行 > 90s 内完成 > 近期编辑 > 空`) replaces duplicated status banners, keeps canvas height invariant, and cleanly separates **AI 待办 / 待确认** in the top bar.
 
 
 
