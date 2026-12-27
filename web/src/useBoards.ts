@@ -24,7 +24,9 @@ interface View {
 const initial: View = { connection: 'reconnecting' }
 const restartNotice = '项目服务已重启，正在同步。未自动重发写入操作，请先核对结果。'
 const cancelled = () => new DOMException('项目已重新加载', 'AbortError')
-const routeCodes = ['PROJECT_OFFLINE', 'PROJECT_UNKNOWN', 'DAEMON_DRAINING', 'INVALID_SELECTOR']
+const serviceCodes = ['DAEMON_DRAINING', 'ACCESS_DENIED']
+const projectCodes = ['PROJECT_OFFLINE', 'PROJECT_UNKNOWN', ...serviceCodes]
+const routeCodes = ['INVALID_SELECTOR', ...projectCodes]
 
 // The registry can change without a broadcast to this project. Read it only
 // while a selector is visible and keep the snapshot list as a fallback.
@@ -266,7 +268,7 @@ function createSession(projectId: string | null, transport: Transport, render: (
         } else if (error.status === 409 && error.code === 'REQUEST_REVISION_CONFLICT') {
           error.message = '待办已更新，请查看最新状态后再操作。'
           void hydrate()
-        } else if (['PROJECT_OFFLINE', 'PROJECT_UNKNOWN', 'DAEMON_DRAINING'].includes(error.code))
+        } else if (projectCodes.includes(error.code))
           showRouteError(error)
       }
       throw error
@@ -289,7 +291,7 @@ function createSession(projectId: string | null, transport: Transport, render: (
       })
     } catch (error) {
       if (!current(token, id) || epoch !== streamEpoch || request !== resolving) throw cancelled()
-      if (error instanceof ApiError && error.code === 'DAEMON_DRAINING') showRouteError(error)
+      if (error instanceof ApiError && serviceCodes.includes(error.code)) showRouteError(error)
       throw error
     }
     if (!current(token, id) || epoch !== streamEpoch || request !== resolving) throw cancelled()

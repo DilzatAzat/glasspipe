@@ -445,6 +445,7 @@ function ProjectPicker({
 }
 
 const routeMessages: Record<string, string> = {
+  ACCESS_DENIED: '当前访问来源未获许可，请通过 glasspipe 打开的本机地址访问。',
   PROJECT_UNKNOWN: '找不到这个项目。请核对链接，或在项目目录运行 glasspipe 后重试。',
   PROJECT_OFFLINE: '项目目录离线。请恢复目录后重试，或选择其他项目。',
   DAEMON_DRAINING: '项目服务正在重启，请稍后重试。未自动重发写入操作。',

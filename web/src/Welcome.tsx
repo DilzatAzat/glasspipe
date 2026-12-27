@@ -7,7 +7,7 @@ export function Welcome({ snapshot: s }: { snapshot: SnapshotPayload }) {
   const scan = s.cold_start
   const api = window.location.origin
   const query = `?project_id=${encodeURIComponent(s.project_id)}`
-  const mcp = `${api}/mcp${query}`
+  const mcp = `${api}/mcp`
   const scope = projectPrompt(s)
   const draw = '用 Glasspipe 画出这个项目的用户全流程和系统架构，从每个入口标到结果，说明幕后经过哪些步骤'
   const plan = '我想在 Glasspipe 先梳理一下我们要做的 [系统/功能] 框架和分支流程，先画蓝图暂不写代码'
@@ -37,15 +37,16 @@ export function Welcome({ snapshot: s }: { snapshot: SnapshotPayload }) {
             <details>
               <summary>MCP 未连接 · 复制客户端配置</summary>
               <p>
-                推荐运行 <code>glasspipe setup</code> 配置客户端。手动接入 stdio 时使用{' '}
-                <code>glasspipe mcp</code>。
+                推荐先运行 <code>glasspipe setup</code>，为已安装的 Codex、Claude Code、Cursor 和
+                Antigravity 一键配置 stdio MCP。手动配置时使用 <code>glasspipe mcp</code>。
               </p>
-              <code>{mcp}</code>
+              <CopyButton label="复制 setup 命令" text="glasspipe setup" />
+              <p>仅支持 HTTP 时，使用共享地址 <code>{mcp}</code>，调用工具时再指定项目。</p>
               <div className="row wrap">
                 {Object.entries({
-                  Claude: `claude mcp add --transport http glasspipe "${mcp}"`,
-                  Codex: `codex mcp add glasspipe --url "${mcp}"`,
-                  Cursor: JSON.stringify({ mcpServers: { glasspipe: { url: mcp } } }, null, 2),
+                  Claude: `claude mcp add --transport http glasspipe-http "${mcp}"`,
+                  Codex: `codex mcp add glasspipe-http --url "${mcp}"`,
+                  Cursor: JSON.stringify({ mcpServers: { 'glasspipe-http': { url: mcp } } }, null, 2),
                 }).map(([label, text]) => (
                   <CopyButton key={label} label={label} text={text} />
                 ))}
