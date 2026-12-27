@@ -43,6 +43,7 @@ interface Selection {
 interface Replay {
   runId: string
   frames: Frame[]
+  locations: Map<string, MapMemory>
 }
 function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; actions: BoardActions }) {
   const runs = useMemo(() => sortRuns(s.runs).map((r) => macroRun(r, s.boards)), [s.runs, s.boards])
@@ -55,7 +56,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     graph.journeyRoot || !graph.archRoot ? 'journey' : 'architecture',
   )
   const [work] = useState<WorkMemory>(() => ({ phases: new Map(), positions: new Map() }))
-  const [locations] = useState(() => new Map<string, MapMemory>())
+  const [mapLocations] = useState(() => new Map<string, MapMemory>())
   const [drafts] = useState(() => new Map<string, string>())
   const [menu, setMenu] = useState(''),
     [list, toggle] = useState(false),
@@ -86,6 +87,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     [frame?.open, t, board, graph.journeyRoot],
   )
   const locationKey = JSON.stringify([dimension, replay?.runId, frame?.board, list])
+  const locations = replay?.locations ?? mapLocations
   if (!locations.has(locationKey)) locations.set(locationKey, {})
   const memory = locations.get(locationKey)!
   const runOverlay = useMemo(
@@ -197,7 +199,11 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     const module = run.touched_modules.find((m) => m.board_id === id && (!nodeId || m.node_id === nodeId))
     const { path } = route(b, ids, module?.dimension === 'journey' ? graph.journeyRoot : graph.archRoot)
     work.runId = run.id
-    setReplay({ runId: run.id, frames: path })
+    setReplay({
+      runId: run.id,
+      frames: path,
+      locations: replay?.runId === run.id ? replay.locations : new Map(),
+    })
     inspect({ node: nodeId, intervene: intervene && !s.is_demo, phase })
   }
   function timeline(id: string) {

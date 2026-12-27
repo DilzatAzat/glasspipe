@@ -9,7 +9,7 @@ export function PhaseTrack({
   phase: MacroPhase
   choose: (p: MacroPhase) => void
 }) {
-  const summary = phase.summary
+  const { summary, detail } = phase
   const unique =
     summary && !summary.includes(phase.title) && !phase.modules.some((m) => summary.includes(m.title))
   return (
@@ -32,6 +32,12 @@ export function PhaseTrack({
       </div>
       <div className="phase-note">
         {unique && <p>{summary}</p>}
+        {detail && detail !== summary && detail !== phase.title && (
+          <details key={phase.id}>
+            <summary>阶段详情</summary>
+            <p>{detail}</p>
+          </details>
+        )}
         <small>{[formatDuration(phase.duration_ms), phase.cost_label].filter(Boolean).join(' · ')}</small>
       </div>
     </>

@@ -86,6 +86,8 @@ export function WorkSummary({
   highlight: Highlight
 }) {
   const { result, notes } = presentRun(run)
+  // Older snapshots repeat the phase track instead of reporting an outcome.
+  const headline = run.macro_summary && !run.macro_summary.includes('→') ? run.macro_summary : result
   const modules = run.touched_modules.filter((m) => linked(snapshot.boards, m))
   const boards = [...new Set(modules.map((m) => m.board_id))]
   const [target, setTarget] = useState('')
@@ -103,14 +105,8 @@ export function WorkSummary({
         </div>
         <h1>
           {run.status === 'running' && actions.connection !== 'connected' ? '断开前：' : ''}
-          {result}
+          {headline}
         </h1>
-        {run.macro_summary && run.macro_summary !== result && (
-          <details>
-            <summary>工作说明</summary>
-            <p>{run.macro_summary}</p>
-          </details>
-        )}
       </div>
       {current && (
         <div className="map-picker">

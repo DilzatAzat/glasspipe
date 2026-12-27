@@ -212,11 +212,13 @@ export function focusPhase(phases: MacroPhase[]) {
 // Legacy session titles and tool summaries are diagnostic data, not phase copy.
 function prose(value?: string | null) {
   const text = value?.trim() || ''
+  // Server prose quotes module and stage names, which can include shell vocabulary.
+  const outsideNames = text.replace(/「[^」]*」/g, '「」')
   return /[\r\n`|{}]|&&|(?:^|\s)(?:\$(?!\d)|[>#])|(?:^|[^\w])(?:exec_command|write_stdin|apply_patch|git|sed|rg|grep|cat|ls|cd|find|curl|bash|sh|zsh|npm|pnpm|yarn|npx|node|python3?|awk|head|tail|pwd|echo|make|cargo|go test|tsc)\b(?=\s|$|:|\()|\/(?:Users|tmp|home|var)\//i.test(
-    text,
+    outsideNames,
   )
     ? ''
-    : text
+    : text.replace(/\s+/g, ' ')
 }
 function classify(text: string): MacroPhaseKind | undefined {
   if (/git (show|log|diff|status)\b|\b(sed|rg|cat|grep)\b/i.test(text)) return 'explore'

@@ -114,9 +114,10 @@ function Context({ context, graph, boardId, highlight, timeline, exit, go, menu,
   const moduleButton = (m: (typeof modules)[number]) => (
     <Button
       key={moduleKey(m)}
-      title={m.title}
+      title={m.inferred ? `${m.title}（目录推测）` : m.title}
       onClick={() => highlight(run, m.board_id, m.node_id, !is_demo, phase)}
     >
+      {m.inferred && <small>推测 · </small>}
       {m.title}
     </Button>
   )

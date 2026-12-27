@@ -73,9 +73,6 @@
 .overview-main {
   min-width: 0;
 }
-.overview-main details {
-  font-size: 14px;
-}
 .map-picker {
   display: grid;
   gap: 5px;
@@ -134,10 +131,20 @@
 }
 .phase-note {
   margin: 14px 0;
-  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
   font-size: 14px;
 }
+.phase-note details {
+  flex: 1 1 12em;
+}
+.phase-note summary {
+  width: fit-content;
+  color: var(--blue);
+  padding-block: 4px;
+}
 .phase-note small {
+  margin-left: auto;
   white-space: nowrap;
 }
 .work-module {
