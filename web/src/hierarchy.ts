@@ -16,16 +16,19 @@ export function latestEdit(events?: LiveAgentEvent[]) {
     (e) => e.is_live && ['edit', 'write'].includes(e.action) && Date.now() - Date.parse(e.timestamp) < 90000,
   )
 }
-export function requestHit(request: AiRequest, node: PipelineNode): SearchHit | undefined {
-  if (request.error_case_index == null) return { kind: 'node', matched_field: 'request', snippet: request.id }
-  const message = request.target_message || node.error_cases?.[request.error_case_index]?.message
-  if (message)
-    return {
-      kind: 'error_case',
-      matched_field: 'error_case',
-      snippet: message,
-      anchor: { path: request.anchors?.[0]?.path || '', text: message },
-    }
+export function requestHit(request: AiRequest, node: PipelineNode): SearchHit {
+  const index = request.error_case_index
+  const message = request.target_message || (index != null && node.error_cases?.[index]?.message)
+  // Never fuzzy-match a removed message to a sibling when opening a review.
+  if (!message || node.error_cases?.filter((c) => c.message === message).length !== 1)
+    return { kind: 'node', matched_field: 'request', snippet: request.id, request_id: request.id }
+  return {
+    kind: 'error_case',
+    matched_field: 'error_case',
+    request_id: request.id,
+    snippet: message,
+    anchor: { path: request.anchors?.[0]?.path || '', text: message },
+  }
 }
 export function hierarchy(snapshot: SnapshotPayload) {
   const { boards, requests, live_activity } = snapshot

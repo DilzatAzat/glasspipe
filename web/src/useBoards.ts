@@ -18,14 +18,24 @@ export type BoardActions = ReturnType<typeof useBoards>
 
 export const switchedMessage = '项目已切换，请在最新项目中重新确认操作。'
 
-async function requestJSON<T>(path: string, init?: RequestInit, onConflict?: () => void): Promise<T> {
+async function requestJSON<T>(
+  path: string,
+  init?: RequestInit,
+  onConflict?: (switched: boolean) => void,
+): Promise<T> {
   const response = await fetch(api + path, { cache: 'no-store', ...init })
-  if (response.status === 409 && onConflict) {
-    onConflict()
-    throw new Error(switchedMessage)
-  }
   if (!response.ok) {
     const body = await response.json().catch(() => null)
+    if (response.status === 409 && onConflict) {
+      // Queue conflicts and a project switch share the same HTTP status.
+      const switched =
+        !path.startsWith('/api/requests') || !body?.error || body.error === 'Active project changed'
+      onConflict(switched)
+      if (switched) throw new Error(switchedMessage)
+      throw new Error(
+        init?.method === 'POST' ? '待办已满，请先处理未完成的要求。' : '待办已更新，请查看最新状态后再操作。',
+      )
+    }
     throw new Error(body?.error || `请求失败 (${response.status})`)
   }
   return response.json()
@@ -144,8 +154,8 @@ export function useBoards() {
       if (!projectId) throw new Error('尚未加载项目')
       const url = new URL(path, window.location.origin)
       url.searchParams.set('project_id', projectId)
-      return requestJSON<T>(url.pathname + url.search, init, () => {
-        setProjectChanged(true)
+      return requestJSON<T>(url.pathname + url.search, init, (switched) => {
+        if (switched) setProjectChanged(true)
         // Never replay a rejected mutation against the newly active project.
         conflictRefresh.current ??= reload.current().finally(() => {
           conflictRefresh.current = undefined
@@ -307,22 +317,29 @@ export function useBoards() {
     if (generation.current === token) await reload.current()
   }
 
-  async function saveRequest(body: Partial<AiRequest>, id?: string) {
+  async function saveRequest(body: Partial<AiRequest>, previous?: AiRequest) {
+    const id = previous?.id
     const path = id ? `/api/requests/${encodeURIComponent(id)}` : '/api/requests'
     const { requests, request } = await projectRequest<{ requests: AiRequest[]; request: AiRequest }>(path, {
       method: id ? 'PATCH' : 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, expected_revision: previous?.revision ?? undefined }),
     })
     // Do not roll back a claim/review pushed while this HTTP write was in flight.
     setSnapshot((prev) => {
       if (!prev || prev.project_id !== projectId) return prev
       if (prev.requests === snapshot?.requests) return { ...prev, requests }
       const current = prev.requests.find((r) => r.id === request.id)
-      if (current && Date.parse(current.updated_at) >= Date.parse(request.updated_at)) return prev
+      if (
+        current &&
+        (current.revision != null && request.revision != null
+          ? current.revision >= request.revision
+          : Date.parse(current.updated_at) >= Date.parse(request.updated_at))
+      )
+        return prev
       return {
         ...prev,
-        requests: [request, ...prev.requests.filter((r) => r.id !== request.id)].slice(0, 50),
+        requests: [request, ...prev.requests.filter((r) => r.id !== request.id)],
       }
     })
     return request

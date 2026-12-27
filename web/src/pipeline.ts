@@ -220,6 +220,7 @@ export interface ColdStartDiscovery {
 
 export interface SearchHit {
   kind: 'node' | 'error_case' | 'discovered_entry' | 'discovered_literal'
+  request_id?: string
   board_id?: string
   board_title?: string
   breadcrumb?: string[]
@@ -263,6 +264,9 @@ export interface AiRequest {
   state: AiRequestState
   claimed_by?: string | null
   result_summary?: string | null
+  base_commit?: string | null
+  files_changed?: string[]
+  revision?: number
   created_at: string
   updated_at: string
 }

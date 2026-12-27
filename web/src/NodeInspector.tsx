@@ -27,6 +27,28 @@ import { planned, title } from './model'
 import { CodePreview } from './CodePreview'
 
 type Read = BoardActions['projectRequest']
+function validCommit(value?: string | null) {
+  return value && /^[0-9a-f]{4,64}$/i.test(value) ? value : undefined
+}
+
+// Diff selection is independent of the source location used for a new instruction.
+function DiffFiles({ paths, base, read }: { paths: string[]; base?: string; read: Read }) {
+  const [selected, select] = useState('')
+  const path = paths.includes(selected) ? selected : paths[0]
+  return (
+    <>
+      {paths.length > 1 && (
+        <select aria-label="选择改动文件" value={path} onChange={(e) => select(e.target.value)}>
+          {paths.map((p) => (
+            <option key={p}>{p}</option>
+          ))}
+        </select>
+      )}
+      <Diff key={path} path={path} base={base} read={read} />
+    </>
+  )
+}
+
 function Diff({ path, base, read }: { path: string; base?: string | null; read: Read }) {
   const [diff, setDiff] = useState<FileDiffResponse>(),
     [error, fail] = useState('')
@@ -255,28 +277,39 @@ function Work({
   const all = s.requests.filter((r) => r.node_id === node.id && r.board_id === board.board_id)
   // Other error cases may have different owners and review outcomes. Never approve
   // a sibling's request while viewing a single error message.
-  const scoped = all.filter(
-    (r) =>
-      !single ||
-      r.error_case_index == null ||
-      (r.target_message
-        ? r.target_message === single.message || !cases.some((c) => c.message === r.target_message)
-        : r.error_case_index === index),
-  )
+  const scoped = all.filter((r) => {
+    if (index === null) return true
+    if (!r.target_message) return r.error_case_index == null || r.error_case_index === index
+    const matches = cases.filter((c) => c.message === r.target_message)
+    if (!matches.length) return false
+    return !single || (matches.length === 1 && r.target_message === single.message)
+  })
   const active = scoped
     .filter((r) => r.state !== 'done')
     .sort((a, b) => Number(b.state === 'review') - Number(a.state === 'review'))
   const items = active.length ? active : scoped.slice(0, 1)
   const event = latestEdit(activity?.live_events)
   const shared = file?.shared_nodes?.length || 0
-  const review = active.some((r) => r.state === 'review')
+  const [requestId, selectRequest] = useState(hit?.request_id)
+  const request =
+    active.find((r) => r.id === requestId) ?? active.find((r) => validCommit(r.base_commit)) ?? active[0]
+  const requestBase = validCommit(request?.base_commit)
+  const base = requestBase ?? validCommit(fresh?.baseline_commit) ?? validCommit(board.synced_at_commit)
+  const reported = request?.files_changed ?? []
+  const paths = [
+    ...new Set([
+      ...reported,
+      ...(file ? [file.path] : []),
+      ...files.map((a) => a.path),
+      ...(request?.anchors ?? []).map((a) => a.path),
+    ]),
+  ].filter((path) => path && !files.some((a) => a.path === path && a.kind === 'directory'))
   const changed =
-    review ||
+    active.some((r) => r.state === 'review' || validCommit(r.base_commit) || r.files_changed?.length) ||
     fresh?.state === 'stale' ||
     activity?.dirty_files?.length ||
     s.live_activity?.dirty_files?.includes(file?.path || '')
-  const commit = fresh?.baseline_commit || board.synced_at_commit
-  const base = commit && /^[0-9a-f]{4,64}$/i.test(commit) ? commit : undefined
+  const canDiff = !s.is_demo && !!changed && paths.length > 0
   const canSend = index !== undefined && !!text.trim() && !busy
   function update(value: string) {
     write(value)
@@ -333,22 +366,26 @@ function Work({
   }
   return (
     <>
-      {file && (
+      {(file || canDiff) && (
         <section className="source">
           <div className="file-row">
             <CodeXml size={17} />
-            <code title={file.path}>{location(file.path.split('/').pop()!, sourceLine(file))}</code>
-            <button aria-expanded={panel === 'code'} onClick={() => show(panel === 'code' ? '' : 'code')}>
-              看原文 <ChevronRight size={14} />
-            </button>
-            {!!changed && file.kind !== 'directory' && (
+            <code title={file?.path ?? paths[0]}>
+              {file ? location(file.path.split('/').pop()!, sourceLine(file)) : paths[0]}
+            </code>
+            {file && (
+              <button aria-expanded={panel === 'code'} onClick={() => show(panel === 'code' ? '' : 'code')}>
+                看原文 <ChevronRight size={14} />
+              </button>
+            )}
+            {canDiff && (
               <button aria-expanded={panel === 'diff'} onClick={() => show(panel === 'diff' ? '' : 'diff')}>
                 <FileDiff size={14} />
                 看改动 diff
               </button>
             )}
           </div>
-          {panel && files.length > 1 && (
+          {panel === 'code' && file && files.length > 1 && (
             <select
               aria-label="选择关联源码"
               value={
@@ -367,7 +404,7 @@ function Work({
               ))}
             </select>
           )}
-          {panel === 'code' && (
+          {panel === 'code' && file && (
             <CodePreview
               key={previewKey(file, line)}
               projectRequest={actions.projectRequest}
@@ -378,13 +415,28 @@ function Work({
               onEvidence={record}
             />
           )}
-          {panel === 'diff' && (
-            <Diff
-              key={`${file.path}:${base}:${s.head_commit}:${active.find((r) => r.state === 'review')?.updated_at}`}
-              path={file.path}
-              base={base}
-              read={actions.projectRequest}
-            />
+          {panel === 'diff' && canDiff && (
+            <>
+              {active.length > 1 && (
+                <select
+                  aria-label="选择对比待办"
+                  value={request.id}
+                  onChange={(e) => selectRequest(e.target.value)}
+                >
+                  {active.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.id} · {r.instruction}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <DiffFiles
+                key={`${request?.id}:${base}:${s.head_commit}:${request?.revision ?? request?.updated_at}`}
+                paths={paths}
+                base={base}
+                read={actions.projectRequest}
+              />
+            </>
           )}
           {fresh?.state === 'missing' && <small>源码可能已移动，请先确认文件和原文。</small>}
         </section>
@@ -394,7 +446,7 @@ function Work({
           <Activity size={20} />
           <div>
             {event.agent} 近期编辑了关联文件
-            <small>{shared > 1 ? `同文件关联 ${shared} 处，` : ''}未确认具体改动行</small>
+            <small>{shared >= 1 ? `另有 ${shared} 个节点共用此位置，` : ''}未确认具体改动行</small>
           </div>
         </div>
       )}
@@ -407,7 +459,7 @@ function Work({
               disabled={busy || s.is_demo}
               save={(state, instruction) =>
                 run(async () => {
-                  await actions.saveRequest({ state, instruction }, r.id)
+                  await actions.saveRequest({ state, instruction }, r)
                   return state === 'done' ? '已确认通过' : '已重新标记，等待 AI 领取'
                 })
               }

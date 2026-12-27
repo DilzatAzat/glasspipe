@@ -96,7 +96,10 @@ export function occurrences(a: Target, file?: FileReadResponse) {
     : (a.match_lines ?? [])
   const lines = [...new Set(matches)].sort((x, y) => x - y)
   const shared = a.shared_nodes?.length ?? 0
-  const warning = [lines.length > 1 && `文件内命中 ${lines.length} 处`, shared && `关联 ${shared} 个地图节点`]
+  const warning = [
+    lines.length > 1 && `文件内命中 ${lines.length} 处`,
+    shared >= 1 && `另有 ${shared} 个节点共用此位置`,
+  ]
     .filter(Boolean)
     .join(' · ')
   return { lines, warning }
