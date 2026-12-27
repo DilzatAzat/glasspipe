@@ -53,18 +53,19 @@ function localHits(graph: Hierarchy, q: string): SearchHit[] {
       }
       const hit = Object.entries(fields).find(([, v]) => includes(v))
       if (hit) {
-        const traceAnchor =
-          hit[0] === 'trace' && step?.anchor_id
-            ? anchors?.find((a) => a.anchor_id === step.anchor_id)
-            : undefined
-        const a =
-          traceAnchor ?? anchors?.find((a) => [a.path, a.symbol, a.text].some(includes)) ?? anchors?.[0]
+        const trace = hit[0] === 'trace'
+        const a = trace
+          ? anchors?.find((a) => step?.anchor_id && a.anchor_id === step.anchor_id)
+          : anchors?.find((a) => [a.path, a.symbol, a.text].some(includes)) ?? anchors?.[0]
+        const fallback = trace
+          ? n.anchors?.find((a) => step?.anchor_id && a.id === step.anchor_id)
+          : n.anchors?.[0]
         found.push({
           ...base,
           kind: 'node',
           matched_field: hit[0],
           snippet: hit[1]!,
-          anchor: a ? { ...a, line: a.focus_line } : n.anchors?.[0],
+          anchor: a ? { ...a, line: a.focus_line } : fallback,
         })
       }
     }

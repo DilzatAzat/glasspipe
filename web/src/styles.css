@@ -552,6 +552,17 @@ main {
   align-items: center;
   gap: 3px 9px;
 }
+.effect-badges {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  gap: 7px;
+}
+.effect-badges .code-badge {
+  color: var(--red);
+  font-weight: 600;
+  font-size: 13px;
+}
 .effect-label {
   display: inline-block;
   max-width: 100%;

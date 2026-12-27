@@ -230,7 +230,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
                     setStack([...frames.slice(0, -1), { ...frames.at(-1)!, open }])
                   }}
                 />
-                {!tree && <Guide {...{ graph, board, go }} />}
+                {(!tree || journeyHome) && <Guide {...{ graph, board, go }} />}
               </>
             )}
           </main>

@@ -120,6 +120,7 @@ export function MapView({ graph, board, selected, list, journey, open, setOpen, 
     const plan = planned(graph.snapshot, board, n)
     const errors = n.error_cases || []
     const badge = errors.length > 1 ? `${errors.length} 条` : errors[0]?.code
+    const codeBadge = badge && <small className="code-badge">{badge}</small>
     const decision = tree && count && n.kind === 'branch'
     const text = title(n)
     const effect = effectLabel(n)
@@ -155,14 +156,17 @@ export function MapView({ graph, board, selected, list, journey, open, setOpen, 
             {effect ? (
               <span className="effect-heading">
                 <strong>{entryTitle}</strong>
-                <span className="effect-label">{effect}</span>
+                <span className="effect-badges">
+                  <span className="effect-label">{effect}</span>
+                  {codeBadge}
+                </span>
               </span>
             ) : (
               <strong>{entryTitle}</strong>
             )}
             {description && description !== text && <small>{description}</small>}
           </span>
-          {badge && !effect && <small className="code-badge">{badge}</small>}
+          {!effect && codeBadge}
           {child ? (
             <span className="plus">+{directCount(child)}</span>
           ) : (
@@ -292,8 +296,7 @@ export function Guide({ graph, board, go }: { graph: Hierarchy; board: Board; go
   const report = graph.snapshot.requests.find(
     (r) => r.state === 'review' && graph.snapshot.boards[r.board_id]?.nodes.some((n) => n.id === r.node_id),
   )
-  const edit = graph.edits[0],
-    tour = graph.tour(board)
+  const edit = graph.edits[0]
   if (report || edit) {
     const b = report ? graph.snapshot.boards[report.board_id] : edit.board
     const n = report ? b.nodes.find((n) => n.id === report.node_id)! : edit.node
@@ -324,6 +327,8 @@ export function Guide({ graph, board, go }: { graph: Hierarchy; board: Board; go
       </div>
     )
   }
+  if (graph.isJourney(board)) return null
+  const tour = graph.tour(board)
   if (!tour) return null
   return (
     <div className="guide">
