@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Activity, ArrowLeft, Boxes, Map as MapIcon, Play, Route, X } from 'lucide-react'
+import { Activity, ArrowLeft, ArrowRight, Boxes, Map as MapIcon, Play, Route, X } from 'lucide-react'
 import { BoardHeader } from './BoardHeader'
 import { CodePreview, CopyButton } from './CodePreview'
 import { GlobalSearch } from './GlobalSearch'
@@ -12,13 +12,14 @@ import { title, topology } from './model'
 import {
   BOARD_DIMENSIONS,
   type BoardDimension,
-  type HarnessRun,
+  type TouchedModule,
+  type MacroPhase,
   type PipelineBoard,
   type PipelineNode,
   type SearchHit,
   type SnapshotPayload,
 } from './pipeline'
-import { boardRunOverlay, sortRuns } from './runs'
+import { boardRunOverlay, sortRuns, macroRun, linked, focusPhase, moduleKey, type WorkRun } from './runs'
 import { switchedMessage, useBoards, type BoardActions } from './useBoards'
 
 const dimensions = {
@@ -58,18 +59,80 @@ interface Selection {
   node?: string
   hit?: SearchHit
   serial: number
+  intervene?: boolean
+  phaseId?: string
 }
 type WorkspaceView = BoardDimension | 'runs'
 
+function LiveWork({
+  run,
+  phase,
+  modules,
+  open,
+  jump,
+}: {
+  run: WorkRun
+  phase?: MacroPhase
+  modules: TouchedModule[]
+  open: () => void
+  jump: (m: TouchedModule) => void
+}) {
+  const doing = {
+    explore: '正在调研',
+    implement: '正在改造',
+    verify: '正在验证',
+    review: '正在复核',
+    execute: '正在处理',
+    other: '正在处理',
+  }
+  let verb = run.status === 'error' ? '最近出错' : '最近处理过'
+  if (run.status === 'running') {
+    verb = '本次涉及'
+    if (phase) {
+      if (phase.status === 'running') verb = doing[phase.kind]
+      if (phase.status === 'error') verb = '遇到问题'
+      if (phase.status === 'retry') verb = '正在重试'
+    }
+  }
+  return (
+    <section className="live-work" aria-label="近期工作">
+      <span className={`run-dot ${run.status}`} />
+      <strong>
+        {run.harness} {verb}
+      </strong>
+      <div className="live-modules">
+        {modules.map((m) => (
+          <button key={moduleKey(m)} onClick={() => jump(m)}>
+            {m.title}
+          </button>
+        ))}
+      </div>
+      <button className="live-open" onClick={open}>
+        切到工作白盒 <ArrowRight size={15} />
+      </button>
+    </section>
+  )
+}
+
 function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; actions: BoardActions }) {
   const [tick, refresh] = useState(0)
-  const runs = useMemo(() => sortRuns(s.runs), [s.runs])
+  const runs = useMemo(() => sortRuns(s.runs).map((run) => macroRun(run, s.boards)), [s.runs, s.boards])
+  const liveRun = runs.find(
+    (r) =>
+      (r.status === 'running' || Date.now() - Date.parse(r.updated_at) < 90000) &&
+      r.touched_modules.some((m) => linked(s.boards, m)),
+  )
+  const livePhase = liveRun && focusPhase(liveRun.phases)
+  const activeModules = livePhase?.modules.filter((m) => linked(s.boards, m))
+  const liveModules = activeModules?.length
+    ? activeModules
+    : (liveRun?.touched_modules.filter((m) => linked(s.boards, m)) ?? [])
   const hasRunningRun = runs.some((r) => r.status === 'running')
   useEffect(() => {
-    if (!s.live_activity && !hasRunningRun) return
+    if (!s.live_activity && !hasRunningRun && !liveRun) return
     const timer = setInterval(() => refresh((t) => t + 1), 3000)
     return () => clearInterval(timer)
-  }, [s.live_activity, hasRunningRun])
+  }, [s.live_activity, hasRunningRun, liveRun])
   const graph = useMemo(() => hierarchy(s), [s, tick])
   const [drafts] = useState(() => new Map<string, string>())
   const [stack, setStack] = useState<Frame[]>([]),
@@ -80,6 +143,9 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
   const [selectedRunId, setSelectedRunId] = useState<string>()
   const [overlayRunId, setOverlayRunId] = useState<string>()
   const overlayRun = overlayRunId ? runs.find((r) => r.id === overlayRunId) : undefined
+  const overlayBoards = [
+    ...new Set(overlayRun?.touched_modules.filter((m) => linked(s.boards, m)).map((m) => m.board_id)),
+  ]
   const isRunsView = requested === 'runs'
   const current =
     stack.length && stack.every((f) => s.boards[f.board]) ? s.boards[stack.at(-1)!.board] : undefined
@@ -112,10 +178,10 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     setMenu('')
     close()
   }
-  function openToRun(b: PipelineBoard, run: HarnessRun, focusNodeId?: string) {
+  function openToRun(b: PipelineBoard, run: WorkRun, focusNodeId?: string) {
     const t = topology(b)
     const ids = new Set<string>(t.roots.map((n) => n.id))
-    for (const sp of run.spans) {
+    for (const sp of run.touched_modules) {
       if (sp.board_id === b.board_id && sp.node_id && t.nodes.has(sp.node_id)) {
         for (const id of t.path(sp.node_id).slice(0, -1)) ids.add(id)
       }
@@ -141,9 +207,10 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     )
     inspect(nodeId, hit, id)
   }
-  function highlightRun(run: HarnessRun, boardId: string, nodeId?: string) {
+  function highlightRun(run: WorkRun, boardId: string, nodeId?: string, intervene = false, phaseId?: string) {
     const b = s.boards[boardId]
-    if (!b) return
+    if (!b || (nodeId && !b.nodes.some((n) => n.id === nodeId))) return
+    toggle(false)
     setOverlayRunId(run.id)
     setSelectedRunId(run.id)
     setMenu('')
@@ -156,7 +223,13 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
         open: item === b ? openToRun(item, run, nodeId) : undefined,
       })),
     )
-    inspect(nodeId, undefined, boardId)
+    select((old) => ({
+      board: boardId,
+      node: nodeId,
+      serial: old.serial + 1,
+      intervene: intervene && !s.is_demo,
+      phaseId,
+    }))
   }
   function openRunTimeline(runId: string) {
     setSelectedRunId(runId)
@@ -233,7 +306,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
         })}
         <button aria-pressed={activeTab === 'runs'} onClick={() => switchTo('runs')}>
           <Activity size={16} />
-          运行白盒
+          工作白盒
           {hasRunningRun && <span className="run-dot running" aria-label="有运行中任务" />}
           {runs.length > 0 && <span className="tab-count">{runs.length}</span>}
         </button>
@@ -265,6 +338,7 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
           <main className="harness-main">
             {dimensionSwitcher}
             <HarnessView
+              runs={runs}
               snapshot={s}
               actions={actions}
               selectedRunId={selectedRunId}
@@ -280,6 +354,15 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
         ) : (
           <main className={`${tree ? 'tree' : 'system'} ${journey ? 'journey' : ''}`}>
             {dimensionSwitcher}
+            {!overlayRun && liveRun && (
+              <LiveWork
+                run={liveRun}
+                phase={activeModules?.length ? livePhase : undefined}
+                modules={liveModules}
+                open={() => openRunTimeline(liveRun.id)}
+                jump={(m) => highlightRun(liveRun, m.board_id, m.node_id, true, livePhase?.id)}
+              />
+            )}
             {overlayRun && (
               <div className="replay-bar" role="status">
                 <div className="replay-info">
@@ -288,29 +371,33 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
                   ) : (
                     <Play size={14} className="replay-play" aria-hidden="true" />
                   )}
-                  <span className="replay-label">运行回放：</span>
-                  <strong>{overlayRun.title}</strong>
-                  <span className="replay-meta">
-                    · {overlayRun.harness} · {overlayRun.spans.length} 步
-                    {board &&
-                      (runOverlay.size > 0
-                        ? ` · 当前图命中 ${runOverlay.size} 处`
-                        : ' · 当前图无命中节点')}
-                  </span>
+                  <span className="replay-label">工作回放</span>
+                  <strong>{overlayRun.harness}</strong>
+                  <span className="replay-meta">当前图涉及 {runOverlay.size} 个模块</span>
+                  {overlayBoards.length > 1 && (
+                    <select
+                      aria-label="查看其他受影响的画布"
+                      value={board?.board_id ?? ''}
+                      onChange={(e) => highlightRun(overlayRun, e.target.value)}
+                    >
+                      {!overlayBoards.includes(board?.board_id ?? '') && (
+                        <option value="" disabled>
+                          切换画布
+                        </option>
+                      )}
+                      {overlayBoards.map((id) => (
+                        <option key={id} value={id}>
+                          {s.boards[id].title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
                 <div className="replay-actions">
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => openRunTimeline(overlayRun.id)}
-                  >
-                    查看完整时间轴
+                  <button type="button" className="btn" onClick={() => openRunTimeline(overlayRun.id)}>
+                    回到工作白盒
                   </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setOverlayRunId(undefined)}
-                  >
+                  <button type="button" className="btn" onClick={() => setOverlayRunId(undefined)}>
                     退出回放
                   </button>
                 </div>
@@ -353,6 +440,9 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
           <NodeInspector
             key={JSON.stringify([selection.serial, node.id, node.error_cases, node.planned])}
             {...{ board, node, hit, actions, close, drafts, overlayRun }}
+            runs={runs}
+            intervene={selection.intervene}
+            phaseId={selection.phaseId}
             onOpenRun={openRunTimeline}
             snapshot={s}
           />
@@ -378,9 +468,9 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
       <footer>
         <MapIcon size={16} />
         {isRunsView
-          ? '运行白盒按执行顺序展示每一步工具调用、分支判断与输入输出（自动脱敏）。'
+          ? '选择工作阶段，再从涉及的模块向 AI 提出修改要求。'
           : overlayRun
-            ? `正在叠加回放「${overlayRun.title}」的运行轨迹。　${frames.length > 1 ? 'Esc 返回上一步' : 'Esc 退出回放'}`
+            ? `正在查看 ${overlayRun.harness} 涉及的模块。　${frames.length > 1 ? 'Esc 返回上一步' : 'Esc 退出回放'}`
             : tree
               ? '高亮的是你选中的路径，不是线上运行记录。　 Esc 返回上一步'
               : board

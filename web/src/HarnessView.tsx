@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -9,13 +9,14 @@ import {
   Coins,
   GitBranch,
   MapPin,
-  Radio,
-  Terminal,
+  Boxes,
+  Route,
+  Layers,
   Trash2,
 } from 'lucide-react'
 import { CodePreview, CopyButton } from './CodePreview'
 import { title as nodeTitle } from './model'
-import type { HarnessRun, PipelineBoard, RunSpan, SnapshotPayload } from './pipeline'
+import type { MacroPhase, PipelineBoard, RunSpan, SnapshotPayload } from './pipeline'
 import {
   RUN_STATUS_LABELS,
   SPAN_STATUS_LABELS,
@@ -23,9 +24,13 @@ import {
   formatDuration,
   formatRelativeTime,
   isSpanLinked,
-  primaryBoardForRun,
+  activityLabel,
+  focusPhase,
+  linked,
+  moduleKey,
+  phaseStatus,
+  type WorkRun,
   runDurationMs,
-  sortRuns,
   sortSpans,
 } from './runs'
 import { api, type BoardActions } from './useBoards'
@@ -35,7 +40,14 @@ interface Props {
   actions: BoardActions
   selectedRunId?: string
   onSelectRun: (runId: string) => void
-  onHighlightRun: (run: HarnessRun, boardId: string, nodeId?: string) => void
+  runs: WorkRun[]
+  onHighlightRun: (
+    run: WorkRun,
+    boardId: string,
+    nodeId?: string,
+    intervene?: boolean,
+    phaseId?: string,
+  ) => void
 }
 
 function HarnessEmpty({ snapshot }: { snapshot: SnapshotPayload }) {
@@ -60,69 +72,33 @@ function HarnessEmpty({ snapshot }: { snapshot: SnapshotPayload }) {
 
   const mcpSnippet = [
     `# 在接入 Glasspipe MCP (${api}/mcp) 的 Agent / Harness 中依次调用：`,
-    `1. start_run({ harness: "AuditBot E2E", title: "发版前回归", trigger: "飞书指令" })`,
+    `1. start_run({ harness: "回归测试", title: "发版前回归", trigger: "手动触发" })`,
     `2. record_span({ run_id, tool_kind: "browser", tool_name: "Playwright.click", title: "打开上传页", decision_reason: "验证主流程入口", status: "ok", duration_ms: 420 })`,
     `3. finish_run({ run_id, status: "ok", summary: "主链路全部通过" })`,
   ].join('\n')
 
   return (
-    <section className="harness-empty" aria-label="运行白盒接入引导">
+    <section className="harness-empty" aria-label="工作白盒接入引导">
       <div className="harness-empty-head">
-        <span className="harness-empty-icon" aria-hidden="true">
+        <span className="harness-empty-icon">
           <Activity size={24} />
         </span>
-        <h1>还没有运行记录</h1>
-        <p>
-          开启运行白盒后，每次 Agent 或测试 Harness 的工具调用、分支判断、耗时与报错都会像玻璃管一样实时透明呈现，并能一键叠加到流程图。
-        </p>
+        <h1>等第一份工作记录</h1>
+        <p>在项目目录用 Claude Code 或 Codex 开始工作，这里会自动显示工作阶段和涉及的模块。</p>
+        {!!agents.length && <p>已检测到 {agents.map((a) => a.agent).join(' / ')}，等待工作开始。</p>}
       </div>
-      <div className="harness-empty-grid">
-        <article className="harness-empty-card">
-          <div className="harness-empty-kicker">
-            <Radio size={16} />
-            方式一 · 零配置自动捕获
-          </div>
-          <h2>本机运行 Claude Code / Codex 自动捕获</h2>
-          <p>
-            只要在本项目目录启动 Claude Code 或 Codex，Glasspipe 会自动读取本机活跃会话并按时间顺序实时生成透明轨迹，不需要改业务代码或埋点。
-          </p>
-          <div className="harness-agent-status">
-            {agents.length > 0 ? (
-              <>
-                <span className="run-dot running" aria-hidden="true" />
-                已检测到活跃进程：{agents.map((a) => a.agent).join(' / ')}，发起工具调用后将自动出现
-              </>
-            ) : (
-              <>等待本机 Claude Code 或 Codex 在当前项目开始对话…</>
-            )}
-          </div>
-        </article>
-        <article className="harness-empty-card harness-empty-card-accent">
-          <div className="harness-empty-kicker">
-            <Terminal size={16} />
-            方式二 · 自定义 Harness 接入
-          </div>
-          <h2>任意流水线 / E2E / Agent 调 HTTP 或 MCP 上报</h2>
-          <p>
-            三步接入：<code>start_run</code> → <code>record_span</code> → <code>finish_run</code>
-            ，支持传入 <code>files</code> 自动匹配到流程图节点。
-          </p>
-          <div className="harness-snippet">
+      <details className="work-details">
+        <summary>接入自己的自动化流程</summary>
+        {['HTTP', 'MCP'].map((name, i) => (
+          <div className="harness-snippet" key={name}>
             <div className="harness-snippet-bar">
-              <span>HTTP 上报示例</span>
-              <CopyButton label="复制 HTTP 示例" text={httpSnippet} />
+              {name} 上报示例
+              <CopyButton label="复制示例" text={i ? mcpSnippet : httpSnippet} />
             </div>
-            <pre>{httpSnippet}</pre>
+            <pre>{i ? mcpSnippet : httpSnippet}</pre>
           </div>
-          <div className="harness-snippet">
-            <div className="harness-snippet-bar">
-              <span>MCP 工具顺序</span>
-              <CopyButton label="复制 MCP 示例" text={mcpSnippet} />
-            </div>
-            <pre>{mcpSnippet}</pre>
-          </div>
-        </article>
-      </div>
+        ))}
+      </details>
     </section>
   )
 }
@@ -301,227 +277,262 @@ function SpanCard({
   )
 }
 
-export function HarnessView({ snapshot, actions, selectedRunId, onSelectRun, onHighlightRun }: Props) {
-  const runs = useMemo(() => sortRuns(snapshot.runs), [snapshot.runs])
-  const activeRun = useMemo(
-    () => (selectedRunId ? runs.find((r) => r.id === selectedRunId) : undefined) ?? runs[0],
-    [runs, selectedRunId],
+function Status({ run }: { run: WorkRun }) {
+  return (
+    <span className={`status-pill status-${run.status}`}>
+      <span className={`run-dot ${run.status}`} />
+      {RUN_STATUS_LABELS[run.status]}
+    </span>
   )
-  const [confirmDelete, setConfirmDelete] = useState(false)
-  const [deleting, setDeleting] = useState(false)
-  const [deleteError, setDeleteError] = useState('')
+}
 
-  useEffect(() => {
-    setConfirmDelete(false)
-    setDeleteError('')
-  }, [activeRun?.id])
-
-  if (!runs.length || !activeRun) {
-    return <HarnessEmpty snapshot={snapshot} />
-  }
-
-  const orderedSpans = sortSpans(activeRun.spans)
-  const primaryBoardId = primaryBoardForRun(snapshot.boards, activeRun)
-  const linkedCount = orderedSpans.filter((sp) => isSpanLinked(snapshot.boards, sp)).length
-  const errorCount = orderedSpans.filter((sp) => sp.status === 'error').length
-  const canDelete = !snapshot.is_demo && activeRun.source !== 'session'
-  const totalDuration = formatDuration(runDurationMs(activeRun))
-
-  async function handleDelete() {
-    if (!activeRun || !canDelete) return
-    setDeleting(true)
-    setDeleteError('')
+function DeleteRun({ run, actions }: { run: WorkRun; actions: BoardActions }) {
+  const [confirm, setConfirm] = useState(false),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState('')
+  async function remove() {
+    setBusy(true)
     try {
-      await actions.deleteRun(activeRun.id)
-      setConfirmDelete(false)
+      await actions.deleteRun(run.id)
     } catch (e) {
-      setDeleteError(e instanceof Error ? e.message : '删除失败，请重试')
+      setError(e instanceof Error ? e.message : '删除失败，请重试')
     } finally {
-      setDeleting(false)
+      setBusy(false)
     }
   }
-
   return (
-    <div className="harness-shell">
-      <aside className="harness-list" aria-label="运行记录列表">
-        <div className="harness-list-head">
-          <h2>运行记录</h2>
-          <span className="harness-count">{runs.length} 条</span>
-        </div>
-        <div className="harness-list-items">
-          {runs.map((run) => {
-            const dur = formatDuration(runDurationMs(run))
-            const rel = formatRelativeTime(run.started_at || run.updated_at)
-            const selected = run.id === activeRun.id
-            return (
-              <button
-                key={run.id}
-                type="button"
-                className={`run-item status-${run.status}`}
-                aria-pressed={selected}
-                onClick={() => onSelectRun(run.id)}
-              >
-                <div className="run-item-top">
-                  <span className="harness-tag">{run.harness}</span>
-                  <span className={`status-pill status-${run.status}`}>
-                    <span className={`run-dot ${run.status}`} aria-hidden="true" />
-                    {RUN_STATUS_LABELS[run.status] ?? run.status}
-                  </span>
-                </div>
-                <strong className="run-item-title">{run.title}</strong>
-                {run.source === 'session' && <span className="session-badge">本机自动捕获</span>}
-                <div className="run-item-meta">
-                  <span>{run.spans.length} 步</span>
-                  {dur && <span>{dur}</span>}
-                  {run.total_cost_label && <span>{run.total_cost_label}</span>}
-                  {rel && <span className="run-item-time">{rel}</span>}
-                </div>
-              </button>
-            )
-          })}
-        </div>
-      </aside>
+    <div className="harness-delete">
+      {error && (
+        <span className="danger" role="alert">
+          {error}
+        </span>
+      )}
+      {confirm ? (
+        <>
+          <button className="btn danger-btn" disabled={busy} onClick={remove}>
+            确认删除
+          </button>
+          <button className="btn" disabled={busy} onClick={() => setConfirm(false)}>
+            取消
+          </button>
+        </>
+      ) : (
+        <button
+          title="删除工作记录"
+          aria-label="删除工作记录"
+          className="quiet-delete"
+          onClick={() => setConfirm(true)}
+        >
+          <Trash2 size={15} />
+        </button>
+      )}
+    </div>
+  )
+}
 
-      <section className="harness-detail" aria-label="运行白盒时间轴">
-        <div className="harness-summary">
-          <div className="harness-summary-top">
-            <div className="harness-summary-badges">
-              <span className="harness-tag">{activeRun.harness}</span>
-              <span className={`status-pill status-${activeRun.status}`}>
-                <span className={`run-dot ${activeRun.status}`} aria-hidden="true" />
-                {RUN_STATUS_LABELS[activeRun.status] ?? activeRun.status}
-              </span>
-              {activeRun.source === 'session' ? (
-                <span className="session-badge">本机自动捕获</span>
-              ) : (
-                <span className="source-badge">{activeRun.source === 'mcp' ? 'MCP 上报' : 'HTTP 上报'}</span>
-              )}
-              {formatRelativeTime(activeRun.started_at) && (
-                <small>{formatRelativeTime(activeRun.started_at)}</small>
-              )}
-            </div>
-            {canDelete && (
-              <div className="harness-delete">
-                {confirmDelete ? (
+function PhaseStep({ phase, active, select }: { phase: MacroPhase; active: boolean; select: () => void }) {
+  return (
+    <button className="phase-step" aria-pressed={active} onClick={select}>
+      <span className="phase-top">
+        <span className={`phase-number status-${phase.status}`}>{phase.seq}</span>
+        <span className={`phase-status status-${phase.status}`}>
+          <span className={`run-dot ${phase.status}`} />
+          {phaseStatus[phase.status]}
+        </span>
+      </span>
+      <strong>{phase.title}</strong>
+      <span className="phase-summary" title={phase.summary}>
+        {phase.summary}
+      </span>
+      <span className="phase-chips">
+        {phase.modules.slice(0, 2).map((m) => (
+          <span key={moduleKey(m)} title={m.title}>
+            {m.title}
+          </span>
+        ))}
+        {phase.modules.length > 2 && <small>+{phase.modules.length - 2}</small>}
+      </span>
+    </button>
+  )
+}
+
+type DetailProps = Pick<Props, 'snapshot' | 'actions' | 'onHighlightRun'> & { run: WorkRun }
+function PhaseDetail({ run, phase, snapshot, actions, onHighlightRun }: DetailProps & { phase: MacroPhase }) {
+  const [open, setOpen] = useState(false)
+  const spanIds = new Set(phase.span_ids)
+  const spans = sortSpans(run.spans.filter((s) => spanIds.has(s.id)))
+  return (
+    <section className="phase-detail">
+      <div className="work-section-title">
+        <h2>涉及模块</h2>
+        <span>从这里干涉当前工作</span>
+      </div>
+      <div className="work-modules">
+        {phase.modules.map((m) => {
+          const valid = linked(snapshot.boards, m),
+            journey = m.dimension === 'journey'
+          const Icon = journey ? Route : Boxes
+          return (
+            <article key={moduleKey(m)} className="work-module">
+              <div className="module-id">
+                <span className={`module-icon ${m.dimension}`}>
+                  <Icon size={21} />
+                </span>
+                <div>
+                  <h3>{m.title}</h3>
+                  <small>{journey ? '用户全流程' : '系统架构'}</small>
+                </div>
+              </div>
+              <div className="module-progress">
+                <span data-activity={m.activity}>{activityLabel(m, phase)}</span> · 触发 {m.span_count} 次
+              </div>
+              <div className="module-actions">
+                {valid ? (
                   <>
+                    {!snapshot.is_demo && (
+                      <button
+                        className="primary"
+                        onClick={() => onHighlightRun(run, m.board_id, m.node_id, true, phase.id)}
+                      >
+                        干涉此模块 <ArrowRight size={15} />
+                      </button>
+                    )}
                     <button
-                      type="button"
-                      className="btn danger-btn"
-                      disabled={deleting}
-                      onClick={handleDelete}
-                    >
-                      {deleting ? '删除中…' : '确认删除'}
-                    </button>
-                    <button
-                      type="button"
                       className="btn"
-                      disabled={deleting}
-                      onClick={() => setConfirmDelete(false)}
+                      onClick={() => onHighlightRun(run, m.board_id, m.node_id, false, phase.id)}
                     >
-                      取消
+                      <MapPin size={15} />
+                      看位置
                     </button>
+                    {snapshot.is_demo && <small>示例只读</small>}
                   </>
                 ) : (
-                  <button
-                    type="button"
-                    className="btn quiet-delete"
-                    title="删除这条持久化运行记录"
-                    onClick={() => setConfirmDelete(true)}
-                  >
-                    <Trash2 size={14} />
-                    删除
-                  </button>
+                  <small>该模块已不在当前地图中</small>
                 )}
               </div>
-            )}
+            </article>
+          )
+        })}
+      </div>
+      {!phase.modules.length && <p className="work-placeholder">这个阶段还没有关联到地图上的模块。</p>}
+      <details className="work-details" onToggle={(e) => setOpen(e.currentTarget.open)}>
+        <summary>查看底层执行明细（{spans.length} 条工具调用，仅排障时展开）</summary>
+        {open && (
+          <ol className="glass-timeline">
+            {spans.map((span) => (
+              <SpanCard
+                key={span.id}
+                span={span}
+                boards={snapshot.boards}
+                isDemo={snapshot.is_demo}
+                projectRequest={actions.projectRequest}
+                onLocate={(board, node) => onHighlightRun(run, board, node, false, phase.id)}
+              />
+            ))}
+          </ol>
+        )}
+      </details>
+    </section>
+  )
+}
+function WorkDetail(props: DetailProps) {
+  const { run, snapshot, actions, onHighlightRun } = props
+  const [selected, select] = useState<string>()
+  const phase = run.phases.find((p) => p.id === selected) ?? focusPhase(run.phases)
+  const duration = formatDuration(runDurationMs(run))
+  const targets = run.touched_modules.filter((m) => linked(snapshot.boards, m))
+  const counts = new Map<string, number>()
+  for (const m of targets) counts.set(m.board_id, (counts.get(m.board_id) ?? 0) + 1)
+  const primary = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0]
+  return (
+    <section className="harness-detail" aria-label="工作概览">
+      <div className="work-overview">
+        <div className="overview-main">
+          <div className="work-owner">
+            <strong>{run.harness}</strong>
+            <Status run={run} />
+            {!snapshot.is_demo && run.source !== 'session' && <DeleteRun run={run} actions={actions} />}
           </div>
-
-          <h2>{activeRun.title}</h2>
-          {activeRun.trigger && <p className="harness-trigger">触发：{activeRun.trigger}</p>}
-
-          <div className="harness-metrics">
+          <h1>{run.macro_summary}</h1>
+          <div className="work-metrics">
             <span>
-              <strong>{orderedSpans.length}</strong> 步调用
-              {errorCount > 0 && <em className="metric-err">（{errorCount} 步出错）</em>}
+              <Layers size={15} />
+              {run.touched_modules.length} 个模块
             </span>
-            {totalDuration && (
+            {duration && (
               <span>
-                <Clock size={14} />
-                总耗时 <strong>{totalDuration}</strong>
+                <Clock size={15} />
+                耗时 {duration}
               </span>
             )}
-            {activeRun.total_cost_label && (
+            {run.total_cost_label && (
               <span>
-                <Coins size={14} />
-                总成本 <strong>{activeRun.total_cost_label}</strong>
-              </span>
-            )}
-            {linkedCount > 0 && (
-              <span>
-                <MapPin size={14} />
-                已关联 <strong>{linkedCount}</strong> 处流程节点
+                <Coins size={15} />
+                成本 {run.total_cost_label}
               </span>
             )}
           </div>
+        </div>
+        {primary && (
+          <button className="primary" onClick={() => onHighlightRun(run, primary)}>
+            在地图上查看全部影响模块 <ArrowRight size={16} />
+          </button>
+        )}
+      </div>
+      {!!run.phases.length && phase ? (
+        <>
+          <div className="work-section-title">
+            <h2>工作阶段</h2>
+            <span>选择阶段查看相关模块</span>
+          </div>
+          <div className="phase-track" data-count={run.phases.length}>
+            {run.phases.map((p) => (
+              <PhaseStep key={p.id} phase={p} active={p.id === phase.id} select={() => select(p.id)} />
+            ))}
+          </div>
+          <PhaseDetail key={phase.id} {...props} phase={phase} />
+        </>
+      ) : (
+        <p className="work-placeholder">
+          {run.status === 'running' ? '工作已开始，等待第一个阶段…' : '这份工作没有记录阶段。'}
+        </p>
+      )}
+    </section>
+  )
+}
 
-          {activeRun.summary && (
-            <div className={`harness-final-summary status-${activeRun.status}`}>{activeRun.summary}</div>
-          )}
-
-          {deleteError && (
-            <p className="notice danger" role="alert">
-              {deleteError}
-            </p>
-          )}
-
-          <div className="harness-summary-actions">
+export function HarnessView({ snapshot, actions, runs, selectedRunId, onSelectRun, onHighlightRun }: Props) {
+  const active = runs.find((r) => r.id === selectedRunId) ?? runs[0]
+  if (!active) return <HarnessEmpty snapshot={snapshot} />
+  return (
+    <div className="harness-shell">
+      <aside className="harness-list" aria-label="工作记录">
+        <div className="harness-list-head">
+          <h2>工作记录</h2>
+          <span className="harness-count">{runs.length}</span>
+        </div>
+        <div className="harness-list-items">
+          {runs.map((run) => (
             <button
-              type="button"
-              className="primary"
-              disabled={!primaryBoardId}
-              title={
-                primaryBoardId
-                  ? '切到流程图并高亮本次运行经过的节点'
-                  : '本次运行暂无关联到流程图节点的步骤'
-              }
-              onClick={() => primaryBoardId && onHighlightRun(activeRun, primaryBoardId)}
+              key={run.id}
+              className="run-item"
+              aria-pressed={active === run}
+              onClick={() => onSelectRun(run.id)}
             >
-              在流程图上高亮路径
-              <ArrowRight size={17} />
+              <span className="run-item-top">
+                <strong>{run.harness}</strong>
+                <Status run={run} />
+              </span>
+              <span className="run-item-title">{run.macro_summary}</span>
+              <span className="run-item-meta">
+                <span>{run.touched_modules.length} 个模块</span>
+                <span className="run-item-time">{formatRelativeTime(run.updated_at || run.started_at)}</span>
+              </span>
             </button>
-            {!primaryBoardId && (
-              <small>上报步骤时传入 board_id/node_id 或 files 即可自动高亮流程图</small>
-            )}
-          </div>
+          ))}
         </div>
-
-        <div className="glass-timeline-wrap">
-          <div className="glass-timeline-head">
-            <h3>透明玻璃管运行时间轴</h3>
-            <small>按实际执行顺序排列 · 敏感内容已脱敏</small>
-          </div>
-          {orderedSpans.length === 0 ? (
-            <div className="harness-no-spans">
-              {activeRun.status === 'running'
-                ? '已启动运行，等待步骤上报…'
-                : '本次运行未记录具体步骤。'}
-            </div>
-          ) : (
-            <ol className="glass-timeline">
-              {orderedSpans.map((span) => (
-                <SpanCard
-                  key={`${activeRun.id}:${span.id}`}
-                  span={span}
-                  boards={snapshot.boards}
-                  isDemo={snapshot.is_demo}
-                  projectRequest={actions.projectRequest}
-                  onLocate={(boardId, nodeId) => onHighlightRun(activeRun, boardId, nodeId)}
-                />
-              ))}
-            </ol>
-          )}
-        </div>
-      </section>
+      </aside>
+      <WorkDetail key={active.id} run={active} {...{ snapshot, actions, onHighlightRun }} />
     </div>
   )
 }

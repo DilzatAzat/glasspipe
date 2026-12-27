@@ -1,4 +1,16 @@
-import type { HarnessRun, PipelineBoard, RunSpan, RunStatus, SpanStatus, ToolKind } from './pipeline'
+import { title } from './model'
+import type {
+  MacroPhase,
+  MacroPhaseKind,
+  ModuleActivity,
+  TouchedModule,
+  HarnessRun,
+  PipelineBoard,
+  RunSpan,
+  RunStatus,
+  SpanStatus,
+  ToolKind,
+} from './pipeline'
 
 export const TOOL_KIND_LABELS: Record<ToolKind, string> = {
   mcp: 'MCP 工具',
@@ -13,8 +25,8 @@ export const TOOL_KIND_LABELS: Record<ToolKind, string> = {
 }
 
 export const RUN_STATUS_LABELS: Record<RunStatus, string> = {
-  running: '运行中',
-  ok: '已通过',
+  running: '进行中',
+  ok: '已完成',
   error: '出错',
   cancelled: '已取消',
 }
@@ -118,29 +130,6 @@ export function isSpanLinked(boards: Record<string, PipelineBoard>, span: RunSpa
   return !!board?.nodes.some((n) => n.id === span.node_id)
 }
 
-export function primaryBoardForRun(
-  boards: Record<string, PipelineBoard>,
-  run: HarnessRun,
-): string | undefined {
-  const counts = new Map<string, { count: number; firstSeq: number }>()
-  for (const span of sortSpans(run.spans)) {
-    if (!isSpanLinked(boards, span) || !span.board_id) continue
-    const entry = counts.get(span.board_id)
-    if (entry) {
-      entry.count += 1
-    } else {
-      counts.set(span.board_id, { count: 1, firstSeq: span.seq })
-    }
-  }
-  let best: { id: string; count: number; firstSeq: number } | undefined
-  for (const [id, info] of counts) {
-    if (!best || info.count > best.count || (info.count === best.count && info.firstSeq < best.firstSeq)) {
-      best = { id, ...info }
-    }
-  }
-  return best?.id
-}
-
 export function boardRunOverlay(
   board: PipelineBoard | undefined,
   run: HarnessRun | undefined,
@@ -161,11 +150,19 @@ export function boardRunOverlay(
       }
     }
   }
+  for (const mod of run.touched_modules ?? []) {
+    if (mod.board_id !== board.board_id || !nodeIds.has(mod.node_id) || map.has(mod.node_id)) continue
+    const phase = focusPhase(
+      run.phases?.filter((p) => p.modules.some((m) => moduleKey(m) === moduleKey(mod))) ?? [],
+    )
+    map.set(mod.node_id, { status: phase?.status ?? 'ok', seqs: [], spans: [] })
+  }
   return map
 }
 
 export function formatOverlayBadge(overlay: NodeRunOverlay): string {
   const { seqs, status } = overlay
+  if (!seqs.length) return SPAN_STATUS_LABELS[status]
   const seqText =
     seqs.length === 1
       ? `#${seqs[0]}`
@@ -173,4 +170,190 @@ export function formatOverlayBadge(overlay: NodeRunOverlay): string {
         ? `#${seqs[0]},#${seqs[1]}`
         : `#${seqs[0]}–#${seqs[seqs.length - 1]}`
   return `${seqText} ${SPAN_STATUS_SYMBOLS[status]}`
+}
+
+export type WorkRun = HarnessRun & Required<Pick<HarnessRun, 'macro_summary' | 'phases' | 'touched_modules'>>
+type Boards = Record<string, PipelineBoard>
+export const moduleKey = (m: TouchedModule) => JSON.stringify([m.board_id, m.node_id])
+export const phaseStatus: Record<SpanStatus, string> = {
+  running: '正在推进',
+  ok: '已完成',
+  retry: '重试',
+  error: '出错卡住',
+  skipped: '已跳过',
+}
+const phaseTitle: Record<MacroPhaseKind, string> = {
+  explore: '调研与理解现状',
+  implement: '改造核心代码',
+  verify: '构建与测试验证',
+  review: '复核改动',
+  execute: '执行业务流程',
+  other: '处理相关工作',
+}
+const activity: Record<MacroPhaseKind, ModuleActivity> = {
+  explore: 'reading',
+  implement: 'editing',
+  verify: 'testing',
+  review: 'reading',
+  execute: 'running',
+  other: 'running',
+}
+const activities: Record<ModuleActivity, [string, string]> = {
+  reading: ['正在调研', '调研'],
+  editing: ['正在改造', '改造'],
+  testing: ['测试验证', '测试验证'],
+  running: ['正在执行', '执行'],
+  retry: ['重试', '重试'],
+  error: ['出错', '出错'],
+  ok: ['已完成', '已完成'],
+}
+export function activityLabel(m: TouchedModule, phase: MacroPhase) {
+  return activities[m.activity][phase.status === 'running' ? 0 : 1]
+}
+export function focusPhase(phases: MacroPhase[]) {
+  const latest = [...phases].reverse()
+  return latest.find((p) => p.status === 'running') ?? latest.find((p) => p.status === 'error') ?? latest[0]
+}
+
+// Legacy session titles and tool summaries are diagnostic data, not phase copy.
+function prose(value?: string | null) {
+  const text = value?.trim() || ''
+  return /[\r\n`|{}]|&&|(?:^|\s)(?:\$(?!\d)|[>#])|(?:^|[^\w])(?:exec_command|write_stdin|apply_patch|git|sed|rg|grep|cat|ls|cd|find|curl|bash|sh|zsh|npm|pnpm|yarn|npx|node|python3?|awk|head|tail|pwd|echo|make|cargo|go test|tsc)\b(?=\s|$|:|\()|\/(?:Users|tmp|home|var)\//i.test(
+    text,
+  )
+    ? ''
+    : text
+}
+function classify(text: string): MacroPhaseKind | undefined {
+  if (/git (show|log|diff|status)\b|\b(sed|rg|cat|grep)\b/i.test(text)) return 'explore'
+  if (/测试|构建|验证|自检|检查|test|build|verify|lint|typecheck|\btsc\b/i.test(text)) return 'verify'
+  if (/审查|复核|\breview/i.test(text)) return 'review'
+  if (/改文件|写入|编辑|改造|修改|实现|修复|写文件|edit|write|patch|implement/i.test(text)) return 'implement'
+  if (/调研|读文件|读代码|搜索|查看|分析|read|search|explore/i.test(text)) return 'explore'
+}
+function inferPhase(span: RunSpan): MacroPhaseKind {
+  // Reading a test file is exploration, not a test run. Prefer explicit stage metadata.
+  return classify(span.stage ?? '') ?? classify(span.tool_name) ?? classify(span.title) ?? 'execute'
+}
+function modulesFromSpans(boards: Boards, spans: RunSpan[], kind: MacroPhaseKind) {
+  const modules = new Map<string, TouchedModule>()
+  for (const span of spans) {
+    if (!span.board_id || !span.node_id) continue
+    const b = boards[span.board_id],
+      n = b?.nodes.find((n) => n.id === span.node_id)
+    if (!n) continue
+    const m: TouchedModule = {
+      board_id: b.board_id,
+      node_id: n.id,
+      title: title(n),
+      dimension: b.dimension ?? (b.board_id === 'journey' ? 'journey' : 'architecture'),
+      span_count: 1,
+      activity: span.status === 'error' || span.status === 'retry' ? span.status : activity[kind],
+    }
+    const key = moduleKey(m),
+      previous = modules.get(key)
+    if (previous) {
+      m.span_count += previous.span_count
+      if (previous.activity === 'error') m.activity = 'error'
+    }
+    modules.set(key, m)
+  }
+  return [...modules.values()]
+}
+function legacyPhases(run: HarnessRun, boards: Boards): MacroPhase[] {
+  const groups: { key: string; kind: MacroPhaseKind; spans: RunSpan[] }[] = []
+  for (const span of sortSpans(run.spans)) {
+    const kind = inferPhase(span)
+    const key = run.source === 'session' ? kind : span.stage?.trim() || kind
+    const last = groups.at(-1)
+    if (last?.key === key) last.spans.push(span)
+    else groups.push({ key, kind, spans: [span] })
+  }
+  // Keep the newest five phases distinct without dropping earlier calls.
+  if (groups.length > 6) {
+    const earlier = groups.splice(0, groups.length - 5)
+    groups.unshift({ key: '前期工作', kind: 'other', spans: earlier.flatMap((g) => g.spans) })
+  }
+  return groups.map(({ key, kind, spans }, i) => {
+    const status = spans.reduce<SpanStatus>(
+      (best, s) => (SPAN_PRIORITY[s.status] > SPAN_PRIORITY[best] ? s.status : best),
+      'skipped',
+    )
+    const display = run.source !== 'session' && /[\u4e00-\u9fff]/.test(key) && key.length <= 20 && prose(key)
+    return {
+      id: `legacy-${spans[0].id}`,
+      seq: i + 1,
+      kind,
+      status,
+      title: display || phaseTitle[kind],
+      summary: '',
+      modules: modulesFromSpans(boards, spans, kind),
+      span_ids: spans.map((s) => s.id),
+    }
+  })
+}
+function describe(phase: MacroPhase) {
+  const names = phase.modules
+    .slice(0, 2)
+    .map((m) => `「${m.title}」`)
+    .join('、')
+  const subject = names + (phase.modules.length > 2 ? `等 ${phase.modules.length} 个模块` : '')
+  const verb = {
+    explore: '调研',
+    implement: '改造',
+    verify: '验证',
+    review: '复核',
+    execute: '处理',
+    other: '处理',
+  }[phase.kind]
+  const task = subject ? verb + subject : phase.title
+  switch (phase.status) {
+    case 'running':
+      return `正在${task}`
+    case 'error':
+      return `${task}时遇到问题`
+    case 'retry':
+      return `重试：${task}`
+    case 'skipped':
+      return `已跳过：${task}`
+    default:
+      return `已完成${task}`
+  }
+}
+export function macroRun(run: HarnessRun, boards: Boards): WorkRun {
+  function cleanLabel(m: TouchedModule) {
+    if (prose(m.title)) return m
+    const node = boards[m.board_id]?.nodes.find((n) => n.id === m.node_id)
+    return { ...m, title: (node && prose(title(node))) || '未命名模块' }
+  }
+  const phases = (
+    run.phases?.length ? [...run.phases].sort((a, b) => a.seq - b.seq) : legacyPhases(run, boards)
+  ).map((p) => {
+    const phase = { ...p, modules: p.modules.map(cleanLabel), title: prose(p.title) || phaseTitle[p.kind] }
+    return { ...phase, summary: prose(p.summary) || describe(phase) }
+  })
+  const modules = new Map<string, TouchedModule>()
+  for (const p of phases)
+    for (const m of p.modules) {
+      const key = moduleKey(m)
+      modules.set(key, { ...m, span_count: m.span_count + (modules.get(key)?.span_count ?? 0) })
+    }
+  for (const m of run.touched_modules ?? []) modules.set(moduleKey(m), cleanLabel(m))
+  const current = focusPhase(phases)
+  const summary =
+    prose(run.macro_summary) ||
+    (run.source !== 'session' && prose(run.title)) ||
+    current?.summary ||
+    (run.status === 'running' ? '正在准备工作' : '未记录工作阶段')
+  return {
+    ...run,
+    harness: prose(run.harness) || '本机助手',
+    total_cost_label: prose(run.total_cost_label),
+    macro_summary: summary,
+    phases,
+    touched_modules: [...modules.values()],
+  }
+}
+export function linked(boards: Boards, m: TouchedModule) {
+  return !!boards[m.board_id]?.nodes.some((n) => n.id === m.node_id)
 }

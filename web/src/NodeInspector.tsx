@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -20,7 +20,7 @@ import {
 import type {
   AiRequest,
   FileDiffResponse,
-  HarnessRun,
+  MacroPhase,
   PipelineBoard,
   PipelineNode,
   RunSpan,
@@ -37,8 +37,9 @@ import {
   SPAN_STATUS_LABELS,
   TOOL_KIND_LABELS,
   formatDuration,
-  formatRelativeTime,
-  sortRuns,
+  focusPhase,
+  phaseStatus,
+  type WorkRun,
   sortSpans,
 } from './runs'
 
@@ -168,7 +169,10 @@ interface Props {
   actions: BoardActions
   close: () => void
   drafts: Map<string, string>
-  overlayRun?: HarnessRun
+  overlayRun?: WorkRun
+  runs: WorkRun[]
+  phaseId?: string
+  intervene?: boolean
   onOpenRun?: (runId: string) => void
 }
 export function NodeInspector(props: Props) {
@@ -176,8 +180,21 @@ export function NodeInspector(props: Props) {
   const cases = node.error_cases ?? []
   const isPlan = planned(snapshot, board, node)
   const initial = errorIndex(node, hit)
+  const drawer = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (!props.intervene || snapshot.is_demo) return
+    const field = drawer.current?.querySelector<HTMLTextAreaElement>('.intent textarea')
+    if (!field) return
+    field.focus({ preventScroll: true })
+    field
+      .closest('.intent')
+      ?.scrollIntoView({
+        block: 'nearest',
+        behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+      })
+  }, [props.intervene, snapshot.is_demo])
   const [index, select] = useState<number | null | undefined>(
-    hit?.matched_field === 'request'
+    props.intervene || hit?.matched_field === 'request'
       ? null
       : initial >= 0
         ? initial
@@ -189,7 +206,7 @@ export function NodeInspector(props: Props) {
   )
   const single = index != null ? cases[index] : undefined
   return (
-    <aside className="drawer" aria-label="步骤详情">
+    <aside ref={drawer} className="drawer" aria-label="步骤详情">
       <button className="close" aria-label="关闭详情" onClick={close}>
         <X size={19} />
       </button>
@@ -327,37 +344,41 @@ function RuntimeSpanItem({ span }: { span: RunSpan }) {
 
 function RuntimeSection({
   run,
+  phase,
   spans,
-  isOverlay,
   onOpenRun,
 }: {
-  run: HarnessRun
+  run: WorkRun
+  phase?: MacroPhase
   spans: RunSpan[]
-  isOverlay: boolean
   onOpenRun?: (runId: string) => void
 }) {
-  const rel = formatRelativeTime(run.updated_at || run.started_at)
+  const [open, setOpen] = useState(false)
   return (
-    <section className="runtime-section" aria-label={isOverlay ? '本次运行实录' : '最近一次运行实录'}>
+    <section className="runtime-section" aria-label="模块工作记录">
       <div className="runtime-head">
-        <div>
-          <h3>{isOverlay ? '本次运行实录' : `最近一次运行：${run.title}`}</h3>
-          <small>
-            {isOverlay ? `${run.harness} · ${run.title}` : [run.harness, rel].filter(Boolean).join(' · ')}
-          </small>
-        </div>
+        <h3>{run.status === 'running' ? '当前涉及工作' : '最近工作记录'}</h3>
         {onOpenRun && (
-          <button type="button" className="runtime-jump" onClick={() => onOpenRun(run.id)}>
-            完整时间轴
-            <ArrowRight size={13} />
+          <button className="runtime-jump" onClick={() => onOpenRun(run.id)}>
+            工作白盒 <ArrowRight size={13} />
           </button>
         )}
       </div>
-      <ul>
-        {spans.map((span) => (
-          <RuntimeSpanItem key={`${run.id}:${span.id}`} span={span} />
-        ))}
-      </ul>
+      <p>
+        {run.harness} · {phase ? `${phase.title} · ${phaseStatus[phase.status]}` : run.macro_summary}
+      </p>
+      {!!spans.length && (
+        <details className="work-details" onToggle={(e) => setOpen(e.currentTarget.open)}>
+          <summary>查看底层执行明细（{spans.length} 条）</summary>
+          {open && (
+            <ul>
+              {spans.map((span) => (
+                <RuntimeSpanItem key={span.id} span={span} />
+              ))}
+            </ul>
+          )}
+        </details>
+      )}
     </section>
   )
 }
@@ -412,6 +433,9 @@ function Work({
   plan,
   drafts,
   overlayRun,
+  runs,
+  phaseId,
+  intervene,
   onOpenRun,
 }: Props & { index?: number | null; change: (i: number | null) => void; plan: boolean }) {
   const key = `${board.board_id}:${node.id}`,
@@ -495,7 +519,11 @@ function Work({
     s.live_activity?.dirty_files?.includes(file?.path || '')
   const canDiff = !s.is_demo && !!changed && paths.length > 0
   const canSend = index !== undefined && !!text.trim() && !busy
-  const runtimeRun = overlayRun ?? sortRuns(s.runs)[0]
+  const matchesModule = (m: { board_id: string; node_id: string }) =>
+    m.board_id === board.board_id && m.node_id === node.id
+  const runtimeRun = (overlayRun ? [overlayRun] : runs).find((run) => run.touched_modules.some(matchesModule))
+  const phases = runtimeRun?.phases.filter((p) => p.modules.some(matchesModule)) ?? []
+  const currentPhase = phases.find((p) => p.id === phaseId) ?? focusPhase(phases)
   const runtimeSpans = runtimeRun
     ? sortSpans(runtimeRun.spans).filter((sp) => sp.board_id === board.board_id && sp.node_id === node.id)
     : []
@@ -554,11 +582,12 @@ function Work({
   }
   return (
     <>
-      {runtimeRun && runtimeSpans.length > 0 && (
+      {runtimeRun && (
         <RuntimeSection
           run={runtimeRun}
           spans={runtimeSpans}
-          isOverlay={!!overlayRun}
+          key={runtimeRun.id}
+          phase={currentPhase}
           onOpenRun={onOpenRun}
         />
       )}
@@ -669,7 +698,7 @@ function Work({
           {fresh?.state === 'missing' && <small>源码可能已移动，请先确认文件和原文。</small>}
         </section>
       )}
-      {event && (
+      {event && !runtimeRun && (
         <div className="recent">
           <Activity size={20} />
           <div>
@@ -698,7 +727,7 @@ function Work({
       {s.is_demo ? (
         <p className="demo">当前为内置示例（只读），切到你的本地项目即可标修改或梳框架</p>
       ) : (
-        <div className="intent">
+        <div className="intent" data-intervene={intervene}>
           <h2>{plan ? '让 AI 实现这里' : '想改哪里？'}</h2>
           <label className="scope">
             <Crosshair size={18} />
@@ -722,13 +751,12 @@ function Work({
               scope
             )}
           </label>
+          {intervene && <p className="intervene-hint">可直接在此告诉 AI 调整方向或暂停该模块改动</p>}
           <textarea
             maxLength={4000}
             aria-label="修改要求"
             value={text}
-            placeholder={
-              plan ? '说明要实现的行为和验收条件…' : '例如：先提示检查仓库地址和分支，不改权限判断。'
-            }
+            placeholder={plan ? '说明要实现的行为和验收条件…' : '例如：请暂停这里的改动，先说明影响范围。'}
             onChange={(e) => update(e.target.value)}
           />
           <div className="buttons">

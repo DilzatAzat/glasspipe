@@ -5,49 +5,15 @@ import type {
   SnapshotPayload,
 } from './pipeline'
 
-// Compact legacy prose only for display. IDs, conditions and exact error text stay intact.
-const names: [RegExp, string, string?][] = [
-  [/^首页 · 探索广场$/, '首页'],
-  [/^飞书长连接与群聊准入/, '飞书入口', '长连接与群聊'],
-  [/^四路多模态输入/, '输入分流', '四类消息'],
-  [/^互动卡片 2.0 回调/, '互动卡片', '按钮回调'],
-  [/^Phase 1 · 公网 E2E/, '公网测试', 'E2E 与异构复核'],
-  [/^Phase 2 · 零 LLM/, '线上回归', '确定性回归'],
-  [/^6 项质检门禁 →/, '质检与归档', '知识库与总台账'],
-  [/^parseFeishuInboundMessage.*四路分流/, '收到飞书消息'],
-  [/^前端展示层（React 19 SPA）$/, '网页端'],
-  [/^API 网关与安全基线$/, 'API 网关', '安全路由'],
-  [/^核心业务层（Skill /, '业务服务', '校验与处理'],
-  [/^阿里云 OSS/, '对象存储', '阿里云 OSS'],
-  [/^PostgreSQL \d+ \(\d+ 表\)$/, '数据库', 'PostgreSQL'],
-  [/^K8s 部署/, '部署环境', 'Kubernetes'],
-  [/公开链接解析与安全白名单/, '检查链接'],
-  [/修改链接后的陈旧预览/, '原预览失效'],
-  [/^预览成功 →/, '显示预览'],
-  [/^报错.*私有库或路径不存在/, '找不到仓库或路径'],
-  [/^报错.*链接格式或超/, '链接不合法'],
-  [/^报错.*整仓 >/, '内容超过限制'],
-  [/^报错.*符号链接.*加密/, '文件结构不符合要求'],
-  [/^报错.*超时.*限流/, '暂时无法读取'],
-  [/^普通群聊消息.*静默/, '静默忽略'],
-]
 export function title(n: Step) {
-  return (
-    n.short_title ||
-    names.find(([re]) => re.test(n.title))?.[1] ||
-    n.title
-      .replace(/^(报错|Tab \d+|通道 [A-Z])\s*·\s*/, '')
-      .replace(/^点击「\+?\s*(.+)」按钮$/, '$1')
-      .replace(/\s*[（(]\d{3}[）)]$/, '')
-  )
+  const text = n.short_title?.trim() || n.title.trim()
+  const letters = Array.from(text)
+  return letters.length > 24 ? letters.slice(0, 23).join('') + '…' : text
 }
 export function subtitle(n: Step) {
-  return (
-    names.find(([re]) => re.test(n.title))?.[2] ||
-    (n.spec?.responsibility || n.outcome || n.trigger || n.detail?.summary || n.layer || n.title).split(
-      /[，、；。]/,
-    )[0]
-  )
+  return (n.spec?.responsibility || n.outcome || n.trigger || n.detail?.summary || n.layer || '').split(
+    /[，、；。]/,
+  )[0]
 }
 export function journeySubtitle(n: Step) {
   for (const field of [n.spec?.responsibility, n.outcome, n.trigger, n.detail?.summary]) {
@@ -76,26 +42,9 @@ export function effectLabel(n: Step) {
 export function planned(s: SnapshotPayload, b: Board, n: Step) {
   return n.planned || s.node_freshness[`${b.board_id}:${n.id}`]?.state === 'planned'
 }
-export const side = (e: Edge) =>
-  e.kind === 'guard' || /^(改链接|预览后修改链接|普通群聊)$/.test(e.label || '')
-export const dashed = (e: Edge) => side(e) || e.kind === 'deploy' || /部署|K8s 发布/.test(e.label || '')
-export function label(e: Edge) {
-  const text = e.label || ''
-  const verbs: Record<string, string> = {
-    'HTTPS + Cookie': '发请求',
-    'REST /api/v1': '转交',
-    'Zip / Outbox': '存文件',
-    行锁事务: '读写记录',
-    'K8s 发布': '发布部署',
-    改链接: '预览后修改链接',
-    '私有/404': '私有或不存在',
-    格式错: '格式错误',
-    '发确认/分流卡': '发送卡片',
-    人工确认归档: '确认归档',
-    '超时/限流': '超时或限流',
-  }
-  return Object.hasOwn(verbs, text) ? verbs[text] : text
-}
+export const side = (e: Edge) => e.kind === 'guard'
+export const dashed = (e: Edge) => side(e) || e.kind === 'deploy'
+export const label = (e: Edge) => e.label || ''
 
 // A spanning forest determines the initial path, never the number of rendered edges.
 export function topology(board: Board) {
