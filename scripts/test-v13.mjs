@@ -410,7 +410,7 @@ suite('1 offline npm pack install upgrade', async (t) => {
   const [pkg] = JSON.parse(await npm(t.env, 'pack', './cli', '--json', '--pack-destination', out));
   check(
     'CLI tarball includes static, server and Skill entries',
-    ['dist/server/server.js', 'dist/web/manifest.json', 'dist/skills/glasspipe/SKILL.md'].every((name) =>
+    ['dist/server/server.js', 'dist/web/glasspipe-manifest.json', 'dist/skills/glasspipe/SKILL.md'].every((name) =>
       pkg.files.some((f) => f.path === name),
     ),
   );
@@ -1091,7 +1091,10 @@ suite('4 static assets HTTP WS policy', async (t) => {
         /frame-ancestors\s+'none'/.test(h['content-security-policy']),
     );
   }
-  const assets = json(join(root, 'cli/dist/web/manifest.json')).files.filter((f) => f.path.startsWith('assets/'));
+  check('release manifest is private', (await http(t.port, '/glasspipe-manifest.json')).status === 404);
+  const assets = json(join(root, 'cli/dist/web/glasspipe-manifest.json')).files.filter((f) =>
+    f.path.startsWith('assets/'),
+  );
   check(
     'manifest includes bundled JS and CSS',
     assets.some((a) => a.path.endsWith('.js')) && assets.some((a) => a.path.endsWith('.css')),
