@@ -309,11 +309,12 @@ export interface HarnessRun {
 
 ### 6.2 HTTP & MCP API (`server/src/runs.ts`, `index.ts`, `tools.ts`, `projects.ts`)
 - All text fields (`title`, `trigger`, `summary`, `input_summary`, `output_summary`, `decision_reason`) pass through `redact()` from `sessions.ts` before persisting or broadcasting so secrets never leak.
-- **HTTP Endpoints** (all respect `?project_id=` `409` guard and `403` on `demo`):
+- **HTTP Endpoints** (all respect `?project_id=` `409` guard and `403` on `demo`; `session-*` runs reject writes/deletes with `400`):
   - `GET /api/runs[?project_id=...]` -> `{ project_id, runs: HarnessRun[] }`
+  - `GET /api/runs/:runId[?project_id=...]` -> `{ project_id, run: HarnessRun }`
   - `POST /api/runs[?project_id=...]` (alias `POST /api/runs/start`) with `{ harness, title, trigger?, source? }` -> `201 { run, runs }`
-  - `POST /api/runs/:runId/spans[?project_id=...]` with `{ span_id?, stage?, tool_kind, tool_name, title, input_summary?, output_summary?, decision_reason?, status?, board_id?, node_id?, files?, duration_ms?, cost_label? }` -> `201 { span, run, runs }`. When `span_id` matches an existing span in the run, updates that span in place (e.g. `'running'` -> `'ok' | 'retry' | 'error'`). When `board_id`/`node_id` are omitted and `files[]` is given, auto-matches the best board node via anchor paths.
-  - `POST /api/runs/:runId/finish[?project_id=...]` with `{ status: 'ok' | 'error' | 'cancelled', summary?, total_duration_ms?, total_cost_label? }` -> `200 { run, runs }`
+  - `POST /api/runs/:runId/spans[?project_id=...]` with `{ span_id?, stage?, tool_kind, tool_name, title, input_summary?, output_summary?, decision_reason?, status?, board_id?, node_id?, files?, duration_ms?, cost_label? }` -> `201 { span, run, runs }`. Rejects recording to already finished runs (`409`). When `span_id` matches an existing span in the run, updates that span in place (e.g. `'running'` -> `'ok' | 'retry' | 'error'`); an unknown valid `span_id` creates a new span with that id (`span_id` rejects whitespace/control chars or secret-like tokens with `400`). `board_id` and `node_id` must be provided as a valid pair (single-sided returns `400`); when both are omitted and `files[]` is given, auto-matches the best board node via normalized anchor paths.
+  - `POST /api/runs/:runId/finish[?project_id=...]` with `{ status: 'ok' | 'error' | 'cancelled', summary?, total_duration_ms?, total_cost_label? }` -> `200 { run, runs }` (auto-closes still-running spans as `'ok'` on ok finish or `'skipped'` otherwise with computed `duration_ms`; duplicate finish returns `409`).
   - `DELETE /api/runs/:runId[?project_id=...]` -> `200 { deleted: true, runs }` (`400` for auto-synthesized `session` runs)
 - **MCP Tools** (all accept optional `project_id` to pin writes):
   - `start_run`, `record_span`, `finish_run`, `list_runs`
