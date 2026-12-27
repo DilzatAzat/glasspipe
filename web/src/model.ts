@@ -49,6 +49,30 @@ export function subtitle(n: Step) {
     )[0]
   )
 }
+export function journeySubtitle(n: Step) {
+  for (const field of [n.spec?.responsibility, n.outcome, n.trigger, n.detail?.summary]) {
+    const first = field
+      ?.trim()
+      .split(/[。；！？;\n]|\.\s/)[0]
+      .trim()
+    if (!first || first === title(n)) continue
+    // Keep a short complete clause, rather than wrapping long descriptions over the next row.
+    const clause = first.split(/[，,]/)[0]
+    return first.length > 18 && clause.length >= 7 ? clause : first
+  }
+  return ''
+}
+
+export function effectLabel(n: Step) {
+  switch (n.state_effect) {
+    case 'return':
+      return `↺ 回到${n.return_target?.trim() || '首页'}`
+    case 'inline':
+      return '⟳ 原地生效'
+    case 'silent':
+      return '静默忽略'
+  }
+}
 export function planned(s: SnapshotPayload, b: Board, n: Step) {
   return n.planned || s.node_freshness[`${b.board_id}:${n.id}`]?.state === 'planned'
 }

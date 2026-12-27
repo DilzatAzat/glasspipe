@@ -60,7 +60,7 @@ export function BoardHeader({ graph, actions, go, menu, setMenu, list, toggle }:
         <button title="目录" aria-label="目录" onClick={() => pop('index')}>
           <PanelLeft size={18} />
         </button>
-        <button className="brand" onClick={() => go(graph.roots[0]?.board_id || '')}>
+        <button className="brand" onClick={() => go(graph.home?.board_id || '')}>
           <img src="/pipeline.svg" width="31" alt="" />
           <span>Glasspipe</span>
         </button>

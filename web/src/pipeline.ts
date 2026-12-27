@@ -2,6 +2,17 @@ export type NodeStatus = 'todo' | 'in_progress' | 'blocked' | 'done'
 
 export type NodeKind = 'module' | 'page' | 'action' | 'branch' | 'outcome' | 'error'
 export type BoardViewMode = 'architecture' | 'tree'
+export const BOARD_DIMENSIONS = ['journey', 'architecture'] as const
+export type BoardDimension = (typeof BOARD_DIMENSIONS)[number]
+export const STATE_EFFECTS = ['navigate', 'return', 'inline', 'silent'] as const
+export type StateEffect = (typeof STATE_EFFECTS)[number]
+
+export interface TraceStep {
+  stage: string
+  title: string
+  detail?: string
+  anchor_id?: string
+}
 
 export interface ErrorCase {
   anchor_id?: string
@@ -44,6 +55,9 @@ export interface LiveAgentEvent {
 }
 
 export interface PipelineNode {
+  state_effect?: StateEffect
+  return_target?: string
+  trace?: TraceStep[]
   planned?: boolean
   short_title?: string
   anchors?: CodeAnchor[]
@@ -68,6 +82,7 @@ export interface PipelineNode {
 }
 
 export interface PipelineBoard {
+  dimension?: BoardDimension
   board_id: string
   title: string
   description?: string

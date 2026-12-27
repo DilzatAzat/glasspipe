@@ -19,6 +19,7 @@ import type {
   PipelineNode,
   SearchHit,
   SnapshotPayload,
+  TraceStep,
 } from './pipeline'
 import type { BoardActions } from './useBoards'
 import { errorIndex, location, previewKey, targetFor, targets, type Evidence, type Target } from './anchors'
@@ -231,6 +232,45 @@ export function NodeInspector(props: Props) {
   )
 }
 
+function TraceTimeline({
+  steps,
+  links,
+  selected,
+  open,
+}: {
+  steps: TraceStep[]
+  links: Map<string, Target>
+  selected?: string
+  open: (id: string) => void
+}) {
+  return (
+    <section className="trace" aria-label="黑盒透视">
+      <h3>黑盒透视 · 幕后经过这几步</h3>
+      <ol>
+        {steps.map(({ stage, title, detail, anchor_id: id }, i) => {
+          const target = id && links.get(id)
+          return (
+            <li key={i}>
+              <span className="trace-number" aria-hidden="true">
+                {i + 1}
+              </span>
+              <span className="trace-stage">{stage}</span>
+              <strong>{title}</strong>
+              {detail && <p>{detail}</p>}
+              {target && id && (
+                <button title={target.path} aria-pressed={selected === id} onClick={() => open(id)}>
+                  <CodeXml size={14} />
+                  看代码 <code>{location(target.path.split('/').pop()!, target.focus_line)}</code>
+                </button>
+              )}
+            </li>
+          )
+        })}
+      </ol>
+    </section>
+  )
+}
+
 function Work({
   board,
   node,
@@ -263,6 +303,18 @@ function Work({
     [evidence, record] = useState<Evidence>(),
     [selected, pick] = useState<number>()
   const files = plan || s.is_demo ? [] : targets(node, fresh)
+  // An explicit trace click follows that step's own symbol/text, even while the
+  // instruction and its copied evidence stay scoped to one error message.
+  const [trace, setTrace] = useState<{ id: string; serial: number }>()
+  const [traceLine, setTraceLine] = useState<number>()
+  const links = new Map<string, Target>()
+  if (!s.is_demo && node.trace?.length)
+    for (const a of node.anchors ?? []) {
+      if (!a.id) continue
+      const resolved = fresh?.resolved_anchors?.find((r) => r.anchor_id === a.id && r.path === a.path)
+      links.set(a.id, { ...a, ...resolved, anchor_id: a.id })
+    }
+  const step = panel === 'trace' && trace ? links.get(trace.id) : undefined
   const original = targetFor(
     files,
     single,
@@ -366,17 +418,39 @@ function Work({
   }
   return (
     <>
-      {(file || canDiff) && (
+      {!!node.trace?.length && (
+        <TraceTimeline
+          steps={node.trace}
+          links={links}
+          selected={step?.anchor_id}
+          open={(id) => {
+            setTrace((prev) => ({ id, serial: (prev?.serial ?? 0) + 1 }))
+            setTraceLine(undefined)
+            show('trace')
+          }}
+        />
+      )}
+      {(file || canDiff || step) && (
         <section className="source">
           <div className="file-row">
             <CodeXml size={17} />
-            <code title={file?.path ?? paths[0]}>
-              {file ? location(file.path.split('/').pop()!, sourceLine(file)) : paths[0]}
+            <code title={step?.path ?? file?.path ?? paths[0]}>
+              {step
+                ? location(step.path.split('/').pop()!, traceLine ?? step.focus_line)
+                : file
+                  ? location(file.path.split('/').pop()!, sourceLine(file))
+                  : paths[0]}
             </code>
-            {file && (
-              <button aria-expanded={panel === 'code'} onClick={() => show(panel === 'code' ? '' : 'code')}>
-                看原文 <ChevronRight size={14} />
+            {step ? (
+              <button aria-expanded="true" onClick={() => show('')}>
+                收起代码
               </button>
+            ) : (
+              file && (
+                <button aria-expanded={panel === 'code'} onClick={() => show(panel === 'code' ? '' : 'code')}>
+                  看原文 <ChevronRight size={14} />
+                </button>
+              )
             )}
             {canDiff && (
               <button aria-expanded={panel === 'diff'} onClick={() => show(panel === 'diff' ? '' : 'diff')}>
@@ -385,6 +459,16 @@ function Work({
               </button>
             )}
           </div>
+          {step && (
+            <CodePreview
+              key={JSON.stringify([trace?.serial, previewKey(step, traceLine)])}
+              projectRequest={actions.projectRequest}
+              target={step}
+              explicitLine={traceLine ?? step.focus_line}
+              onLine={setTraceLine}
+              reveal
+            />
+          )}
           {panel === 'code' && file && files.length > 1 && (
             <select
               aria-label="选择关联源码"
