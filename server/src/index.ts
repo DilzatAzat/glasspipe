@@ -134,7 +134,8 @@ async function main(): Promise<void> {
       if (req.method === 'POST') {
         const writable = manager.writableContext(ctx);
         const input = validateNewRequest(await readBody(req));
-        const request = await writable.requests.create(input, writable.store.boardsView());
+        const head = writable.dir ? (await readGitState(writable.dir, []).catch(() => null))?.head ?? null : null;
+        const request = await writable.requests.create(input, writable.store.boardsView(), head);
         manager.requestsChanged(writable);
         return sendJson(res, 201, { request, requests: writable.requests.list() });
       }

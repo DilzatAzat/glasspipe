@@ -10,7 +10,7 @@
 
 ## 30 秒启动
 
-需要 Node.js 18+ 和 git。
+需要 Node.js 20.19+（或 22.12+）和 git。
 
 ```bash
 git clone https://github.com/DilzatAzat/glasspipe.git

@@ -26,7 +26,7 @@ const MAX_ENTRIES = 2_000;
 
 export class FileAccessError extends Error {
   constructor(
-    readonly status: 400 | 403 | 404 | 415,
+    readonly status: 400 | 403 | 404 | 415 | 500,
     message: string,
   ) {
     super(message);

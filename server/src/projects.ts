@@ -440,6 +440,46 @@ export class ProjectManager {
     return ctx;
   }
 
+  /**
+   * Context for an explicit project_id, independent of which project the page shows (MCP
+   * calls carry it across a claim -> edit -> complete chain). Omitted means the active
+   * project, for older clients. A registered project that was never opened gets its own
+   * context (store, requests, freshness) without a watcher; concurrent callers share one.
+   */
+  async contextFor(projectId?: string | null): Promise<ProjectContext> {
+    const id = projectId?.trim();
+    if (!id) return this.activeCtx;
+    if (id === this.activeCtx.id) return this.activeCtx;
+    const existing = this.contexts.get(id);
+    if (existing) return existing;
+    if (id !== DEMO_ID && !this.registry.has(id)) {
+      throw new ProjectError(404, `Unknown project_id: ${id}. Call get_cold_start_context to see the active project.`);
+    }
+    let pending = this.opening.get(id);
+    if (!pending) {
+      pending = this.buildContext(id)
+        .then((ctx) => {
+          // A concurrent activate() may have registered its own context first; keep that one.
+          const winner = this.contexts.get(id) ?? ctx;
+          if (winner === ctx) {
+            this.contexts.set(id, ctx);
+            this.summaries.delete(id);
+          }
+          return winner;
+        })
+        .finally(() => this.opening.delete(id));
+      this.opening.set(id, pending);
+    }
+    return pending;
+  }
+
+  /** contextFor, refusing the read-only demo. */
+  async writableContextFor(projectId?: string | null): Promise<ProjectContext> {
+    return this.writableContext(await this.contextFor(projectId));
+  }
+
+  private readonly opening = new Map<string, Promise<ProjectContext>>();
+
   /** 409 when a caller-supplied project_id no longer names the pinned context. */
   assertProject(ctx: ProjectContext, projectId: string | null | undefined): void {
     if (projectId !== null && projectId !== undefined && projectId !== ctx.id) {
@@ -490,6 +530,8 @@ export class ProjectManager {
    * write queue per file); its boards are re-read from disk so the switch reflects the file.
    */
   private async openContext(id: string): Promise<ProjectContext> {
+    // An MCP call may be opening this project right now; reuse it (one store per project).
+    if (this.opening.has(id)) await this.opening.get(id)!.catch(() => undefined);
     const existing = this.contexts.get(id);
     if (!existing) return this.buildContext(id);
     if (existing.isDemo || !existing.dir) return existing;

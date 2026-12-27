@@ -153,27 +153,33 @@ export async function fileDiff(projectDir: string, requested: string, baseParam:
 
 async function runDiff(root: string, rel: string, base: string): Promise<FileDiffResponse> {
   const res = await git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', base, '--', rel]);
-  if (res.code !== 0 && !res.overflow) return { ...empty(rel), base_commit: base };
+  // A failure is not "no changes": the reviewer must see that the diff could not be read.
+  if (res.code !== 0 && !res.overflow) throw new FileAccessError(500, 'Failed to compute git diff');
   return finish(rel, base, res.stdout, res.overflow);
 }
 
+function placeholder(rel: string, base: string | null, why: string): FileDiffResponse {
+  return { path: rel, base_commit: base, has_changes: true, truncated: true, diff: `新文件（${why}），不显示内容`, stats: { additions: 0, deletions: 0 } };
+}
+
 async function untrackedPreview(target: string, rel: string, base: string | null): Promise<FileDiffResponse> {
+  let size: number;
+  try {
+    const st = await lstat(target);
+    if (!st.isFile()) return placeholder(rel, base, '不是普通文件');
+    size = st.size;
+  } catch {
+    throw new FileAccessError(500, 'Failed to read the new file');
+  }
+  // Check the size before reading, so a huge untracked file is never loaded into memory.
+  if (size > NEW_FILE_MAX_BYTES) return placeholder(rel, base, '过大');
   let buf: Buffer;
   try {
     buf = await readFile(target);
   } catch {
-    return { ...empty(rel), base_commit: base };
+    throw new FileAccessError(500, 'Failed to read the new file');
   }
-  if (buf.length > NEW_FILE_MAX_BYTES || looksBinary(buf.subarray(0, 8192))) {
-    return {
-      path: rel,
-      base_commit: base,
-      has_changes: true,
-      truncated: true,
-      diff: `新文件（${buf.length > NEW_FILE_MAX_BYTES ? '过大' : '二进制'}），不显示内容`,
-      stats: { additions: 0, deletions: 0 },
-    };
-  }
+  if (looksBinary(buf.subarray(0, 8192))) return placeholder(rel, base, '二进制');
   const body = buf.toString('utf8').replace(/\n$/, '');
   const lines = body === '' ? [] : body.split(/\r?\n/);
   const header = [`--- /dev/null`, `+++ b/${rel}`, `@@ -0,0 +1,${lines.length} @@`];

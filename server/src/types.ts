@@ -318,6 +318,12 @@ export interface AiRequest {
   state: AiRequestState;
   claimed_by?: string | null;
   result_summary?: string | null;
+  /** HEAD when the request was created, re-stamped on each claim: the review diff baseline. */
+  base_commit?: string | null;
+  /** Files the agent reported changing in complete_request. */
+  files_changed?: string[];
+  /** Starts at 1 and increases on every change; PATCH may pass expected_revision. */
+  revision: number;
   created_at: string;
   updated_at: string;
 }
