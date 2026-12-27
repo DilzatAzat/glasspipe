@@ -9,6 +9,7 @@ import { readGitState } from './freshness.js';
 import type { ProjectContext, ProjectManager } from './projects.js';
 import { StoreError, type MutationResult } from './store.js';
 import { cleanFiles } from './requests.js';
+import { validateFinish, validateNewRun, validateSpan } from './runs.js';
 import {
   AI_REQUEST_STATES,
   BOARD_DIMENSIONS,
@@ -26,6 +27,7 @@ import {
   type PipelineEdge,
   type PipelineNode,
 } from './types.js';
+import { RUN_STATUSES, SPAN_STATUSES, TOOL_KINDS } from './types.js';
 
 export type MutatingTool = 'sync_pipeline' | 'upsert_nodes' | 'assign_task' | 'update_node' | 'log_detail';
 
@@ -1066,6 +1068,127 @@ export function createMcpServer(manager: ProjectManager): McpServer {
         const request = await ctx.requests.complete(args.request_id, args.summary.trim(), cleanFiles(args.files_changed), args.expected_revision);
         manager.requestsChanged(ctx);
         return ok({ project_id: ctx.id, request, next: 'Waiting for the engineer to confirm on the map.' });
+      }),
+  );
+
+  // ---------------------------------------------------------------------------
+  // V1.2 Harness runs (docs/CONTRACT.md §6.2)
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    'start_run',
+    {
+      title: 'Start a run',
+      description:
+        'Start recording one execution of a harness, pipeline or task (运行白盒), so the engineer can watch every tool call ' +
+        'on the map. Returns run.id (e.g. "RUN-03"); pass it to record_span for each step and to finish_run at the end. ' +
+        'Local Claude Code / Codex tool calls are already captured automatically; use this for runs you want named and kept.',
+      inputSchema: {
+        project_id: projectId.optional(),
+        harness: z.string().trim().min(1).max(80).describe('Who runs it, e.g. "AuditBot E2E", "Tripo Pipeline", "Claude Code".'),
+        title: z.string().trim().min(1).max(200).describe('What this run does, in plain words.'),
+        trigger: z.string().max(2000).optional().describe('What started it, e.g. the user message or the CI job.'),
+      },
+    },
+    (args) =>
+      guarded(async () => {
+        const ctx = await pinWritable(args.project_id);
+        const run = await ctx.runs.start(validateNewRun({ harness: args.harness, title: args.title, trigger: args.trigger }, 'mcp'));
+        manager.runsChanged(ctx);
+        return ok({ project_id: ctx.id, run, next: `Call record_span({ project_id: "${ctx.id}", run_id: "${run.id}", … }) for each step, then finish_run.` });
+      }),
+  );
+
+  server.registerTool(
+    'record_span',
+    {
+      title: 'Record a run step',
+      description:
+        'Add one step (tool call or decision) to a running run, or update a step in place by passing its span_id ' +
+        '(e.g. record it as "running" first, then again with status "ok" / "retry" / "error"). Without board_id/node_id, ' +
+        'files[] is matched to the map node whose code covers them (用户全流程 first). Secrets in the text fields are redacted.',
+      inputSchema: {
+        project_id: projectId.optional(),
+        run_id: z.string().min(1).describe('run.id from start_run.'),
+        span_id: z.string().min(1).max(80).optional().describe('Update this existing step instead of adding one.'),
+        stage: z.string().max(80).optional().describe('e.g. 飞书入口 / 意图判断 / 浏览器实测 / 接口调用 / 质检门禁.'),
+        tool_kind: z.enum(TOOL_KINDS).describe('mcp / http / cli / browser / llm / file / feishu / db / other.'),
+        tool_name: z.string().trim().min(1).max(200).describe('e.g. "POST /v3/task", "Playwright.click", "Edit".'),
+        title: z.string().trim().min(1).max(200).describe('What this step does, in plain words.'),
+        input_summary: z.string().max(2000).optional().describe('Key input; do not paste secrets.'),
+        output_summary: z.string().max(2000).optional().describe('Key output or the error.'),
+        decision_reason: z.string().max(2000).optional().describe('Why this branch or tool was chosen.'),
+        status: z.enum(SPAN_STATUSES).optional().describe('Defaults to "ok".'),
+        board_id: z.string().nullable().optional().describe('Map board this step belongs to; omit to match from files.'),
+        node_id: z.string().nullable().optional(),
+        files: z.array(z.string().min(1)).max(50).optional().describe('Repo-relative files this step read or changed.'),
+        duration_ms: z.number().min(0).nullable().optional(),
+        cost_label: z.string().max(80).nullable().optional().describe('e.g. "12 credits", "1.8k tokens".'),
+      },
+    },
+    (args) =>
+      guarded(async () => {
+        const ctx = await pinWritable(args.project_id);
+        const { run_id, project_id: _p, ...body } = args;
+        const { span, run } = await ctx.runs.recordSpan(run_id, validateSpan(body), ctx.store.boardsView());
+        manager.runsChanged(ctx);
+        return ok({ project_id: ctx.id, run_id: run.id, span, step_count: run.spans.length });
+      }),
+  );
+
+  server.registerTool(
+    'finish_run',
+    {
+      title: 'Finish a run',
+      description: 'Close a run with its outcome. Steps still "running" become "ok" (run ok) or "skipped" (run error / cancelled).',
+      inputSchema: {
+        project_id: projectId.optional(),
+        run_id: z.string().min(1),
+        status: z.enum(RUN_STATUSES).exclude(['running']).describe('ok / error / cancelled.'),
+        summary: z.string().max(2000).optional().describe('One or two sentences: what happened and the result.'),
+        total_duration_ms: z.number().min(0).nullable().optional().describe('Defaults to the time since start_run.'),
+        total_cost_label: z.string().max(80).nullable().optional(),
+      },
+    },
+    (args) =>
+      guarded(async () => {
+        const ctx = await pinWritable(args.project_id);
+        const { run_id, project_id: _p, ...body } = args;
+        const run = await ctx.runs.finish(run_id, validateFinish(body));
+        manager.runsChanged(ctx);
+        return ok({ project_id: ctx.id, run });
+      }),
+  );
+
+  server.registerTool(
+    'list_runs',
+    {
+      title: 'List runs',
+      description:
+        'Runs of the project, newest first: runs reported with start_run / REST, and runs captured automatically from ' +
+        'local Claude Code / Codex sessions (source "session", read-only). Pass run_id for one run with all its steps.',
+      inputSchema: {
+        project_id: projectId.optional(),
+        run_id: z.string().min(1).optional(),
+        status: z.enum(RUN_STATUSES).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    (args) =>
+      guarded(async () => {
+        const ctx = await manager.contextFor(args.project_id);
+        const runs = manager.runsOf(ctx);
+        if (args.run_id) {
+          const run = runs.find((r) => r.id === args.run_id);
+          if (!run) throw new StoreError(`Run "${args.run_id}" not found. Runs: ${runs.map((r) => r.id).join(', ') || '(none)'}.`);
+          return ok({ project_id: ctx.id, run });
+        }
+        const list = args.status ? runs.filter((r) => r.status === args.status) : runs;
+        // Steps are omitted from the list to keep it short; ask for one run_id to see them.
+        return ok({
+          project_id: ctx.id,
+          runs: list.map(({ spans, ...r }) => ({ ...r, step_count: spans.length, last_step: spans.at(-1)?.title ?? null })),
+        });
       }),
   );
 

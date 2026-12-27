@@ -25,6 +25,7 @@ Every Glasspipe tool takes an optional `project_id`. Get it once at the start of
 | "先梳理一下要做的 X，先画蓝图暂不写代码" | Follow `design_blueprint`, or **Blueprint a new project or feature** |
 | "处理我在地图标的那处" / `/glasspipe_next` | Follow `glasspipe_next`, or **Handle a marked change** |
 | You just changed code in a mapped repo | **Keep the map in sync** (always, without being asked) |
+| You run a harness, E2E check or multi-step pipeline the engineer wants to watch ("把这次运行记到 Glasspipe") | **Report a run** |
 
 ## Map an existing project
 
@@ -90,6 +91,20 @@ Engineers click a card or one error on the map, write what they want, and press 
 6. Never mark a request `done` yourself. The engineer confirms it on the map, or sends it back to `open` with a new instruction.
 
 `list_requests({ state })` shows the queue (`open`, `claimed`, `review`, `done`).
+
+## Report a run (运行白盒)
+
+The map shows the rails; a run shows one train going down them: every tool call in order, with its input, output, why it was chosen, status, duration and cost. Engineers watch it live in the 「运行白盒」 tab and replay it on the map.
+
+- Your own Claude Code / Codex tool calls in this repo are captured automatically as read-only `session` runs. You do not need to report them.
+- For a named run (a harness, an E2E suite, a pipeline, a long multi-step task):
+  1. `start_run({ project_id, harness, title, trigger? })` → keep `run.id`.
+  2. For each step, `record_span({ project_id, run_id, tool_kind, tool_name, title, stage?, input_summary?, output_summary?, decision_reason?, status?, files?, duration_ms?, cost_label? })`. `tool_kind` is one of `mcp`, `http`, `cli`, `browser`, `llm`, `file`, `feishu`, `db`, `other`. Pass `files` (repo-relative) and Glasspipe links the step to the map node whose code covers them (用户全流程 first); pass `board_id` / `node_id` to choose the node yourself.
+  3. A slow step: record it with `status: "running"`, then call `record_span` again with the same `span_id` and `status: "ok"`, `"retry"` or `"error"`. It is updated in place.
+  4. `finish_run({ project_id, run_id, status: "ok" | "error" | "cancelled", summary?, total_cost_label? })`. Steps still running are closed for you.
+- Summaries are short and plain: the key input, the key output or error, one line of reasoning. Text is secret-redacted before it is stored, but do not paste tokens or passwords on purpose.
+- Harnesses without MCP report the same steps over HTTP: `POST /api/runs`, `POST /api/runs/<id>/spans`, `POST /api/runs/<id>/finish` (each with `?project_id=`).
+- `list_runs({ project_id, run_id? })` reads runs back. The demo project is read-only.
 
 ## Keep the map in sync after you change code
 

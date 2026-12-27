@@ -12,6 +12,8 @@ type TrackedSocket = WebSocket & { isAlive?: boolean };
 export class WsHub {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   private readonly heartbeat: NodeJS.Timeout;
+  /** Last session-run payload sent per project, so unchanged polls do not re-send runs. */
+  private readonly lastSessionRuns = new Map<string, string>();
 
   constructor(private readonly manager: ProjectManager) {
     this.wss.on('connection', (ws: TrackedSocket) => this.onConnection(ws));
@@ -67,6 +69,17 @@ export class WsHub {
   }
 
   /** Request queue changed (docs/CONTRACT.md §1.4). */
+  /** Reported runs changed (docs/CONTRACT.md §6.1). Includes synthesized session runs. */
+  broadcastRuns(ctx: ProjectContext): void {
+    if (ctx !== this.manager.active()) return;
+    this.sendAll({
+      type: 'runs_updated',
+      project_id: ctx.id,
+      runs: this.manager.runsOf(ctx),
+      timestamp: new Date().toISOString(),
+    });
+  }
+
   broadcastRequests(ctx: ProjectContext): void {
     if (ctx !== this.manager.active()) return;
     this.sendAll({
@@ -90,6 +103,12 @@ export class WsHub {
       projects: this.manager.projects(),
       timestamp: new Date().toISOString(),
     });
+    // Runs synthesized from local sessions follow the live events; push them only when they move.
+    const sig = JSON.stringify(this.manager.runsOf(ctx).filter((r) => r.source === 'session'));
+    if (sig !== this.lastSessionRuns.get(ctx.id)) {
+      this.lastSessionRuns.set(ctx.id, sig);
+      this.broadcastRuns(ctx);
+    }
   }
 
   close(): Promise<void> {
