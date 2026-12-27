@@ -133,7 +133,30 @@ export interface LiveActivity {
   node_matches: Record<string, NodeLiveActivity>
 }
 
+export interface ResolveProjectResponse {
+  project_id: string
+  project_name: string
+  project_dir: string | null
+  is_demo: boolean
+  created: boolean
+  url: string
+}
+
+export interface ProjectsListResponse {
+  default_project_id: string | null
+  active_project_id: string | null
+  projects: ProjectSummary[]
+}
+
+export interface ApiErrorBody {
+  error: string
+  code: string
+  project_id?: string
+  retryable?: boolean
+}
+
 export interface ProjectSummary {
+  online?: boolean
   project_id: string
   project_name: string
   project_dir: string | null
@@ -243,7 +266,13 @@ export interface SearchHit {
   anchor?: { path: string; line?: number; text?: string; symbol?: string }
 }
 
+export type IndexState = 'loading' | 'ready' | 'failed'
+
 export interface SnapshotPayload {
+  instance_id?: string
+  stream_id?: string
+  seq?: number
+  index_state?: IndexState
   requests: AiRequest[]
   runs?: HarnessRun[]
   mcp_connected: boolean

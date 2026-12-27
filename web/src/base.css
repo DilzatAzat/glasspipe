@@ -253,12 +253,23 @@ kbd {
   overflow-wrap: anywhere;
   animation: appear 0.16s;
 }
+main.projects {
+  position: static;
+  margin: auto;
+}
 .projects {
   left: min(12vw, 4vw + 90px);
 }
 .more {
   right: 2vw;
 }
+.projects a {
+  display: flex;
+  align-items: center;
+  text-decoration: none;
+  color: var(--blue);
+}
+.projects a,
 .popover button {
   justify-content: space-between;
   text-align: left;
@@ -266,6 +277,7 @@ kbd {
   padding: 8px;
   border-radius: 6px;
 }
+.projects a:hover,
 .popover button:hover,
 .search-results button[aria-selected='true'] {
   background: #eef4ff;

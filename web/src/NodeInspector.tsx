@@ -15,6 +15,7 @@ import { planned, title } from './model'
 import { focusPhase, sortSpans, type WorkRun, phaseStatus, RUN_STATUS_LABELS } from './runs'
 import { SpanFacts } from './SpanFacts'
 import { SourcePanel } from './SourcePanel'
+import { projectPrompt } from './projectPrompt'
 import { IntentComposer } from './IntentComposer'
 import { DiffFiles, validCommit, RequestReview, ReviewActions } from './RequestReview'
 import { Button } from './ui'
@@ -328,6 +329,7 @@ export function NodeInspector(props: Props) {
           <IntentComposer
             key={String(index)}
             snapshot={s}
+            projectContext={`${projectPrompt(s)}\n若使用 HTTP，先 GET ${window.location.origin}/api/boards?project_id=${encodeURIComponent(s.project_id)} 核对项目，每次请求均保留该项目参数。`}
             {...{ actions, board, node, index, scope, plan, drafts }}
             file={original}
             evidence={original && evidence?.key === previewKey(original) ? evidence : undefined}

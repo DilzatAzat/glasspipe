@@ -1,330 +1,319 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { AiRequest, HarnessRun, LiveActivity, PipelineBoard, SnapshotPayload } from './pipeline'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { mergeFrame, sameStream } from './boardStream'
+import type {
+  AiRequest,
+  ProjectSummary,
+  ProjectsListResponse,
+  ResolveProjectResponse,
+  SnapshotPayload,
+} from './pipeline'
+import { pushProjectUrl } from './projectRoute'
+import { ApiError, browserTransport, type BoardMessage, type Transport } from './transport'
 
-export const api = (import.meta.env.VITE_API_URL || 'http://localhost:3100')
-  .replace(/\/+$/, '')
-  .replace(/\/api\/boards$/, '')
-const socketUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:3100/ws'
-
-type SocketMessage = Partial<SnapshotPayload> & {
-  type: 'snapshot' | 'activity_updated' | 'board_updated' | 'requests_updated' | 'runs_updated' | 'pong'
-  timestamp?: string
-  activity?: LiveActivity | null
-  board?: PipelineBoard
-}
 export type Connection = 'connected' | 'reconnecting' | 'disconnected'
-export type ProjectTarget = { project_id?: string; project_dir?: string }
+export type ProjectTarget = { project_id: string } | { project_dir: string }
 export type BoardActions = ReturnType<typeof useBoards>
 
-export const switchedMessage = '项目已切换，请在最新项目中重新确认操作。'
-
-async function requestJSON<T>(
-  path: string,
-  init?: RequestInit,
-  onConflict?: (switched: boolean) => void,
-): Promise<T> {
-  const response = await fetch(api + path, { cache: 'no-store', ...init })
-  if (!response.ok) {
-    const body = await response.json().catch(() => null)
-    if (response.status === 409 && onConflict) {
-      // Queue conflicts and a project switch share the same HTTP status.
-      const switched =
-        !path.startsWith('/api/requests') || !body?.error || body.error === 'Active project changed'
-      onConflict(switched)
-      if (switched) throw new Error(switchedMessage)
-      throw new Error(
-        init?.method === 'POST' ? '待办已满，请先处理未完成的要求。' : '待办已更新，请查看最新状态后再操作。',
-      )
-    }
-    throw new Error(body?.error || `请求失败 (${response.status})`)
-  }
-  return response.json()
+interface View {
+  snapshot?: SnapshotPayload
+  connection: Connection
+  routeError?: ApiError
+  notice?: string
+  failed?: boolean
 }
+const initial: View = { connection: 'reconnecting' }
+const restartNotice = '项目服务已重启，正在同步。未自动重发写入操作，请先核对结果。'
+const cancelled = () => new DOMException('项目已重新加载', 'AbortError')
+const serviceCodes = ['DAEMON_DRAINING', 'ACCESS_DENIED']
+const projectCodes = ['PROJECT_OFFLINE', 'PROJECT_UNKNOWN', ...serviceCodes]
+const routeCodes = ['INVALID_SELECTOR', ...projectCodes]
 
-// Only legacy snapshots without structured anchors need module_path parsing.
-function legacyAnchors(modulePath = '') {
-  const paths = modulePath.split(/[+,]/).map((path) =>
-    path
-      .trim()
-      .replace(/\\/g, '/')
-      .replace(/\s*[（(][^()（）]*[)）]$/, '')
-      .replace(/#.*$/, '')
-      .replace(/:\d+(:\d+)?$/, '')
-      .replace(/^(\.\/)+/, '')
-      .replace(/^\/+|\/+$/g, '')
-      .trim(),
-  )
-  return [...new Set(paths)].filter((p) => p && !['.', '*', '**'].includes(p)).map((path) => ({ path }))
-}
-
-function normalize(boards: SnapshotPayload['boards']) {
-  return Object.fromEntries(
-    Object.entries(boards).map(([id, board]) => [
-      id,
-      {
-        ...board,
-        view_mode:
-          board.view_mode ?? (board.dimension === 'journey' || id === 'journey' ? 'tree' : 'architecture'),
-        edges: board.edges ?? [],
-        nodes: board.nodes.map((n) => {
-          const anchors = n.anchors?.length ? n.anchors : legacyAnchors(n.module_path ?? '')
-          return {
-            ...n,
-            anchors,
-          }
-        }),
-      },
-    ]),
-  )
-}
-
-function snapshotOf(data: Partial<SnapshotPayload>): SnapshotPayload {
-  return {
-    version: 1,
-    requests: data.requests ?? [],
-    runs: data.runs ?? [],
-    mcp_connected: data.mcp_connected ?? false,
-    mcp_clients: data.mcp_clients ?? [],
-    project_id: data.project_id ?? data.project_dir ?? data.project_name ?? '',
-    project_name: data.project_name ?? '当前项目',
-    project_dir: data.project_dir ?? null,
-    projects: data.projects ?? [],
-    is_demo: data.is_demo ?? false,
-    head_commit: data.head_commit ?? null,
-    boards: normalize(data.boards ?? {}),
-    node_freshness: data.node_freshness ?? {},
-    cold_start: data.cold_start ?? null,
-    live_activity: data.live_activity ?? null,
-  }
-}
-
-// Reject stale payloads as a unit: projects, freshness and matches describe the same boards.
-function olderBoards(prev: SnapshotPayload, incoming: SnapshotPayload['boards']) {
-  return Object.entries(incoming).some(
-    ([id, b]) => Date.parse(prev.boards[id]?.updated_at) > Date.parse(b.updated_at),
-  )
-}
-
-function replaceSnapshot(prev: SnapshotPayload | undefined, next: SnapshotPayload) {
-  return prev?.project_id === next.project_id && olderBoards(prev, next.boards) ? prev : next
-}
-
-function applyUpdate(prev: SnapshotPayload, message: SocketMessage): SnapshotPayload {
-  if (message.project_id && message.project_id !== prev.project_id) return prev
-  const boards = message.boards ?? (message.board ? { [message.board.board_id]: message.board } : null)
-  if (boards && olderBoards(prev, boards)) return prev
-  if (
-    message.activity &&
-    prev.live_activity &&
-    Date.parse(message.activity.scanned_at) < Date.parse(prev.live_activity.scanned_at)
-  )
-    return prev
-  return {
-    ...prev,
-    requests: message.requests ?? prev.requests,
-    runs: message.runs ?? prev.runs ?? [],
-    mcp_clients: message.mcp_clients ?? prev.mcp_clients,
-    mcp_connected: message.mcp_connected ?? prev.mcp_connected,
-    boards: message.boards
-      ? normalize(message.boards)
-      : boards
-        ? { ...prev.boards, ...normalize(boards) }
-        : prev.boards,
-    projects: message.projects ?? prev.projects,
-    head_commit: message.head_commit === undefined ? prev.head_commit : message.head_commit,
-    node_freshness: message.node_freshness ?? prev.node_freshness,
-    live_activity:
-      message.activity !== undefined
-        ? message.activity
-        : message.live_activity !== undefined
-          ? message.live_activity
-          : prev.live_activity,
-  }
-}
-
-export function useBoards() {
-  const [snapshot, setSnapshot] = useState<SnapshotPayload>()
-  const [connection, setConnection] = useState<Connection>('reconnecting')
-  const [failed, setFailed] = useState(false)
-  const [projectChanged, setProjectChanged] = useState(false)
-  const generation = useRef(0)
-  const conflictRefresh = useRef<Promise<void> | undefined>(undefined)
-  const pendingRead = useRef<AbortController | undefined>(undefined)
-  const reload = useRef<() => Promise<void>>(async () => {})
-
-  // Bind the originating workspace, not whichever project is active when a write finishes.
-  const projectId = snapshot?.project_id
-  const projectRequest = useCallback(
-    <T>(path: string, init?: RequestInit) => {
-      if (!projectId) throw new Error('尚未加载项目')
-      const url = new URL(path, window.location.origin)
-      url.searchParams.set('project_id', projectId)
-      return requestJSON<T>(url.pathname + url.search, init, (switched) => {
-        if (switched) setProjectChanged(true)
-        // Never replay a rejected mutation against the newly active project.
-        conflictRefresh.current ??= reload.current().finally(() => {
-          conflictRefresh.current = undefined
-        })
-      })
-    },
-    [projectId],
-  )
-
+// The registry can change without a broadcast to this project. Read it only
+// while a selector is visible and keep the snapshot list as a fallback.
+export function useProjectList(enabled: boolean, transport: Transport = browserTransport) {
+  const [projects, setProjects] = useState<ProjectSummary[]>()
   useEffect(() => {
-    let socket: WebSocket | undefined
-    let attempt = 0
-    let retry: number | undefined
-    let heartbeat: number | undefined
-    let deadline: number | undefined
-    // Replay pushes that arrive while the REST fallback is in flight. In
-    // particular, a reconnect must not restore an obsolete project or overlay.
-    let updates: SocketMessage[] = []
-
-    async function hydrate() {
-      pendingRead.current?.abort()
-      const controller = new AbortController()
-      pendingRead.current = controller
-      updates = []
-      const timeout = window.setTimeout(() => controller.abort(), 8000)
-      try {
-        const data = await requestJSON<SnapshotPayload>('/api/boards', { signal: controller.signal })
-        if (!data.boards) throw new Error('无效的快照')
-        if (pendingRead.current !== controller) return
-        const next = updates.reduce(applyUpdate, snapshotOf(data))
-        setSnapshot((prev) => replaceSnapshot(prev, next))
-        setFailed(false)
-      } catch {
-        if (pendingRead.current === controller) setFailed(true)
-      } finally {
-        clearTimeout(timeout)
-        if (pendingRead.current === controller) pendingRead.current = undefined
-      }
+    if (!enabled) {
+      setProjects(undefined)
+      return
     }
-    reload.current = hydrate
+    const controller = new AbortController()
+    const { signal } = controller
+    transport
+      .request<ProjectsListResponse>('/api/projects', { signal })
+      .then(({ projects }) => {
+        if (!signal.aborted) setProjects(projects)
+      })
+      .catch(() => {
+        if (!signal.aborted) setProjects(undefined)
+      })
+    return () => controller.abort()
+  }, [enabled, transport])
+  return enabled ? projects : undefined
+}
 
-    function disconnect() {
-      clearInterval(heartbeat)
-      clearTimeout(deadline)
-      clearTimeout(retry)
-      if (socket) {
-        socket.onopen = socket.onclose = socket.onerror = socket.onmessage = null
-        socket.close()
-        socket = undefined
-      }
-    }
+// Each set of actions belongs to one route lifetime, even across A → B → A.
+function createSession(projectId: string | null, transport: Transport, render: (state: View) => void) {
+  let view = initial
+  let generation = 0
+  let lifetime: AbortController
+  let pending: AbortController | undefined
+  let unsubscribe: (() => void) | undefined
+  let timer: number | undefined
+  let attempt = 0
+  let socketGeneration = 0
+  let baseline = false
+  let confirmations = 0
+  let streamEpoch = 0
+  let resolving = 0
+  let gapThrough: number | undefined
+  const retired = new Set<string>()
+  const streamKey = (s: Partial<SnapshotPayload>) => JSON.stringify([s.instance_id, s.stream_id])
+  const current = (token: number, id: string | null) =>
+    generation === token && projectId === id && !lifetime.signal.aborted
 
-    function reconnect() {
-      disconnect()
-      const online = navigator.onLine
-      setConnection(online ? 'reconnecting' : 'disconnected')
-      if (online) {
-        retry = window.setTimeout(connect, Math.min(1000 * 2 ** attempt++, 30000))
-      }
-    }
+  function patch(change: Partial<View>) {
+    view = { ...view, ...change }
+    render(view)
+  }
+  function disconnect() {
+    socketGeneration++
+    baseline = false
+    gapThrough = undefined
+    clearTimeout(timer)
+    unsubscribe?.()
+    unsubscribe = undefined
+  }
+  function stop() {
+    generation++
+    disconnect()
+    pending?.abort()
+    lifetime.abort()
+    window.removeEventListener('online', connect)
+    window.removeEventListener('offline', reconnect)
+  }
+  function showRouteError(error: ApiError) {
+    stop()
+    patch({ snapshot: undefined, connection: 'disconnected', routeError: error })
+  }
 
-    function connect() {
-      disconnect()
-      setConnection(navigator.onLine ? 'reconnecting' : 'disconnected')
-      void hydrate()
-      if (!navigator.onLine) return
-      try {
-        socket = new WebSocket(socketUrl)
-      } catch {
+  function receive(frame: BoardMessage, fromSocket: boolean) {
+    if (frame.project_id !== projectId || retired.has(streamKey(frame))) return
+    if (!baseline && frame.type !== 'snapshot') return
+    const prev = view.snapshot
+    const changed = prev && !sameStream(prev, frame)
+    if (changed && frame.type !== 'snapshot') {
+      if (frame.instance_id && frame.instance_id !== prev.instance_id) {
+        patch({ notice: restartNotice })
         reconnect()
+      }
+      return
+    }
+    const next = mergeFrame(prev, frame)
+    if (next === 'gap') {
+      // A GET started before the gap cannot be relied on to include it.
+      const first = gapThrough === undefined
+      gapThrough = Math.max(gapThrough ?? 0, frame.seq!)
+      if (first) void hydrate()
+      return
+    }
+    // REST may be ahead of this socket's first snapshot. Keep the higher watermark,
+    // but unlock deltas as soon as the socket confirms the same stream.
+    if (fromSocket && !baseline && next) {
+      baseline = true
+      confirmations++
+      attempt = 0
+      patch({ connection: 'connected', failed: false })
+    }
+    if (!next || next === 'confirmed') return
+    if (changed || (gapThrough !== undefined && next.seq! >= gapThrough)) gapThrough = undefined
+    if (changed) {
+      retired.add(streamKey(prev))
+      streamEpoch++
+      if (prev.instance_id !== next.instance_id) patch({ notice: restartNotice })
+    }
+    patch({ snapshot: next, failed: false })
+  }
+
+  async function hydrate(onDefault?: (id: string) => void) {
+    const id = projectId,
+      token = generation,
+      epoch = streamEpoch
+    const confirmed = confirmations,
+      target = gapThrough
+    pending?.abort()
+    const read = new AbortController()
+    pending = read
+    const timeout = window.setTimeout(() => read.abort(), 8000)
+    read.signal.addEventListener('abort', () => clearTimeout(timeout), { once: true })
+    try {
+      const query = id === null ? '' : `?project_id=${encodeURIComponent(id)}`
+      const data = await transport.request<SnapshotPayload>('/api/boards' + query, { signal: read.signal })
+      if (!current(token, id) || pending !== read || epoch !== streamEpoch) return
+      if (!data.boards || !data.project_id || (id !== null && data.project_id !== id))
+        throw new Error('项目不匹配')
+      if (id === null) {
+        projectId = data.project_id
+        onDefault!(projectId)
+        if (!current(token, data.project_id)) return
+      }
+      // Only the socket can replace a live stream. A read racing its first frame may be obsolete.
+      if ((baseline || confirmed !== confirmations) && view.snapshot && !sameStream(view.snapshot, data)) {
+        if (confirmed === confirmations && (target !== undefined || !retired.has(streamKey(data))))
+          reconnect()
         return
       }
-      deadline = window.setTimeout(reconnect, 10000)
-      socket.onclose = socket.onerror = reconnect
-      socket.onopen = () => {
-        clearTimeout(deadline)
-        setConnection('connected')
-        heartbeat = window.setInterval(() => {
-          if (socket?.readyState !== WebSocket.OPEN) return
-          socket.send(JSON.stringify({ type: 'ping' }))
-          deadline = window.setTimeout(reconnect, 8000)
-        }, 15000)
+      receive({ ...data, type: 'snapshot' }, false)
+      if (id === null) subscribe(data.project_id)
+      // Further frames may have skipped ahead while this GET was in flight.
+      if (gapThrough !== undefined) {
+        if (target === gapThrough) reconnect()
+        else void hydrate()
       }
-      // A delayed delta for a different project must not advance this project's clock.
-      let lastSnapshot = 0
-      const lastPush = new Map<string, number>()
-      socket.onmessage = ({ data }) => {
-        let message: SocketMessage
-        try {
-          message = JSON.parse(data)
-        } catch {
-          return
-        }
-        if (message?.type === 'pong') {
-          clearTimeout(deadline)
-          attempt = 0
-          return
-        }
-        if (
-          !message ||
-          !['snapshot', 'board_updated', 'activity_updated', 'requests_updated', 'runs_updated'].includes(
-            message.type,
-          )
-        )
-          return
-        const sent = Date.parse(message.timestamp ?? '')
-        const id = message.project_id ?? ''
-        if (sent < lastSnapshot || sent < (lastPush.get(id) ?? 0)) return
-        if (Number.isFinite(sent)) lastPush.set(id, sent)
-        if (message.type === 'snapshot' && message.boards) {
-          if (Number.isFinite(sent)) lastSnapshot = sent
-          attempt = 0
-          generation.current++
-          pendingRead.current?.abort()
-          pendingRead.current = undefined
-          setFailed(false)
-          const next = snapshotOf(message)
-          setSnapshot((prev) => replaceSnapshot(prev, next))
-        } else {
-          if (pendingRead.current) updates.push(message)
-          setSnapshot((prev) => prev && applyUpdate(prev, message))
-        }
-      }
+    } catch (error) {
+      if (!current(token, id) || pending !== read || epoch !== streamEpoch) return
+      if (confirmed !== confirmations) return
+      if (
+        error instanceof ApiError &&
+        routeCodes.includes(error.code) &&
+        (!error.project_id || !id || error.project_id === id)
+      ) {
+        showRouteError(error)
+      } else if (!view.snapshot) {
+        patch({ failed: true })
+      } else if (baseline) reconnect()
+    } finally {
+      clearTimeout(timeout)
+      if (pending === read) pending = undefined
     }
+  }
 
-    connect()
+  function reconnect() {
+    disconnect()
+    const token = generation,
+      id = projectId,
+      socket = socketGeneration
+    patch({ connection: navigator.onLine ? 'reconnecting' : 'disconnected' })
+    if (navigator.onLine) {
+      timer = window.setTimeout(
+        () => {
+          if (current(token, id) && socket === socketGeneration) connect()
+        },
+        Math.min(1000 * 2 ** attempt++, 30000),
+      )
+    }
+  }
+  function subscribe(id: string) {
+    if (!navigator.onLine) return reconnect()
+    const token = generation,
+      socket = socketGeneration
+    const live = () => current(token, id) && socketGeneration === socket
+    try {
+      unsubscribe = transport.subscribe(
+        id,
+        (frame) => {
+          if (live() && frame.project_id === id) receive(frame, true)
+        },
+        () => {
+          if (live()) reconnect()
+        },
+      )
+    } catch {
+      reconnect()
+    }
+  }
+  function connect() {
+    if (!projectId || lifetime.signal.aborted) return
+    disconnect()
+    void hydrate()
+    subscribe(projectId)
+  }
+  function start(onDefault: (id: string) => void) {
+    lifetime = new AbortController()
+    render(initial)
     window.addEventListener('online', connect)
     window.addEventListener('offline', reconnect)
-    return () => {
-      window.removeEventListener('online', connect)
-      window.removeEventListener('offline', reconnect)
-      pendingRead.current?.abort()
-      pendingRead.current = undefined
-      disconnect()
+    if (projectId !== null) connect()
+    else {
+      const token = generation
+      queueMicrotask(() => {
+        if (current(token, null)) void hydrate(onDefault)
+      })
     }
-  }, [])
+    return stop
+  }
+
+  async function projectRequest<T>(path: string, init?: RequestInit): Promise<T> {
+    const token = generation,
+      id = projectId,
+      epoch = streamEpoch
+    if (!id || !current(token, id)) throw cancelled()
+    const url = new URL(path, window.location.origin)
+    url.searchParams.set('project_id', id)
+    const signal = init?.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal
+    try {
+      const result = await transport.request<T & { project_id: string }>(url.pathname + url.search, {
+        ...init,
+        signal,
+      })
+      if (!current(token, id) || epoch !== streamEpoch || result.project_id !== id) throw cancelled()
+      return result
+    } catch (error) {
+      if (!current(token, id) || epoch !== streamEpoch) throw cancelled()
+      if (error instanceof ApiError) {
+        if (error.project_id && error.project_id !== id) throw cancelled()
+        if (error.status === 409 && error.code === 'PROJECT_MISMATCH') {
+          patch({ notice: '项目不匹配，请核对当前链接。未自动重发操作。' })
+          void hydrate()
+        } else if (error.status === 409 && error.code === 'REQUEST_REVISION_CONFLICT') {
+          error.message = '待办已更新，请查看最新状态后再操作。'
+          void hydrate()
+        } else if (projectCodes.includes(error.code))
+          showRouteError(error)
+      }
+      throw error
+    }
+  }
 
   async function switchProject(target: ProjectTarget) {
-    const token = ++generation.current
-    const data = await requestJSON<SnapshotPayload>('/api/projects/active', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(target),
-    })
-    // A broadcast can arrive before the POST resolves, including a later switch by another client.
-    if (generation.current === token) {
-      pendingRead.current?.abort()
-      pendingRead.current = undefined
-      const next = snapshotOf(data)
-      setSnapshot((prev) => replaceSnapshot(prev, next))
+    const token = generation,
+      id = projectId,
+      epoch = streamEpoch,
+      request = ++resolving
+    if (!current(token, id)) throw cancelled()
+    let result: ResolveProjectResponse
+    try {
+      result = await transport.request<ResolveProjectResponse>('/api/projects/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(target),
+        signal: lifetime.signal,
+      })
+    } catch (error) {
+      if (!current(token, id) || epoch !== streamEpoch || request !== resolving) throw cancelled()
+      if (error instanceof ApiError && serviceCodes.includes(error.code)) showRouteError(error)
+      throw error
     }
+    if (!current(token, id) || epoch !== streamEpoch || request !== resolving) throw cancelled()
+    if (!result.project_id || ('project_id' in target && result.project_id !== target.project_id))
+      throw new Error('项目不匹配')
+    if (result.project_id !== id) pushProjectUrl(result.project_id)
   }
 
   async function rescanProject() {
-    const token = generation.current
-    await projectRequest('/api/projects/rescan', { method: 'POST' })
-    // The snapshot is broadcast before the HTTP response, but can arrive just after it.
-    if (connection === 'connected' && generation.current === token) {
-      await new Promise((resolve) => window.setTimeout(resolve, 350))
-    }
-    if (generation.current === token) await reload.current()
+    const token = generation,
+      id = projectId,
+      epoch = streamEpoch
+    const { seq } = await projectRequest<{ seq: number }>('/api/projects/rescan', { method: 'POST' })
+    if (!current(token, id) || epoch !== streamEpoch) return
+    if (seq == null || view.snapshot?.seq == null || view.snapshot.seq < seq) await hydrate()
   }
 
   async function saveRequest(body: Partial<AiRequest>, previous?: AiRequest) {
+    const token = generation,
+      project = projectId,
+      epoch = streamEpoch,
+      before = view.snapshot?.requests
     const id = previous?.id
     const path = id ? `/api/requests/${encodeURIComponent(id)}` : '/api/requests'
     const { requests, request } = await projectRequest<{ requests: AiRequest[]; request: AiRequest }>(path, {
@@ -332,47 +321,76 @@ export function useBoards() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...body, expected_revision: previous?.revision ?? undefined }),
     })
-    // Do not roll back a claim/review pushed while this HTTP write was in flight.
-    setSnapshot((prev) => {
-      if (!prev || prev.project_id !== projectId) return prev
-      if (prev.requests === snapshot?.requests) return { ...prev, requests }
-      const current = prev.requests.find((r) => r.id === request.id)
-      if (
-        current &&
-        (current.revision != null && request.revision != null
-          ? current.revision >= request.revision
-          : Date.parse(current.updated_at) >= Date.parse(request.updated_at))
-      )
-        return prev
-      return {
-        ...prev,
-        requests: [request, ...prev.requests.filter((r) => r.id !== request.id)],
+    const prev = view.snapshot
+    if (!current(token, project) || epoch !== streamEpoch || !prev) throw cancelled()
+    if (prev.requests === before) patch({ snapshot: { ...prev, requests } })
+    else {
+      const existing = prev.requests.find((r) => r.id === request.id)
+      if (!existing || (existing.revision ?? 0) < (request.revision ?? 0)) {
+        patch({
+          snapshot: { ...prev, requests: [request, ...prev.requests.filter((r) => r.id !== request.id)] },
+        })
       }
-    })
+    }
     return request
   }
 
   async function deleteRun(runId: string) {
-    const { runs } = await projectRequest<{ deleted: true; runs?: HarnessRun[] }>(
-      `/api/runs/${encodeURIComponent(runId)}`,
-      { method: 'DELETE' },
-    )
-    setSnapshot((prev) => {
-      if (!prev || prev.project_id !== projectId) return prev
-      return { ...prev, runs: runs ?? (prev.runs ?? []).filter((r) => r.id !== runId) }
-    })
+    const token = generation,
+      id = projectId,
+      epoch = streamEpoch
+    await projectRequest(`/api/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' })
+    const prev = view.snapshot
+    if (!current(token, id) || epoch !== streamEpoch || !prev) throw cancelled()
+    patch({ snapshot: { ...prev, runs: prev.runs?.filter((r) => r.id !== runId) } })
   }
 
   return {
-    snapshot,
-    projectRequest,
-    projectChanged,
-    dismissChange: () => setProjectChanged(false),
-    connection,
-    failed,
-    switchProject,
-    rescanProject,
-    saveRequest,
-    deleteRun,
+    start,
+    transport,
+    get projectId() {
+      return projectId
+    },
+    actions: {
+      switchProject,
+      rescanProject,
+      saveRequest,
+      deleteRun,
+      projectRequest,
+      dismissNotice: () => {
+        if (!lifetime.signal.aborted) patch({ notice: undefined })
+      },
+    },
+  }
+}
+
+export function useBoards(
+  routeProjectId: string | null,
+  onResolvedDefault: (id: string) => void,
+  transport: Transport = browserTransport,
+) {
+  const [view, render] = useState(initial)
+  const [session, setSession] = useState(() => createSession(routeProjectId, transport, render))
+  const resolve = useRef(onResolvedDefault)
+  useLayoutEffect(() => {
+    resolve.current = onResolvedDefault
+  }, [onResolvedDefault])
+  const retry = () => {
+    render(initial)
+    setSession(createSession(routeProjectId, transport, render))
+  }
+  useLayoutEffect(() => {
+    // replaceState promotes the default session in place: no second GET or WS.
+    if (session.projectId !== routeProjectId || session.transport !== transport) retry()
+  }, [routeProjectId, transport, session])
+  useLayoutEffect(() => session.start((id) => resolve.current(id)), [session])
+  const visible = session.projectId === routeProjectId || routeProjectId === null ? view : initial
+  const projects = useProjectList(!!(visible.routeError || visible.failed), transport)
+  return {
+    ...visible,
+    ...session.actions,
+    retry,
+    transport,
+    projects: projects ?? visible.snapshot?.projects,
   }
 }

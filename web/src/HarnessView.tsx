@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Activity } from 'lucide-react'
-import { api, type BoardActions } from './useBoards'
+import type { BoardActions } from './useBoards'
 import { CopyButton } from './CodePreview'
 import { SpanFacts, SpanActions } from './SpanFacts'
 import { WorkSummary, RunStatus, RunTime } from './WorkSummary'
@@ -11,29 +11,33 @@ import type { SnapshotPayload } from './pipeline'
 import type { Highlight } from './workContext'
 function HarnessEmpty({ snapshot }: { snapshot: SnapshotPayload }) {
   const agents = snapshot.live_activity?.active_agents ?? []
+  const api = window.location.origin
+  const query = `?project_id=${encodeURIComponent(snapshot.project_id)}`
+  const id = JSON.stringify(snapshot.project_id)
   const httpSnippet = [
     `# 1. 开始一次运行`,
-    `RUN_ID=$(curl -sS -X POST "${api}/api/runs" \\`,
+    `RUN_ID=$(curl -sS -X POST "${api}/api/runs${query}" \\`,
     `  -H "Content-Type: application/json" \\`,
     `  -d '{"harness":"My Harness","title":"端到端校验","trigger":"手动触发"}' \\`,
     `  | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.run.id)")`,
     ``,
     `# 2. 上报每一步工具调用`,
-    `curl -sS -X POST "${api}/api/runs/$RUN_ID/spans" \\`,
+    `curl -sS -X POST "${api}/api/runs/$RUN_ID/spans${query}" \\`,
     `  -H "Content-Type: application/json" \\`,
     `  -d '{"tool_kind":"http","tool_name":"POST /api/check","title":"校验接口响应","decision_reason":"命中公开入口分支","status":"ok","duration_ms":380}'`,
     ``,
     `# 3. 结束运行`,
-    `curl -sS -X POST "${api}/api/runs/$RUN_ID/finish" \\`,
+    `curl -sS -X POST "${api}/api/runs/$RUN_ID/finish${query}" \\`,
     `  -H "Content-Type: application/json" \\`,
     `  -d '{"status":"ok","summary":"全部检查通过"}'`,
   ].join('\n')
 
   const mcpSnippet = [
-    `# 在接入 Glasspipe MCP (${api}/mcp) 的 Agent / Harness 中依次调用：`,
-    `1. start_run({ harness: "回归测试", title: "发版前回归", trigger: "手动触发" })`,
-    `2. record_span({ run_id, tool_kind: "browser", tool_name: "Playwright.click", title: "打开上传页", decision_reason: "验证主流程入口", status: "ok", duration_ms: 420 })`,
-    `3. finish_run({ run_id, status: "ok", summary: "主链路全部通过" })`,
+    `# 用 glasspipe setup 配置客户端，或使用 glasspipe mcp（stdio）。HTTP 地址：${api}/mcp${query}`,
+    `# 先核对项目：get_cold_start_context(${JSON.stringify({ project_id: snapshot.project_id, project_dir: snapshot.project_dir ?? undefined })})`,
+    `1. start_run({ project_id: ${id}, harness: "回归测试", title: "发版前回归", trigger: "手动触发" })`,
+    `2. record_span({ project_id: ${id}, run_id, tool_kind: "browser", tool_name: "Playwright.click", title: "打开上传页", decision_reason: "验证主流程入口", status: "ok", duration_ms: 420 })`,
+    `3. finish_run({ project_id: ${id}, run_id, status: "ok", summary: "主链路全部通过" })`,
   ].join('\n')
 
   return (
@@ -42,7 +46,7 @@ function HarnessEmpty({ snapshot }: { snapshot: SnapshotPayload }) {
         <span className="harness-empty-icon">
           <Activity size={24} />
         </span>
-        <h1>等第一份工作记录</h1>
+        <h1>{snapshot.index_state === 'loading' ? '正在读取项目线索…' : '等第一份工作记录'}</h1>
         <p>在项目目录用 Claude Code 或 Codex 开始工作，这里会自动显示工作阶段和涉及的模块。</p>
         {!!agents.length && <p>已检测到 {agents.map((a) => a.agent).join(' / ')}，等待工作开始。</p>}
       </div>

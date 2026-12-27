@@ -5,6 +5,7 @@ import { location, type Target, type Evidence } from './anchors'
 import { Button } from './ui'
 export function IntentComposer({
   snapshot: s,
+  projectContext,
   board,
   node,
   index,
@@ -17,6 +18,7 @@ export function IntentComposer({
   cancel,
 }: {
   snapshot: SnapshotPayload
+  projectContext: string
   board: PipelineBoard
   node: PipelineNode
   index: number | null
@@ -69,6 +71,7 @@ export function IntentComposer({
   function copy() {
     return run(async () => {
       const instruction = [
+        projectContext,
         `${s.project_name} › ${board.title} › ${node.title}`,
         scope,
         single

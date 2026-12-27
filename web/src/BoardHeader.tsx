@@ -1,9 +1,48 @@
 import { useEffect, useRef, useState } from 'react'
 import { CircleHelp, Check, ChevronDown, Ellipsis, Inbox, PanelLeft, Search } from 'lucide-react'
-import type { BoardActions, ProjectTarget } from './useBoards'
+import { useProjectList, type BoardActions, type ProjectTarget } from './useBoards'
 import { requestHit, type Hierarchy, type Navigate } from './hierarchy'
 import { title } from './model'
 import type { WorkContext } from './workContext'
+import type { ProjectSummary } from './pipeline'
+import { projectHref } from './projectRoute'
+
+export function ProjectLinks({
+  projects,
+  current,
+  pending,
+  choose,
+}: {
+  projects?: ProjectSummary[]
+  current?: string
+  pending?: boolean
+  choose: (id: string) => void
+}) {
+  return (projects ?? []).map((p) => {
+    const id = p.project_id
+    const label = p.is_demo ? 'Glasspipe 示例 · 只读' : p.project_name
+    return p.online === false ? (
+      <button key={id} disabled title={p.project_dir ?? ''}>
+        {label} · 目录离线
+      </button>
+    ) : (
+      <a
+        key={id}
+        href={projectHref(id)}
+        title={p.project_dir ?? ''}
+        onClick={(event) => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+          event.preventDefault()
+          if (!pending) choose(id)
+        }}
+      >
+        {label}
+        {id === current && <Check size={16} />}
+      </a>
+    )
+  })
+}
+
 interface Props {
   context: WorkContext
   graph: Hierarchy
@@ -16,6 +55,7 @@ interface Props {
 }
 export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, toggle }: Props) {
   const { project_id, project_name, is_demo, projects, requests, boards } = graph.snapshot
+  const registry = useProjectList(menu === 'project', actions.transport)
   const [dir, setDir] = useState(''),
     [error, fail] = useState(''),
     [pending, busy] = useState(false)
@@ -102,17 +142,12 @@ export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, 
       {menu === 'project' && (
         <div className="popover projects">
           <h3>切换项目</h3>
-          {projects.map((p) => (
-            <button
-              key={p.project_id}
-              disabled={pending}
-              title={p.project_dir || ''}
-              onClick={() => run({ project_id: p.project_id })}
-            >
-              {p.is_demo ? 'Glasspipe 示例 · 只读' : p.project_name}
-              {p.project_id === project_id && <Check size={16} />}
-            </button>
-          ))}
+          <ProjectLinks
+            projects={registry ?? projects}
+            current={project_id}
+            pending={pending}
+            choose={(project_id) => run({ project_id })}
+          />
           <form
             onSubmit={(e) => {
               e.preventDefault()
