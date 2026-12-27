@@ -382,5 +382,128 @@ export interface MacroPhase {
   3. Raw underlying `RunSpan[]` (tool calls / CLI commands / payloads) are **collapsed by default** inside an accordion (`▸ 查看 N 条执行明细`) so primary UI stays 100% macro and noise-free.
   4. On `用户全流程` / `系统架构` maps, a single mutually-exclusive `WorkspaceBar` context slot (`显式回放 > 有效模块运行 > 90s 内完成 > 近期编辑 > 空`) replaces duplicated status banners, keeps canvas height invariant, and cleanly separates **AI 待办 / 待确认** in the top bar.
 
+---
+
+## 7. V1.3 Addendum — Single-Port Daemon, Multi-Tab Project Isolation & Global CLI (`入口生态第一阶段`)
+
+> Frozen single source of truth shared between `server/`, `web/`, `cli/`, `scripts/`, and `skills/glasspipe/`.
+> Supersedes the old global-active single-project assumption in daemon mode while keeping `mode: 'legacy'` isolated for backward-compatible tests (all §1–6 data semantics remain unchanged).
+
+### 7.0 Core Invariants
+1. **Explicit project selection**: `project_id` is an opaque routing key (never an authorization token). Daemon mode NEVER guesses a project from basename, most-recently-opened project, daemon `cwd`, or another browser tab.
+2. **One write queue per canonical directory, zero repo pollution**: Each canonical realpath has at most one `BoardStore`/`RequestStore`/`RunStore` writer inside a state root (`PIPELINE_STATE_DIR || ~/.glasspipe`). Startup, resolve, subscribe, rescan, and upgrade NEVER write `.pipeline/` or any file into observed repositories.
+3. **Pinned async chains**: Once a request/WS/MCP operation acquires `ctx`, all reads, writes, derives, errors, and broadcasts remain bound to that `ctx` until completion.
+
+### 7.1 Single-Port Daemon, Static Hosting & Control IPC (`server/` & `cli/`)
+
+1. **Server Module & Mode Split**:
+   - `server/src/server.ts` exports `startServer(options: StartServerOptions): Promise<RunningServer>` (`RunningServer` exposes `{ port, host, instanceId, url, drain(): Promise<void>, close(): Promise<void> }`). Importing `server/dist/server.js` or `server/dist/index.js` MUST NOT auto-listen.
+   - `server/src/main.ts` is the standalone daemon runner (`GLASSPIPE_MODE` defaults to `'daemon'`).
+   - `server/src/index.ts` re-exports `startServer` and only auto-starts when invoked directly as main (`process.argv[1]` matches `index.js`), defaulting to `mode: process.env.GLASSPIPE_MODE === 'daemon' ? 'daemon' : 'legacy'` so existing legacy suites (`node server/dist/index.js`) run unmodified.
+   - Version `GLASSPIPE_VERSION = '1.3.0'` (or package version passed into `startServer`) is injected into `/health`, MCP `serverInfo`, and `daemon.json`. Add `protocol: 1` and `state_schema: 1`; keep `SnapshotPayload.version: 1`.
+
+2. **Host / Origin / Security Policy (`server/src/httpPolicy.ts`)**:
+   - Production `daemon` mode binds loopback only (`127.0.0.1` default, rejects wildcard `0.0.0.0` / `::` unless explicitly `legacy`). Canonical generated URLs use `http://127.0.0.1:<port>`, while accepting `Host: localhost:<port>`, `127.0.0.1:<port>`, `[::1]:<port>` matching the actual bound port. Ignore `X-Forwarded-*` headers.
+   - Validate Host & Origin BEFORE reading request bodies for HTTP, OPTIONS, static, `/mcp`, and WS upgrade.
+   - No `Access-Control-Allow-Origin: *` in `daemon` mode. Allowed origins are exact same-origin (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`) plus explicit `devOrigins` (e.g., `GLASSPIPE_DEV_ORIGINS=http://localhost:5173`). Reject `Origin: null` and cross-site `Sec-Fetch-Site: cross-site` requests with `403`. When returning CORS headers for an allowed dev origin, set `Vary: Origin` and echo only the allowlisted origin.
+   - Requests without `Origin` (CLI / curl / MCP stdio proxy) are trusted on loopback in single-user local mode.
+   - Mutations with body require JSON (`Content-Type: application/json`), rejecting cross-site form submissions.
+
+3. **Static Web Hosting (`server/src/staticWeb.ts`)**:
+   - Routing order: Host/Origin policy → `/health`, `/mcp`, `/api/**`, `/ws` (plain HTTP GET `/ws` returns `426 Upgrade Required`) → static `GET`/`HEAD` (other methods on static return `405`).
+   - Serves `webRoot` (resolved relative to package `import.meta.url`, never `process.cwd()`). Only `/` and `/index.html` return `index.html` (`Cache-Control: no-cache`); `/?project=<id>` resolves to `/` naturally without wildcard SPA fallback.
+   - Rejects malformed percent-encoding, `..` traversal, symlinks escaping `webRoot`, hidden dotfiles, `.map` source maps, and directory listings (`404`/`403`).
+   - Unknown `/api/**` returns JSON `404 { error, code: 'NOT_FOUND' }`. Missing static assets return `404`.
+   - Security headers: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy` with `frame-ancestors 'none'` and script/connect restricted to `'self'` (allowing inline styles needed by React/XYFlow). Hashed assets (`/assets/*`) get `Cache-Control: public, max-age=31536000, immutable`; API responses get `Cache-Control: no-store`.
+
+4. **Daemon Lifecycle, Locks & Control IPC (`server/src/daemon.ts` & `cli/src/daemon.ts`)**:
+   - State root `PIPELINE_STATE_DIR || ~/.glasspipe` created with mode `0700`.
+   - Metadata file `<stateRoot>/daemon.json` (`0600`):
+     ```json
+     {"pid":1248,"host":"127.0.0.1","port":3100,"version":"1.3.0","protocol":1,"state_schema":1,"instance_id":"uuid","started_at":"ISO8601"}
+     ```
+   - Control IPC: Unix domain socket `<stateRoot>/control.sock` (`0600`, or per-user named pipe on Windows) bound by the daemon after taking `<stateRoot>/daemon.lock`. Supported newline-delimited JSON commands:
+     - `{ "cmd": "status" }` → `{ "ok": true, "state": "starting" | "ready" | "draining", "pid", "host", "port", "version", "protocol", "state_schema", "instance_id", "started_at", "ws_clients", "mcp_sessions", "projects_loaded" }`
+     - `{ "cmd": "drain", "expected_instance_id": "<uuid>" }` → rejects mismatch with `{ "ok": false, "code": "INSTANCE_MISMATCH" }`; otherwise transitions state to `'draining'`, rejects new writes with `503 DAEMON_DRAINING` + `Retry-After: 2`, flushes all in-flight writes/derives/stores, stops watchers, closes WS with code `1012` (`Service Restart`), closes MCP & HTTP, cleans up `daemon.json` (only if `instance_id` matches) and `control.sock`, releases lock, and exits cleanly.
+     - `{ "cmd": "stop", "expected_instance_id": "<uuid>" }` → same graceful drain & exit.
+   - NO HTTP `/stop` endpoint. `GET /health` in `daemon` mode returns ONLY `{ ok, service: 'glasspipe', version, protocol, instance_id, port, state }` (`200` when `ready`, `503` when `starting` or `draining`), NEVER exposing filesystem paths.
+   - Startup mutex `<stateRoot>/start.lock` serializes concurrent CLI `ensure` calls: re-check live instance inside lock → reuse if healthy & compatible → if running older compatible version, send `drain` (10s timeout, never `SIGKILL`) then spawn new version → otherwise spawn detached daemon (`shell: false`, rotating log in `<stateRoot>/daemon.log`, `unref()`) and wait up to bounded timeout for `ready`.
+   - `EADDRINUSE`: only reuse if `GET /health` + `control.sock` prove it is our compatible daemon for this state root; otherwise report port conflict (exit code `4`) and suggest `--port`. Never auto-increment ports, never kill foreign processes, never send project paths to unknown services.
+
+### 7.2 Multi-Project Isolation (`server/` & `web/`)
+
+1. **Registry & Ownership (`server/src/projectRegistry.ts` & `server/src/projects.ts`)**:
+   - `projects.json` uses `{ "schema": 2, "default_project_id"?: string, "projects": [{ "project_id", "project_dir" }] }`. On first migration from v1, reads `active_project_id` as `default_project_id`. Corrupted `projects.json` is NEVER silently overwritten as empty.
+   - `resolve({ project_id?, project_dir? })`:
+     - Canonicalizes `project_dir` via `realpathSync + statSync` (must be absolute existing directory; rejects relative paths, filesystem root `/`, `$HOME`, `stateRoot` and any descendant of `stateRoot` with `400 INVALID_SELECTOR` / `403 ACCESS_DENIED`).
+     - Same canonical path / symlink is idempotent; distinct worktrees and distinct subdirectories register as separate projects (no implicit git-root walk-up).
+     - Passing both `project_id` and `project_dir` only verifies existing mapping (mismatch → `409 PROJECT_MISMATCH`, no side-effect registration).
+   - Zero repo write migration: if `<stateRoot>/projects/<id>/boards.json` does not exist and `<project_dir>/.pipeline/boards.json` exists (resolved inside `project_dir`), copy read-only once into `<stateRoot>/projects/<id>/boards.json` and record `imported_from` in `meta.json`. Never write to or delete `<project_dir>/.pipeline/boards.json`.
+   - Default project resolution (when `GET /api/boards` or `/ws` omits `project_id`): explicit startup dir (if provided) → online `default_project_id` → first online registered real project → `demo`. Production daemon NEVER auto-registers its own npm install directory.
+   - Hot path & background indexing: `resolve` does not block on `scanColdStart` or `loadSummaries()`. `acquire(id, reason)` loads stores immediately and runs `scanColdStart` in background (`index_state: 'loading' | 'ready' | 'failed'`), broadcasting a project snapshot when indexing finishes.
+   - Ref-counted watchers & LRU eviction: first WS subscriber or MCP lease starts the project's single watcher; releasing the last ref starts a 30s grace timer (`PIPELINE_WATCH_GRACE_MS` override for tests) to stop polling; idle contexts with 0 refs and no in-flight writes/derives flush and evict after 10min (`PIPELINE_IDLE_EVICT_MS` override for tests).
+   - Cross-worktree & nested-repo event isolation (`watcher.ts` & `sessions.ts`): separately registered sibling worktrees do not absorb each other's dirty files, active processes, or sessions; nested registered repos match by longest directory-segment boundary; un-attributable basename-only reports are omitted when multiple registered projects share the basename.
+
+2. **REST API (`daemon` mode; `?project` is UI URL only, APIs use `?project_id`)**:
+   - Unified error format: `{ error: string, code: ErrorCode, project_id?: string, retryable?: boolean }`.
+     Standard codes: `PROJECT_REQUIRED` (400), `INVALID_SELECTOR` (400), `DEMO_READ_ONLY` (403), `ACCESS_DENIED` (403), `PROJECT_UNKNOWN` (404), `NOT_FOUND` (404), `PROJECT_MISMATCH` (409), `REQUEST_REVISION_CONFLICT` (409), `OWNER_CONFLICT` (409), `RUN_FINISHED` (409), `PROJECT_OFFLINE` (503), `DAEMON_DRAINING` (503).
+   - Reject empty (`?project_id=`) or duplicate (`?project_id=a&project_id=b`) query params with `400 INVALID_SELECTOR`.
+   - `POST /api/projects/resolve`: `{ project_dir }` or `{ project_id }` → `201` (created) / `200` (existing):
+     `{ project_id, project_name, project_dir, is_demo, created, url }` (`url` = `http://127.0.0.1:<port>/?project=<encoded>`). Never broadcasts a global switch.
+   - `GET /api/projects`: `{ default_project_id, active_project_id, projects: ProjectSummary[] }` where each `ProjectSummary` includes `online?: boolean` (offline projects remain listed with `online: false` so selectors can display/disable them).
+   - `GET /api/boards[?project_id=p]`: returns `SnapshotPayload` + `{ instance_id, stream_id, seq, index_state }`. Omitting `project_id` resolves default project.
+   - `POST /api/projects/active`: deprecated (`Deprecation: true`, `Link: </api/projects/resolve>; rel="successor-version"`). In `daemon` mode, resolves and returns that project's snapshot without mutating default or broadcasting globally.
+   - All other project routes (`GET /api/activity`, `/api/search`, `/api/file`, `/api/diff`, `POST /api/projects/rescan`, `/api/requests[/:id]`, `/api/runs[...]`, deprecated `/notes` & `/verify`): **require `?project_id=p`** in `daemon` mode (missing → `400 PROJECT_REQUIRED`). `POST /api/projects/rescan` includes `{ seq, project_id, cold_start, freshness_summary }`. All project responses include `project_id`.
+
+3. **WebSocket Isolation (`server/src/wsHub.ts`)**:
+   - `GET /ws?project_id=p` binds one socket to one project permanently (omitting `project_id` pins default at connect time; invalid/unknown/offline rejects upgrade with HTTP 400/404/503).
+   - Per-project subscriber map `Map<projectId, Set<TrackedSocket>>`. Joining & sending initial `snapshot` runs inside the project's publish queue; initial unicast and HTTP `GET /api/boards` do NOT increment `seq`.
+   - Every broadcast (`snapshot`, `board_updated`, `activity_updated`, `requests_updated`, `runs_updated`) increments that project's monotonic `seq`, carries `{ project_id, instance_id, stream_id, seq, timestamp }`, and sends ONLY to that project's subscribers.
+   - `lastSessionRuns` is keyed by `${project_id}:${stream_id}`; initial unicast never overwrites the diff baseline of existing subscribers; clearing all session runs broadcasts `runs_updated` with `[]` (or remaining persisted runs).
+   - Slow clients exceeding buffered threshold close with `1013` (`Try Again Later`).
+
+4. **MCP Isolation (`server/src/mcpHttp.ts` & `server/src/tools.ts`)**:
+   - New tool `resolve_project({ project_dir?, project_id? })` returning `{ project_id, project_name, project_dir, is_demo, created, url }`.
+   - `get_cold_start_context({ project_id?, project_dir? })` supports `project_dir` auto-registration & returns `url` alongside existing fields (waits briefly or reports `index_state: 'loading'` cleanly rather than pretending an indexing repo is empty; update `readOnlyHint: false` when registration may occur).
+   - Optional pinned endpoint `/mcp?project_id=p` validates and pins `pinnedProjectId` for that session; conflicting explicit `project_id` fails with `isError: true` + `PROJECT_MISMATCH`.
+   - Shared `/mcp` in `daemon` mode has NO `lastProjectId` and NO active-project fallback: project-scoped tools require explicit `project_id` (or `project_dir` on `resolve_project` / `get_cold_start_context`), returning `isError: true` + `PROJECT_REQUIRED` otherwise.
+   - In `daemon` mode, a request carrying an unknown/expired `mcp-session-id` returns HTTP `404` JSON-RPC error requiring re-initialize (never degrades to anonymous stateless writes).
+   - All 4 MCP prompts (`map_entry_flow`, `map_project`, `design_blueprint`, `glasspipe_next`) accept optional `project_id` and `project_dir`; when neither is given and session is unpinned, return a safe guidance template instructing the agent to call `get_cold_start_context({ project_dir: "<workspace_abs_path>" })` first — NEVER embedding another project's data.
+   - Per-project MCP presence & leases: `mcpHttp.ts` tracks which projects each session touched; `mcp_connected` and `mcp_clients` are computed **per project** and released on session DELETE/close/sweep/evict/shutdown.
+
+5. **Web Multi-Tab URL Isolation (`web/`)**:
+   - `web/src/projectRoute.ts`: reads `new URL(location.href).searchParams.getAll('project')`. Empty → fetch default via `GET /api/boards`, `replaceState` to `/?project=<id>`, reuse snapshot, then connect `/ws?project_id=<id>`. Valid single value → direct `GET /api/boards?project_id=<id>` + `/ws?project_id=<id>`. Duplicate or empty-string value → show clean selector error view.
+   - Switching projects in `BoardHeader` calls `POST /api/projects/resolve`, then `pushProjectUrl(res.project_id)` for THIS tab only (and supports standard `<a href="/?project=...">` links for opening another project in a new tab). `popstate` restores the tab's project. Never store active project in shared `localStorage`, cookies, or `BroadcastChannel`.
+   - `web/src/transport.ts` abstracts `request`, `subscribe`, and `openSource` using same-origin relative URLs by default (with optional explicit `VITE_API_URL` / `VITE_WS_URL` override for standalone dev), throwing structured `ApiError`.
+   - `web/src/useBoards.ts`: keyed on `routeProjectId`, maintains `generation`, aborts stale reads, closes stale sockets/timers, checks `project_id` on EVERY WS message including `snapshot`, enforces `(instance_id, stream_id, seq)` monotonicity (ignoring `seq <= seen`, triggering full re-hydrate on `seq` gap), uses `ApiError.code` (not message strings) for `409`/`404`/`503` handling, and uses `rescan`'s returned `seq` instead of fixed `350ms` sleep.
+   - `web/vite.config.ts` proxies `/api`, `/health`, `/mcp`, and `/ws` (`ws: true` strictly on `/ws`, preserving Vite HMR) to `http://127.0.0.1:${process.env.PORT || 3100}`.
+   - Copy snippets in `Welcome.tsx`, `HarnessView.tsx`, and `NodeInspector.tsx` use `window.location.origin`, include `?project_id=<encoded>` on every HTTP call, include `project_id` on MCP snippets, and show `glasspipe setup` / `glasspipe mcp` guidance. Zero occurrences of the 7 banned internal jargon terms.
+
+### 7.3 Global CLI & Safe Setup (`cli/`, `scripts/`, `start.sh`, `skills/`)
+
+1. **Release Packaging (`cli/package.json`, `scripts/build-release.mjs`, root `package.json`)**:
+   - Root `package.json` adds `build:release`, `pack:cli`, `test:v13`.
+   - `cli/package.json` (`name: "glasspipe"`, `version: "1.3.0"`, `type: "module"`, `bin: { "glasspipe": "./bin/glasspipe.mjs" }`) declares server runtime dependencies (`@modelcontextprotocol/sdk`, `ws`, `zod`) so an offline packed tarball runs standalone without source repo, Vite, or runtime `npm install`.
+   - `scripts/build-release.mjs` builds `server`, `web`, and `cli`, copies `server/dist`, `web/dist`, `skills/glasspipe/SKILL.md`, and a static asset manifest into `cli/dist/` so `webRoot` resolves strictly via `import.meta.url`.
+
+2. **CLI Commands (`cli/src/`)**:
+   - `glasspipe [dir] [--no-open] [--json] [--port N]`: defaults to caller `cwd`; supports `--` separator, spaces, and non-ASCII paths. Validates directory → `ensureDaemon` → `POST /api/projects/resolve` → validates returned origin/id/port → opens `http://127.0.0.1:<port>/?project=<id>` via OS opener (`open`/`xdg-open`/`cmd`, `shell: false`, never shell-interpolated). `--json` prints a single JSON object `{ project_id, project_name, project_dir, url, version, instance_id, created }` to `stdout`; diagnostics go to `stderr`.
+   - `glasspipe status [--json]`: never spawns daemon or registers projects; queries `control.sock` + `daemon.json` and reports `running | stopped | stale | conflict` + metadata/subscription counts (exit `0` running, `3` stopped, `4` stale/conflict).
+   - `glasspipe stop [--json]`: never spawns daemon; sends `stop` over `control.sock` with `expected_instance_id`; idempotent success (`0`) when already stopped.
+   - `glasspipe mcp`: stdio ↔ StreamableHTTP proxy using `@modelcontextprotocol/sdk` (`StdioServerTransport` + `StreamableHTTPClientTransport`). Ensures daemon is running on demand, preserves `clientInfo`, forwards `tools/list`, `tools/call`, `prompts/list`, `prompts/get`, and cancellation, keeps `stdout` strictly JSON-RPC, closes upstream MCP session on EOF without stopping the daemon, re-handshakes on daemon restart, never silently retries unknown-outcome writes.
+   - `glasspipe setup [--client codex,claude,cursor,agy] [--dry-run] [--yes] [--json] [--undo <receipt>]`:
+     - Detects installed clients (binary/app/existing user config only; shared `~/.agents/skills/` alone does not imply all clients are installed).
+     - User-level config ONLY — strictly NEVER writes to current repository:
+       - **Codex**: `${CODEX_HOME:-~/.codex}/config.toml` (`[mcp_servers.glasspipe]`) + `~/.agents/skills/glasspipe/SKILL.md`
+       - **Claude Code**: `~/.claude.json` (`mcpServers.glasspipe` with `"type": "stdio"`) + `~/.claude/skills/glasspipe/SKILL.md` (preferring `claude mcp add --scope user --transport stdio` when available and safe)
+       - **Cursor**: `~/.cursor/mcp.json` (`mcpServers.glasspipe`) + `~/.cursor/skills/glasspipe/SKILL.md` (no duplicate if shared `~/.agents/skills/glasspipe/SKILL.md` already matches)
+       - **Antigravity**: `~/.gemini/config/mcp_config.json` (`mcpServers.glasspipe`, detecting legacy `~/.gemini/antigravity/mcp_config.json` as conflict rather than double-writing) + `~/.gemini/config/skills/glasspipe/SKILL.md`
+     - Uses verified absolute executable path (`process.execPath` + stable absolute launcher `bin/glasspipe.mjs` with `args: ["mcp"]`, or verified absolute `glasspipe` binary).
+     - Preserves comments/formatting in JSONC & TOML; only adds/updates the `glasspipe` entry; skips identical existing entries (idempotent no-op, byte-identical on second run); flags user-customized or conflicting entries as `conflict` (even with `--yes`, never overwrites!).
+     - Without TTY and without `--yes`, outputs plan without mutating files.
+     - Acquires per-user setup lock, checks pre-write file hash/mtime to detect concurrent drift (re-computes at most twice), writes atomically (`0600`/original mode), records receipt in `<stateRoot>/setup/<tx>/receipt.json` (`0600`), and supports `--undo <receipt>` reverting ONLY entries whose current content still matches what setup wrote.
+   - Exit codes: `0` ok/noop, `2` usage/args, `3` stopped (`status`), `4` instance/port conflict, `5` invalid directory, `6` setup conflict/partial, `7` startup timeout or protocol incompatibility.
+
+
 
 
