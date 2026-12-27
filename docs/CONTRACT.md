@@ -226,8 +226,9 @@ export interface TraceStep {
   - `trace?: TraceStep[]` (ordered behind-the-scenes white-box steps for the right drawer).
 
 ### 5.2 Server / MCP / Search / Seed Contract (`server/`)
-1. `sync_pipeline` and `upsert_nodes` accept and persist `dimension` on boards and `state_effect`, `return_target`, `trace` on nodes (strict Zod validation, preserving existing values on partial `upsert_nodes` updates when omitted).
-2. `server/src/search.ts` also indexes `node.trace[].title` and `node.trace[].detail` (returning snippet matches pointing to the node so `⌘K` finds behind-the-scenes steps too).
+1. `sync_pipeline` and `upsert_nodes` accept and persist `dimension` on boards and `state_effect`, `return_target`, `trace` on nodes (strict Zod validation with `.trim().min(1)` on required strings; partial `upsert_nodes` omits keep existing values, while explicit `dimension: null`, `state_effect: null`, `return_target: null | ""`, `trace: []` clear them).
+   - Within a single node, normalized `anchors[].id` values must be unique; every `trace[].anchor_id` must match an anchor id on the same node, otherwise the entire write rejects and rolls back atomically. `update_node` modifying `module_path` also enforces this invariant so trace steps never become dangling.
+2. `server/src/search.ts` also indexes `node.trace[].title` and `node.trace[].detail` (clipped around the match while preserving the `stage · ` prefix; unbound steps return the node hit without borrowing an unrelated anchor).
 3. `map_project` & `design_blueprint` MCP prompts + `skills/glasspipe/SKILL.md` + `README.md` guide Agents to draw **both** dimensions (`journey` root tree + key Level-2/3 child trees with `state_effect` and `trace`, AND `live` system architecture board).
 4. `server/src/seed.ts` (built-in read-only `demo` project) includes BOTH `journey` (`dimension: 'journey'`, `view_mode: 'tree'`) and `live` (`dimension: 'architecture'`, `view_mode: 'architecture'`), showcasing `state_effect` (`return`, `inline`, `silent`) and `trace` steps.
 
