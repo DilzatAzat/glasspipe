@@ -588,22 +588,54 @@ function namesFitting(modules: TouchedModule[], room: number): string {
   return left >= 4 ? `「${fit(names[0], left)}」${more}` : `${count} 个模块`;
 }
 
+/** Identity of a check: its category plus the command or tool it ran ("build:npm test"). */
+function checkKey(step: Step): string {
+  return `${step.check}:${flat(rawCommand(step.span) || step.span.tool_name).toLowerCase()}`;
+}
+
 /**
  * What the checks of a finished run show. Reported runs (api/mcp) carry each step's own
  * result; local session steps only say that a command ran, never whether it passed.
+ *
+ * Results are judged per check (checkKey): an error or retry counts as recovered only when
+ * the same check later reports ok. A different check passing never covers for it, and a
+ * retry with no later ok is unconfirmed, not a pass.
  */
-function checkVerdict(steps: Step[], session: boolean): { text: string; failed: boolean; noun: string } {
+function checkVerdict(steps: Step[], session: boolean): { text: string; failed: boolean; unconfirmed: boolean; noun: string } {
   const ran = steps.filter((s) => s.check && s.attempted);
   const skipped = steps.filter((s) => s.check && !s.attempted);
-  const pool = ran.length ? ran : skipped;
-  if (pool.length === 0) return { text: '', failed: false, noun: '' };
-  const noun = pool.every((s) => s.check === 'self') ? '自检' : !session && pool.some((s) => s.check === 'build') ? '构建与测试' : '检查';
-  if (ran.length === 0) return { text: `，${noun}已跳过`, failed: false, noun };
-  const last = ran[ran.length - 1].span.status;
-  if (last === 'error') return { text: `，${noun}未通过`, failed: true, noun };
-  if (session) return { text: `，运行了${noun}`, failed: false, noun };
-  if (ran.some((s) => s.span.status === 'error' || s.span.status === 'retry')) return { text: `，${noun}重跑后通过`, failed: false, noun };
-  return { text: `，${noun}通过`, failed: false, noun };
+  const nounOf = (pool: Step[]) =>
+    pool.every((s) => s.check === 'self') ? '自检' : !session && pool.some((s) => s.check === 'build') ? '构建与测试' : '检查';
+  if (ran.length === 0) {
+    if (skipped.length === 0) return { text: '', failed: false, unconfirmed: false, noun: '' };
+    const noun = nounOf(skipped);
+    return { text: `，${noun}已跳过`, failed: false, unconfirmed: false, noun };
+  }
+  const byKey = new Map<string, Step[]>();
+  for (const s of ran) byKey.set(checkKey(s), [...(byKey.get(checkKey(s)) ?? []), s]);
+  const failed: Step[] = [];
+  const unconfirmed: Step[] = [];
+  let recovered = false;
+  for (const list of byKey.values()) {
+    const last = list[list.length - 1].span.status;
+    if (last === 'error') failed.push(...list);
+    else if (last !== 'ok') unconfirmed.push(...list);
+    else if (list.some((s) => s.span.status !== 'ok')) recovered = true;
+  }
+  if (failed.length > 0) {
+    const noun = nounOf(failed);
+    return { text: `，${noun}未通过`, failed: true, unconfirmed: false, noun };
+  }
+  if (session) {
+    const noun = nounOf(ran);
+    return { text: `，运行了${noun}`, failed: false, unconfirmed: false, noun };
+  }
+  if (unconfirmed.length > 0) {
+    const noun = nounOf(unconfirmed);
+    return { text: `，${noun}重试未确认`, failed: false, unconfirmed: true, noun };
+  }
+  const noun = nounOf(ran);
+  return { text: `，${noun}${recovered ? '重跑后通过' : '通过'}`, failed: false, unconfirmed: false, noun };
 }
 
 /**
@@ -630,7 +662,9 @@ function runSummary(run: HarnessRun, phases: MacroPhase[], steps: Step[], module
     const keys = new Set(list.flatMap((s) => s.refs.map((r) => `${r.board_id}:${r.node_id}`)));
     return modules.filter((m) => keys.has(`${m.board_id}:${m.node_id}`));
   };
-  const edits = tried.filter((s) => s.kind === 'implement');
+  // Only edits that went through (or are still going) changed anything; a failed or
+  // unconfirmed (retry) edit is not a change.
+  const edits = tried.filter((s) => s.kind === 'implement' && (s.span.status === 'ok' || s.span.status === 'running'));
 
   if (run.status === 'running') {
     // The phase still running (an edit can still run while a later read has finished).
@@ -675,12 +709,19 @@ function runSummary(run: HarnessRun, phases: MacroPhase[], steps: Step[], module
     // A reported pipeline: every step states its own result.
     const errors = phases.filter((p) => p.status === 'error').length;
     const skipped = phases.filter((p) => p.status === 'skipped').length;
-    const clean = run.status === 'ok' && steps.every((s) => s.span.status !== 'error' && s.span.status !== 'skipped');
+    // "全部通过" needs every step to report ok: an error or a skip is never clean, and a retry
+    // only when the same step (same tool and command) later reports ok.
+    const same = (a: Step, b: Step) => a.span.tool_name === b.span.tool_name && rawCommand(a.span) === rawCommand(b.span);
+    const clean =
+      run.status === 'ok' &&
+      steps.every((s, i) => s.span.status === 'ok' || (s.span.status === 'retry' && steps.slice(i + 1).some((t) => same(s, t) && t.span.status === 'ok')));
     const head = clean
       ? `${phases.length} 个阶段全部通过`
       : verdict.failed
         ? `${verdict.noun}未通过`
-        : `完成 ${phases.length} 个阶段${errors ? `，${errors} 个出错` : ''}${skipped ? `，跳过 ${skipped} 个` : ''}`;
+        : verdict.unconfirmed
+          ? `${verdict.noun}重试未确认`
+          : `完成 ${phases.length} 个阶段${errors ? `，${errors} 个出错` : ''}${skipped ? `，跳过 ${skipped} 个` : ''}`;
     return modules.length > 0 ? say(`${prefix}${head}，涉及`, modules) : fit(`${prefix}${head}${offMap}`, RUN_SUMMARY_MAX);
   }
   // A local session without edits: checks ran (results unknown) or other commands.

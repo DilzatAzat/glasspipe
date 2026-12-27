@@ -600,6 +600,26 @@ function signature(activity: LiveActivity): string {
   return JSON.stringify(rest);
 }
 
+/**
+ * Internal signature of the project's own working tree: HEAD plus, for each file dirty there,
+ * whether it exists and its mtime and size. One stat per dirty file, no git call. Used only
+ * to decide whether to notify; it is not part of LiveActivity.
+ */
+async function factsSignature(scan: ActivityScan): Promise<string> {
+  const own = scan.dirty_files.filter((f) => scan.dirty_locations.get(f)?.has(scan.project_real));
+  const files = await Promise.all(
+    own.map(async (f) => {
+      try {
+        const st = await stat(path.join(scan.project_dir, f));
+        return [f, st.mtimeMs, st.size];
+      } catch {
+        return [f, null, null];
+      }
+    }),
+  );
+  return JSON.stringify([scan.recent_commits[0]?.hash ?? null, files]);
+}
+
 // ---------------------------------------------------------------------------
 // Poll loop
 // ---------------------------------------------------------------------------
@@ -618,6 +638,8 @@ export class ActivityWatcher {
   private scan: ActivityScan | null = null;
   private activity: LiveActivity | null = null;
   private lastSignature = '';
+  /** Internal file facts of the last notified scan (see factsSignature); never broadcast. */
+  private lastFacts = '';
   private timer: NodeJS.Timeout | null = null;
   private inFlight: Promise<void> | null = null;
   private stopped = false;
@@ -696,8 +718,14 @@ export class ActivityWatcher {
         const activity = buildLiveActivity(scan, this.opts.getBoards());
         this.activity = activity;
         const sig = signature(activity);
-        if (sig !== this.lastSignature) {
+        // The public activity can look the same while a file under an anchor changed (an
+        // already dirty file rewritten or deleted while another file of the same node keeps
+        // last_active_at): compare this tree's file facts too, so freshness is recomputed.
+        const facts = await factsSignature(scan);
+        if (this.stopped) return;
+        if (sig !== this.lastSignature || facts !== this.lastFacts) {
           this.lastSignature = sig;
+          this.lastFacts = facts;
           this.opts.onChange(activity);
         }
       } catch (err) {
