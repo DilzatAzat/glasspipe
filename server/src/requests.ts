@@ -1,6 +1,6 @@
-import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import path from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { writeJsonAtomic } from './atomic.js';
+import { cleanRepoPath, pathProblemMessage } from './paths.js';
 import { effectiveAnchors } from './anchors.js';
 import { Mutex } from './mutex.js';
 import { StoreError } from './store.js';
@@ -126,14 +126,20 @@ function newestFirst(list: AiRequest[]): AiRequest[] {
 }
 
 /** Clean list of repo-relative file paths reported by an agent. */
-export function cleanFiles(files: unknown): string[] | undefined {
+/**
+ * `roots`: the project directory (and its real path), so absolute paths inside it become
+ * relative; any other absolute path is refused.
+ */
+export function cleanFiles(files: unknown, roots: string[] = []): string[] | undefined {
   if (files === undefined || files === null) return undefined;
   if (!Array.isArray(files)) throw new RequestError(400, '"files_changed" must be an array of paths');
   const out = new Set<string>();
   for (const f of files) {
     if (typeof f !== 'string') throw new RequestError(400, '"files_changed" must be an array of paths');
-    const p = f.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '');
-    if (p && p.length <= 400) out.add(p);
+    // Same rules as run steps: no NUL, nothing outside the project, at most 400 characters.
+    const c = cleanRepoPath(f, 400, roots);
+    if ('problem' in c) throw new RequestError(400, pathProblemMessage('files_changed', f, c.problem));
+    if (c.path) out.add(c.path);
     if (out.size >= MAX_FILES) break;
   }
   return [...out];
@@ -356,15 +362,7 @@ export class RequestStore {
       if (!this.loaded) throw new StoreError('Request store not initialized');
       const draft = structuredClone(this.data);
       const value = mutator(draft, new Date().toISOString());
-      await mkdir(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-      try {
-        await writeFile(tmp, `${JSON.stringify(draft, null, 2)}\n`, 'utf8');
-        await rename(tmp, file);
-      } catch (err) {
-        await unlink(tmp).catch(() => undefined);
-        throw err;
-      }
+      await writeJsonAtomic(file, draft);
       this.data = draft;
       return structuredClone(value);
     });

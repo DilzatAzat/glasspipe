@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { git as runGit } from './proc.js';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { FileAccessError, isInside, looksBinary, segments } from './files.js';
@@ -13,49 +13,16 @@ import type { FileDiffResponse } from './types.js';
 
 export const MAX_DIFF_LINES = 300;
 export const MAX_DIFF_BYTES = 120 * 1024;
-const GIT_TIMEOUT_MS = 5_000;
 const NEW_FILE_MAX_BYTES = 1024 * 1024;
 const HEX = /^[0-9a-f]{4,64}$/i;
 
-interface GitRun {
-  code: number | null;
-  stdout: string;
-  overflow: boolean;
-}
-
-function git(cwd: string, args: string[], maxBytes = MAX_DIFF_BYTES * 2): Promise<GitRun> {
-  return new Promise((resolve) => {
-    let child;
-    try {
-      child = spawn('git', ['-C', cwd, '-c', 'core.quotePath=false', ...args], {
-        stdio: ['ignore', 'pipe', 'ignore'],
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' },
-      });
-    } catch {
-      resolve({ code: null, stdout: '', overflow: false });
-      return;
-    }
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let overflow = false;
-    const timer = setTimeout(() => child.kill('SIGKILL'), GIT_TIMEOUT_MS);
-    child.stdout.on('data', (c: Buffer) => {
-      if (overflow) return;
-      size += c.length;
-      if (size > maxBytes) {
-        overflow = true;
-        child.kill('SIGKILL');
-      } else chunks.push(c);
-    });
-    child.on('error', () => {
-      clearTimeout(timer);
-      resolve({ code: null, stdout: '', overflow });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout: Buffer.concat(chunks).toString('utf8'), overflow });
-    });
-  });
+/**
+ * git for diffs: no external diff tools, no pager. `maxBytes` caps the output; `overflow`
+ * says the cap was hit (the caller marks the diff truncated instead of failing).
+ */
+async function git(cwd: string, args: string[], maxBytes = MAX_DIFF_BYTES * 2) {
+  const r = await runGit(cwd, args, { timeoutMs: 5_000, maxBytes, env: { GIT_EXTERNAL_DIFF: '', GIT_PAGER: 'cat' } });
+  return { code: r.code, stdout: r.stdout, overflow: r.truncated };
 }
 
 function empty(rel: string): FileDiffResponse {

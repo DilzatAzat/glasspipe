@@ -172,7 +172,7 @@ async function main(): Promise<void> {
       }
       if (action === 'spans' && req.method === 'POST') {
         const writable = manager.writableContext(ctx);
-        const input = validateSpan(await readBody(req));
+        const input = validateSpan(await readBody(req), manager.projectRoots(writable));
         const { span, run } = await writable.runs.recordSpan(runId, input, writable.store.boardsView());
         manager.runsChanged(writable);
         return sendJson(res, 201, { span, run: manager.enrichRun(writable, run), runs: manager.runsOf(writable) });
@@ -220,6 +220,12 @@ async function main(): Promise<void> {
       }
       res.setHeader('Allow', 'PATCH, DELETE, OPTIONS');
       throw new HttpError(405, `Method ${req.method} not allowed`);
+    }
+    // Legacy routes (V0.5 notes, V0.6 verify): the current web app does not call them; kept for
+    // older clients and marked deprecated. Changes for an AI go through /api/requests.
+    if (/^\/api\/boards\/[^/]+\/nodes\/[^/]+\/(verify|notes)(\/|$)/.test(pathname)) {
+      res.setHeader('Deprecation', 'true');
+      res.setHeader('Link', '</api/requests>; rel="successor-version"');
     }
     const verify = /^\/api\/boards\/([^/]+)\/nodes\/([^/]+)\/verify\/?$/.exec(pathname);
     if (verify) {

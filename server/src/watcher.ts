@@ -1,4 +1,6 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { isInside, normalizeRepoPath } from './paths.js';
+import type { ChildProcess } from 'node:child_process';
+import { parseStatusZ, runProcess, type ProcResult } from './proc.js';
 import { open, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { effectiveAnchors } from './anchors.js';
@@ -7,6 +9,7 @@ import type {
   DetectedAgentProcess,
   LiveActivity,
   LiveAgentEvent,
+  MacroPhaseKind,
   NodeLiveActivity,
   PipelineBoard,
   RecentCommit,
@@ -65,61 +68,20 @@ export interface ActivityScan {
   session_events: SessionEvent[];
 }
 
-interface RunResult {
-  stdout: string;
-  code: number | null;
-  truncated: boolean;
-}
-
-/** Runs a command with a timeout and an output cap. Resolves null if it cannot start. */
-function run(
+/** Runs a command with the watcher's timeout and output cap. Resolves null if it cannot start. */
+async function run(
   cmd: string,
   args: string[],
   children: Set<ChildProcess>,
   opts: { cwd?: string; timeoutMs?: number; maxBytes?: number } = {},
-): Promise<RunResult | null> {
-  const maxBytes = opts.maxBytes ?? COMMAND_MAX_BYTES;
-  return new Promise((resolve) => {
-    let child: ChildProcess;
-    try {
-      child = spawn(cmd, args, {
-        cwd: opts.cwd,
-        stdio: ['ignore', 'pipe', 'ignore'],
-        // GIT_OPTIONAL_LOCKS=0 keeps `git status` from taking index.lock, so polling never
-        // collides with an agent's own git commands.
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' },
-      });
-    } catch {
-      resolve(null);
-      return;
-    }
-    children.add(child);
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let truncated = false;
-    const timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs ?? COMMAND_TIMEOUT_MS);
-    child.stdout!.on('data', (chunk: Buffer) => {
-      if (truncated) return;
-      size += chunk.length;
-      if (size > maxBytes) {
-        truncated = true;
-        chunks.push(chunk.subarray(0, chunk.length - (size - maxBytes)));
-        child.kill('SIGKILL');
-        return;
-      }
-      chunks.push(chunk);
-    });
-    child.on('error', () => {
-      clearTimeout(timer);
-      children.delete(child);
-      resolve(null);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      children.delete(child);
-      resolve({ stdout: Buffer.concat(chunks).toString('utf8'), code, truncated });
-    });
+): Promise<ProcResult | null> {
+  const r = await runProcess(cmd, args, {
+    cwd: opts.cwd,
+    timeoutMs: opts.timeoutMs ?? COMMAND_TIMEOUT_MS,
+    maxBytes: opts.maxBytes ?? COMMAND_MAX_BYTES,
+    children,
   });
+  return r.failed ? null : r;
 }
 
 async function realOrSelf(p: string): Promise<string> {
@@ -128,10 +90,6 @@ async function realOrSelf(p: string): Promise<string> {
   } catch {
     return path.resolve(p);
   }
-}
-
-function isInside(child: string, parent: string): boolean {
-  return child === parent || child.startsWith(parent.endsWith('/') ? parent : `${parent}/`);
 }
 
 function ignored(file: string): boolean {
@@ -265,20 +223,6 @@ async function processCwds(pids: number[], children: Set<ChildProcess>): Promise
 }
 
 // --- 3. git status and log ---------------------------------------------------
-
-/** Parses `git status --porcelain -z`. Renames contribute their new path. */
-function parseStatusZ(out: string): string[] {
-  const files: string[] = [];
-  const parts = out.split('\0');
-  for (let i = 0; i < parts.length; i++) {
-    const entry = parts[i];
-    if (entry.length < 4) continue;
-    const xy = entry.slice(0, 2);
-    files.push(entry.slice(3));
-    if (xy[0] === 'R' || xy[0] === 'C') i += 1; // skip the original path
-  }
-  return files;
-}
 
 async function dirtyFiles(worktree: string, children: Set<ChildProcess>, prefix = ''): Promise<{ files: string[]; count: number }> {
   const res = await run(
@@ -511,7 +455,7 @@ function normalizePattern(raw: string, projectRoots: string[]): string | null {
   p = p.replace(/#.*$/, '').replace(/:\d+(:\d+)?$/, ''); // "file.ts#symbol", "file.ts:12"
   const root = projectRoots.find((r) => isInside(p, r));
   if (root) p = path.relative(root, p);
-  p = p.replace(/^(\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '');
+  p = normalizeRepoPath(p);
   if (!p || p === '.' || p === '*' || p === '**') return null; // would match the whole repo
   return p;
 }
@@ -555,9 +499,9 @@ function recentWindow(scan: ActivityScan): RecentCommit[] {
   );
 }
 
-/** Session events with is_live computed against `now`. */
+/** Session events with is_live computed against `now`. The internal command kind stays out. */
 function liveEvents(scan: ActivityScan, now: number): LiveAgentEvent[] {
-  return scan.session_events.map((e) => ({ ...e, is_live: now - Date.parse(e.timestamp) < LIVE_WINDOW_MS }));
+  return scan.session_events.map(({ kind: _kind, ...e }) => ({ ...e, is_live: now - Date.parse(e.timestamp) < LIVE_WINDOW_MS }));
 }
 
 /**
@@ -656,6 +600,26 @@ function signature(activity: LiveActivity): string {
   return JSON.stringify(rest);
 }
 
+/**
+ * Internal signature of the project's own working tree: HEAD plus, for each file dirty there,
+ * whether it exists and its mtime and size. One stat per dirty file, no git call. Used only
+ * to decide whether to notify; it is not part of LiveActivity.
+ */
+async function factsSignature(scan: ActivityScan): Promise<string> {
+  const own = scan.dirty_files.filter((f) => scan.dirty_locations.get(f)?.has(scan.project_real));
+  const files = await Promise.all(
+    own.map(async (f) => {
+      try {
+        const st = await stat(path.join(scan.project_dir, f));
+        return [f, st.mtimeMs, st.size];
+      } catch {
+        return [f, null, null];
+      }
+    }),
+  );
+  return JSON.stringify([scan.recent_commits[0]?.hash ?? null, files]);
+}
+
 // ---------------------------------------------------------------------------
 // Poll loop
 // ---------------------------------------------------------------------------
@@ -674,6 +638,8 @@ export class ActivityWatcher {
   private scan: ActivityScan | null = null;
   private activity: LiveActivity | null = null;
   private lastSignature = '';
+  /** Internal file facts of the last notified scan (see factsSignature); never broadcast. */
+  private lastFacts = '';
   private timer: NodeJS.Timeout | null = null;
   private inFlight: Promise<void> | null = null;
   private stopped = false;
@@ -693,6 +659,29 @@ export class ActivityWatcher {
 
   current(): LiveActivity | null {
     return this.activity;
+  }
+
+  /**
+   * Git facts of the project's own working tree from the last scan: HEAD (short hash of the
+   * latest commit) and the files dirty there (not in other worktrees). Null before the first
+   * scan, or when the project is not a git repository.
+   */
+  fileFacts(): { head: string; dirty: string[] } | null {
+    const scan = this.scan;
+    const head = scan?.recent_commits[0]?.hash;
+    if (!scan || !head) return null;
+    const dirty = scan.dirty_files.filter((f) => scan.dirty_locations.get(f)?.has(scan.project_real));
+    return { head, dirty };
+  }
+
+  /**
+   * Event id -> macro kind of its full shell command, from the last scan. Internal: session
+   * runs use it to classify steps; it is never part of live_activity.
+   */
+  commandKinds(): Map<string, MacroPhaseKind> {
+    const out = new Map<string, MacroPhaseKind>();
+    for (const e of this.scan?.session_events ?? []) if (e.kind) out.set(e.id, e.kind);
+    return out;
   }
 
   /**
@@ -729,8 +718,14 @@ export class ActivityWatcher {
         const activity = buildLiveActivity(scan, this.opts.getBoards());
         this.activity = activity;
         const sig = signature(activity);
-        if (sig !== this.lastSignature) {
+        // The public activity can look the same while a file under an anchor changed (an
+        // already dirty file rewritten or deleted while another file of the same node keeps
+        // last_active_at): compare this tree's file facts too, so freshness is recomputed.
+        const facts = await factsSignature(scan);
+        if (this.stopped) return;
+        if (sig !== this.lastSignature || facts !== this.lastFacts) {
           this.lastSignature = sig;
+          this.lastFacts = facts;
           this.opts.onChange(activity);
         }
       } catch (err) {

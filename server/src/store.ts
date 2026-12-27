@@ -1,6 +1,6 @@
-import { randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readFile, rename } from 'node:fs/promises';
+import { writeJsonAtomic } from './atomic.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Mutex } from './mutex.js';
@@ -240,14 +240,6 @@ export class BoardStore {
   }
 
   private async writeToDisk(data: BoardsStore): Promise<void> {
-    await mkdir(path.dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    try {
-      await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-      await rename(tmp, this.filePath);
-    } catch (err) {
-      await unlink(tmp).catch(() => undefined);
-      throw err;
-    }
+    await writeJsonAtomic(this.filePath, data);
   }
 }

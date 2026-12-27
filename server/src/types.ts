@@ -433,6 +433,11 @@ export interface RunSpan {
   cost_label?: string | null;
   started_at: string;
   ended_at?: string | null;
+  /**
+   * Internal, local session steps only: the macro kind of the full command, classified when
+   * the session log was read. Stripped before any response or broadcast.
+   */
+  kind_hint?: MacroPhaseKind;
 }
 
 /** One execution of a harness, agent session or pipeline. */
@@ -479,6 +484,11 @@ export interface TouchedModule {
   dimension: BoardDimension;
   activity: ModuleActivity;
   span_count: number;
+  /**
+   * True when the module was matched by its nearest directory because no anchor covers the
+   * files (the map does not cover them yet). Omitted for exact matches.
+   */
+  inferred?: boolean;
 }
 
 export interface MacroPhase {
@@ -496,6 +506,8 @@ export interface MacroPhase {
   span_ids: string[];
   duration_ms?: number | null;
   cost_label?: string | null;
+  /** Full sentence for a tooltip: modules named, files not on the map, failures. */
+  detail?: string;
 }
 
 /** Server -> browser WebSocket messages (docs/CONTRACT.md §1.4, §5, §6). */

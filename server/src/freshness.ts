@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { git as runGit, parseStatusZ } from './proc.js';
 import { effectiveAnchors } from './anchors.js';
 import { findMatches, type ProjectFiles } from './files.js';
 import type { CodeAnchor, NodeFreshness, PipelineBoard, PipelineNode, ResolvedAnchor } from './types.js';
@@ -11,53 +11,12 @@ import type { CodeAnchor, NodeFreshness, PipelineBoard, PipelineNode, ResolvedAn
  * `diff --name-only <baseline>..HEAD` per distinct baseline commit.
  */
 
-const GIT_TIMEOUT_MS = 5_000;
-const GIT_MAX_BYTES = 4 * 1024 * 1024;
 const MAX_MATCH_LINES = 50;
 export const PLANNED_REASON = '规划中 · 尚未绑定源码';
 
-function git(cwd: string, args: string[]): Promise<{ code: number | null; stdout: string }> {
-  return new Promise((resolve) => {
-    let child;
-    try {
-      child = spawn('git', ['-C', cwd, ...args], {
-        stdio: ['ignore', 'pipe', 'ignore'],
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' },
-      });
-    } catch {
-      resolve({ code: null, stdout: '' });
-      return;
-    }
-    const chunks: Buffer[] = [];
-    let size = 0;
-    const timer = setTimeout(() => child.kill('SIGKILL'), GIT_TIMEOUT_MS);
-    child.stdout.on('data', (c: Buffer) => {
-      size += c.length;
-      if (size > GIT_MAX_BYTES) child.kill('SIGKILL');
-      else chunks.push(c);
-    });
-    child.on('error', () => {
-      clearTimeout(timer);
-      resolve({ code: null, stdout: '' });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout: Buffer.concat(chunks).toString('utf8') });
-    });
-  });
-}
-
-/** Repo-relative paths from `git status --porcelain -z`, relative to `prefix` inside the repo. */
-function parseStatus(out: string): string[] {
-  const files: string[] = [];
-  const parts = out.split('\0');
-  for (let i = 0; i < parts.length; i++) {
-    const e = parts[i];
-    if (e.length < 4) continue;
-    files.push(e.slice(3));
-    if (e[0] === 'R' || e[0] === 'C') i += 1;
-  }
-  return files;
+/** Fixed timeout and output cap for the freshness git calls. */
+function git(cwd: string, args: string[]) {
+  return runGit(cwd, args, { timeoutMs: 5_000, maxBytes: 4 * 1024 * 1024 });
 }
 
 export interface GitState {
@@ -78,17 +37,17 @@ export async function readGitState(projectDir: string, baselines: string[]): Pro
   const [head, prefixRes, status] = await Promise.all([
     git(projectDir, ['rev-parse', 'HEAD']),
     git(projectDir, ['rev-parse', '--show-prefix']),
-    git(projectDir, ['-c', 'core.quotePath=false', 'status', '--porcelain', '-z', '-uall']),
+    git(projectDir, ['status', '--porcelain', '-z', '-uall']),
   ]);
   const headCommit = head.code === 0 ? head.stdout.trim() || null : null;
   const prefix = prefixRes.code === 0 ? prefixRes.stdout.trim() : '';
-  const dirty = new Set(status.code === 0 ? relativize(parseStatus(status.stdout), prefix) : []);
+  const dirty = new Set(status.code === 0 ? relativize(parseStatusZ(status.stdout), prefix) : []);
   const changedSince = new Map<string, Set<string> | null>();
   if (headCommit) {
     const distinct = [...new Set(baselines.filter((b) => b && b !== headCommit))];
     await Promise.all(
       distinct.map(async (b) => {
-        const res = await git(projectDir, ['-c', 'core.quotePath=false', 'diff', '--name-only', `${b}..HEAD`]);
+        const res = await git(projectDir, ['diff', '--name-only', `${b}..HEAD`]);
         changedSince.set(b, res.code === 0 ? new Set(relativize(res.stdout.split('\n').filter(Boolean), prefix)) : null);
       }),
     );
