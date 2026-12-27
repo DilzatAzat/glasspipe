@@ -160,6 +160,9 @@
   }
 }
 @media (max-width: 1120px) {
+  header {
+    --search-width: 32vw;
+  }
   .left,
   .right {
     gap: 10px;
@@ -171,9 +174,6 @@
   .right > button:last-child:before,
   .project:before {
     left: -8px;
-  }
-  .search {
-    width: 32vw;
   }
   .canvas {
     padding-inline: 12px;
@@ -228,9 +228,6 @@
   }
   .left {
     flex: 1;
-    min-width: 0;
-  }
-  .project {
     min-width: 0;
   }
   .meta {

@@ -163,6 +163,7 @@ header,
   color: var(--red);
 }
 header {
+  --search-width: min(36vw, 460px);
   flex: none;
   height: 56px;
   padding: 0 2vw;
@@ -179,7 +180,7 @@ header button {
 .left,
 .right {
   gap: 16px;
-  max-width: 32%;
+  max-width: calc((100% - var(--search-width)) / 2 - 16px);
   white-space: nowrap;
 }
 .right > button:last-child,
@@ -202,6 +203,9 @@ header button {
   letter-spacing: -0.6px;
   flex: none;
 }
+.project {
+  min-width: 0;
+}
 .project strong,
 .search span,
 .card-text small,
@@ -214,7 +218,7 @@ header button {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
-  width: min(36vw, 460px);
+  width: var(--search-width);
   background: #f5f7fb;
   color: var(--soft);
   border: 1px solid #dce5f1;
