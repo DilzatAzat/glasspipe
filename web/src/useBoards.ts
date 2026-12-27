@@ -63,6 +63,8 @@ function normalize(boards: SnapshotPayload['boards']) {
       id,
       {
         ...board,
+        view_mode:
+          board.view_mode ?? (board.dimension === 'journey' || id === 'journey' ? 'tree' : 'architecture'),
         edges: board.edges ?? [],
         nodes: board.nodes.map((n, index) => {
           const anchors = n.anchors?.length ? n.anchors : legacyAnchors(n.module_path ?? '')

@@ -57,9 +57,7 @@ export function hierarchy(snapshot: SnapshotPayload) {
       }
     }
   }
-  const roots = all
-    .filter((b) => b.board_id === 'live' || !parents.has(b))
-    .sort((a, b) => Number(b.board_id === 'live') - Number(a.board_id === 'live'))
+  const roots = all.filter((b) => b.board_id === 'journey' || b.board_id === 'live' || !parents.has(b))
   const reachable = new Set<PipelineBoard>()
   function visit(b: PipelineBoard) {
     if (reachable.has(b)) return
@@ -77,6 +75,12 @@ export function hierarchy(snapshot: SnapshotPayload) {
       visit(b)
     }
 
+  const isJourney = (b: PipelineBoard) => b.dimension === 'journey' || b.board_id === 'journey'
+  const journeyRoot = roots.find((b) => b.board_id === 'journey') ?? roots.find(isJourney)
+  const other = roots.filter((b) => !isJourney(b))
+  const archRoot =
+    other.find((b) => b.board_id === 'live') ?? other.find((b) => b.dimension === 'architecture') ?? other[0]
+  const home = journeyRoot ?? archRoot
   const owner = new Map<PipelineNode, PipelineBoard>()
   for (const b of all) for (const n of b.nodes) owner.set(n, b)
   function mark(item: PipelineNode | PipelineBoard, signal: Signal) {
@@ -108,7 +112,7 @@ export function hierarchy(snapshot: SnapshotPayload) {
     const path: PipelineBoard[] = []
     while (b && !path.includes(b)) {
       path.unshift(b)
-      if (b.board_id === 'live') break
+      if (roots.includes(b)) break
       b = parents.get(b)
     }
     return path
@@ -159,5 +163,19 @@ export function hierarchy(snapshot: SnapshotPayload) {
     }
     return options.sort((a, b) => b.results - a.results || b.count - a.count)[0]
   }
-  return { roots, children, trail, signals, snapshot, edits, shared, ownerOf, tour }
+  return {
+    roots,
+    journeyRoot,
+    archRoot,
+    home,
+    isJourney,
+    children,
+    trail,
+    signals,
+    snapshot,
+    edits,
+    shared,
+    ownerOf,
+    tour,
+  }
 }

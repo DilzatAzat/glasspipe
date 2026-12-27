@@ -42,22 +42,30 @@ function localHits(graph: Hierarchy, q: string): SearchHit[] {
             anchor: a && { path: a.path, symbol: a.symbol, text: e.message },
           })
         }
+      const step = n.trace?.find((step) => includes(step.title) || includes(step.detail))
       const fields = {
         title: n.title,
         alias: title(n),
         anchor: n.anchors?.flatMap((a) => [a.path, a.symbol, a.text]).join(' '),
         trigger: n.trigger,
         outcome: n.outcome,
+        trace: step && `${step.stage} · ${includes(step.title) ? step.title : step.detail}`,
       }
       const hit = Object.entries(fields).find(([, v]) => includes(v))
       if (hit) {
-        const a = anchors?.find((a) => [a.path, a.symbol, a.text].some(includes)) ?? anchors?.[0]
+        const trace = hit[0] === 'trace'
+        const a = trace
+          ? anchors?.find((a) => step?.anchor_id && a.anchor_id === step.anchor_id)
+          : anchors?.find((a) => [a.path, a.symbol, a.text].some(includes)) ?? anchors?.[0]
+        const fallback = trace
+          ? n.anchors?.find((a) => step?.anchor_id && a.id === step.anchor_id)
+          : n.anchors?.[0]
         found.push({
           ...base,
           kind: 'node',
           matched_field: hit[0],
           snippet: hit[1]!,
-          anchor: a ? { ...a, line: a.focus_line } : n.anchors?.[0],
+          anchor: a ? { ...a, line: a.focus_line } : fallback,
         })
       }
     }
@@ -127,7 +135,12 @@ function cleanHits(graph: Hierarchy, results: SearchHit[]) {
     if (n && path.at(-1) !== title(n)) path.push(title(n))
     hits.push({
       ...h,
-      snippet: h.kind === 'error_case' ? a?.text || h.snippet : n ? n.title : h.snippet,
+      snippet:
+        h.kind === 'error_case'
+          ? a?.text || h.snippet
+          : h.matched_field === 'trace'
+            ? h.snippet
+            : (n?.title ?? h.snippet),
       breadcrumb: path,
     })
   }

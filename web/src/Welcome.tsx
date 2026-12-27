@@ -5,9 +5,9 @@ import { api } from './useBoards'
 
 export function Welcome({ snapshot: s }: { snapshot: SnapshotPayload }) {
   const scan = s.cold_start
-  const draw = '用 Glasspipe 画出这个项目的整体框架和核心流程'
+  const draw = '用 Glasspipe 画出这个项目的用户全流程和系统架构，从每个入口标到结果，说明幕后经过哪些步骤'
   const plan = '我想在 Glasspipe 先梳理一下我们要做的 [系统/功能] 框架和分支流程，先画蓝图暂不写代码'
-  const once = `${draw}。项目 ${s.project_name}（${s.project_dir}）。先用 GET ${api}/api/boards 确认当前项目 ID 为 ${s.project_id}，不一致就停止。只读分析仓库，返回 {version:1,boards:{live:…}} JSON 供我审核，不直接写磁盘。每张图含 board_id,title,view_mode,nodes,edges；根图 live 用 architecture，梳理 6–10 个业务模块及真实调用关系，选 1–3 条主要入口通过 child_board_id 关联 tree 子图，画出触发、判断、成功和失败。节点用 id,title,short_title,kind,trigger,outcome,anchors:[{id,path,text或symbol}],error_cases:[{condition,message,anchor_id}]，保留真实原文。边用 id,source,target,kind,label，旁路用 guard。只描述有依据的关系，不修改业务代码。`
+  const once = `${draw}。项目 ${s.project_name}（${s.project_dir}）。先用 GET ${api}/api/boards 确认当前项目 ID 为 ${s.project_id}，不一致就停止。只读分析仓库，返回 {version:1,boards:{journey:…,live:…}} JSON 供我审核，不直接写磁盘。每张图含 board_id,dimension,title,view_mode,nodes,edges；journey 用 dimension:journey、view_mode:tree，画全一级操作，通过 child_board_id 关联子图展示触发、判断、成功和失败；live 用 dimension:architecture、view_mode:architecture，梳理业务模块及真实调用关系。节点用 id,title,short_title,kind,trigger,outcome,anchors:[{id,path,text或symbol}],error_cases:[{condition,message,anchor_id}]，保留真实原文，注明 state_effect (navigate/return/inline/silent)、return_target 和 trace:[{stage,title,detail,anchor_id}]。边用 id,source,target,kind,label，旁路用 guard。只描述有依据的关系，不修改业务代码。`
   return (
     <main className="welcome">
       <h1>欢迎接入 {s.project_name}，你想先做什么？</h1>

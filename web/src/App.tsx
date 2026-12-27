@@ -1,15 +1,49 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, Map as MapIcon, X } from 'lucide-react'
+import { ArrowLeft, Boxes, Map as MapIcon, Route, X } from 'lucide-react'
 import { BoardHeader } from './BoardHeader'
-import { CodePreview } from './CodePreview'
+import { CodePreview, CopyButton } from './CodePreview'
 import { GlobalSearch } from './GlobalSearch'
 import { Guide, MapView } from './MapView'
 import { NodeInspector } from './NodeInspector'
 import { Welcome } from './Welcome'
 import { hierarchy, type Navigate } from './hierarchy'
 import { title, topology } from './model'
-import type { PipelineBoard, PipelineNode, SearchHit, SnapshotPayload } from './pipeline'
+import {
+  BOARD_DIMENSIONS,
+  type BoardDimension,
+  type PipelineBoard,
+  type PipelineNode,
+  type SearchHit,
+  type SnapshotPayload,
+} from './pipeline'
 import { switchedMessage, useBoards, type BoardActions } from './useBoards'
+
+const dimensions = {
+  journey: {
+    name: '用户全流程',
+    icon: Route,
+    prompt: '从用户入口到每个操作的成功和失败结果，标出状态变化和幕后的代码步骤',
+  },
+  architecture: {
+    name: '系统架构',
+    icon: Boxes,
+    prompt: '从入口到核心服务和数据存储，标清模块之间的调用关系',
+  },
+}
+
+function MissingMap({ dimension, project }: { dimension: BoardDimension; project: string }) {
+  const { name, icon: Icon, prompt } = dimensions[dimension]
+  const instruction = `用 Glasspipe 为「${project}」补画${name}，${prompt}，保留已有地图。`
+  return (
+    <section className="missing-map">
+      <Icon size={28} />
+      <h1>还没有{name}图</h1>
+      <p>在项目的 AI 对话里发送这句话：</p>
+      <blockquote>{instruction}</blockquote>
+      <CopyButton text={instruction} label="复制给 AI" />
+    </section>
+  )
+}
 
 interface Frame {
   board: string
@@ -35,8 +69,17 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     [menu, setMenu] = useState(''),
     [list, toggle] = useState(false)
   const [selection, select] = useState<Selection>({ serial: 0 })
-  const current = s.boards[stack.at(-1)?.board || '']
-  const board = current || graph.roots[0],
+  const [requested, setRequested] = useState<BoardDimension>()
+  const current =
+    stack.length && stack.every((f) => s.boards[f.board]) ? s.boards[stack.at(-1)!.board] : undefined
+  const root = current ? s.boards[stack[0].board] : undefined
+  const dimension = root
+    ? graph.isJourney(root)
+      ? 'journey'
+      : 'architecture'
+    : (requested ?? (graph.journeyRoot ? 'journey' : 'architecture'))
+  const journey = dimension === 'journey'
+  const board = current ?? (journey ? graph.journeyRoot : graph.archRoot),
     frames = current ? stack : board ? [{ board: board.board_id }] : []
   const node =
       board?.board_id === selection.board ? board?.nodes.find((n) => n.id === selection.node) : undefined,
@@ -44,10 +87,17 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
   const inspect = (node?: string, hit?: SearchHit, id = board?.board_id) =>
     select((old) => ({ board: id, node, hit, serial: old.serial + 1 }))
   const close = () => inspect()
+  function switchTo(next: BoardDimension) {
+    setRequested(next)
+    setStack([])
+    setMenu('')
+    close()
+  }
   const go: Navigate = (id, nodeId, hit) => {
     const b = s.boards[id]
     setMenu('')
     const trail = graph.trail(b)
+    setRequested(undefined)
     setStack(
       trail.map((item, i) => ({
         board: item.board_id,
@@ -84,25 +134,24 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
   }
   function openTo(b: PipelineBoard, id?: string) {
     const t = topology(b),
-      path = id ? t.path(id).slice(0, -1) : [t.decision]
+      path = id ? t.path(id).slice(0, -1) : b === graph.journeyRoot ? [] : [t.decision]
     return [...new Set([...t.roots.map((n) => n.id), ...path])]
   }
   function enter(n: PipelineNode) {
     const child = graph.children.get(n)!,
       existing = frames.findIndex((f) => f.board === child.board_id)
     if (existing >= 0) return back(existing + 1)
+    if (graph.roots.includes(child)) return go(child.board_id)
     setStack([...frames, { board: child.board_id, via: n.id }])
     close()
   }
   const tree = board?.view_mode === 'tree',
     t = board && topology(board)
-  const project =
-    board?.title.replace(/\s*[（(]v?\d+(?:\.\d+)*[）)]$/, '').replace(/\s*(系统)?架构(图)?$/, '') ||
-    s.project_name
+  const journeyHome = journey && frames.length === 1
   const crumbs = frames.flatMap((f, i) => {
     const parent = s.boards[frames[i - 1]?.board],
       via = parent?.nodes.find((n) => n.id === f.via)
-    if (!i) return [{ text: '项目地图', level: 1 }]
+    if (!i) return [{ text: dimensions[dimension].name, level: 1 }]
     const result = [{ text: via ? title(via) : s.boards[f.board]?.title, level: i + 1 }]
     if (parent?.view_mode === 'tree' && via) {
       const entry = topology(parent).entry
@@ -122,45 +171,71 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
         }}
       />
       <div className="workspace">
-        {!board ? (
+        {!graph.home ? (
           s.is_demo ? (
             <main>示例 · 只读</main>
           ) : (
             <Welcome snapshot={s} />
           )
         ) : (
-          <main key={board.board_id} className={tree ? 'tree' : 'system'}>
-            {(tree || frames.length > 1) && (
-              <nav className="crumbs">
-                <ArrowLeft size={16} />
-                {crumbs.map(({ text, level }, i) => (
-                  <button key={i} onClick={() => back(level)}>
-                    {text}
-                  </button>
-                ))}
-              </nav>
+          <main className={`${tree ? 'tree' : 'system'} ${journey ? 'journey' : ''}`}>
+            <div className="map-nav">
+              <div role="group" aria-label="地图维度" className="dimensions">
+                {BOARD_DIMENSIONS.map((d) => {
+                  const { icon: Icon, name } = dimensions[d]
+                  return (
+                    <button key={d} aria-pressed={dimension === d} onClick={() => switchTo(d)}>
+                      <Icon size={16} />
+                      {name}
+                    </button>
+                  )
+                })}
+              </div>
+              {frames.length > 1 && (
+                <nav className="crumbs">
+                  <ArrowLeft size={16} />
+                  {crumbs.map(({ text, level }, i) => (
+                    <button key={i} onClick={() => back(level)}>
+                      {text}
+                    </button>
+                  ))}
+                </nav>
+              )}
+            </div>
+            {!board || !t ? (
+              <MissingMap dimension={dimension} project={s.project_name} />
+            ) : (
+              <>
+                <h1>
+                  {journeyHome
+                    ? `${s.project_name} 怎么用？从入口到结果的全部流程`
+                    : tree
+                      ? `${t.action}后，会发生什么？`
+                      : `${s.project_name} 是怎么工作的？`}
+                </h1>
+                {!tree && (
+                  <p className="intro">
+                    {t.entry && t.edges.length ? `从${title(t.entry)}出发，沿箭头看各模块如何配合。` : ''}
+                    点开模块，查看内部流程或提要求。
+                  </p>
+                )}
+                <MapView
+                  key={board.board_id}
+                  {...{ board, graph, list, enter, journey }}
+                  selected={node?.id}
+                  details={(n) => inspect(n.id)}
+                  open={frames.at(-1)?.open ?? openTo(board)}
+                  setOpen={(open) => {
+                    close()
+                    setStack([...frames.slice(0, -1), { ...frames.at(-1)!, open }])
+                  }}
+                />
+                {(!tree || journeyHome) && <Guide {...{ graph, board, go }} />}
+              </>
             )}
-            <h1>{tree ? `${t.action}后，会发生什么？` : `${project} 是怎么工作的？`}</h1>
-            {!tree && (
-              <p className="intro">
-                {t.entry && t.edges.length ? `从${title(t.entry)}出发，沿箭头看各模块如何配合。` : ''}
-                点开模块，查看内部流程或提要求。
-              </p>
-            )}
-            <MapView
-              {...{ board, graph, list, enter }}
-              selected={node?.id}
-              details={(n) => inspect(n.id)}
-              open={frames.at(-1)?.open ?? openTo(board)}
-              setOpen={(open) => {
-                close()
-                setStack([...frames.slice(0, -1), { ...frames.at(-1)!, open }])
-              }}
-            />
-            {!tree && <Guide {...{ graph, board, go }} />}
           </main>
         )}
-        {node ? (
+        {node && board ? (
           <NodeInspector
             key={JSON.stringify([selection.serial, node.id, node.error_cases, node.planned])}
             {...{ board, node, hit, actions, close, drafts }}

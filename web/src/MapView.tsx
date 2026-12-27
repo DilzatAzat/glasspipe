@@ -10,9 +10,11 @@ import {
   Database,
   Diamond,
   FileText,
+  Moon,
   MousePointer2,
   PanelTop,
   Route,
+  ToggleRight,
   Undo2,
   Waypoints,
   Zap,
@@ -20,10 +22,23 @@ import {
 import type { PipelineBoard as Board, PipelineNode as Step } from './pipeline'
 import type { Hierarchy, Navigate } from './hierarchy'
 import { requestHit } from './hierarchy'
-import { dashed, directCount, label, planned, subtitle, title, topology } from './model'
+import {
+  dashed,
+  directCount,
+  effectLabel,
+  journeySubtitle,
+  label,
+  planned,
+  subtitle,
+  title,
+  topology,
+} from './model'
 import { layout } from './layout'
 
 function icon(n: Step, guard: boolean) {
+  if (n.state_effect === 'return') return Undo2
+  if (n.state_effect === 'inline') return ToggleRight
+  if (n.state_effect === 'silent') return Moon
   if (guard) return Undo2
   if (n.kind === 'error') return CircleAlert
   if (n.kind === 'outcome') return CircleCheck
@@ -42,12 +57,13 @@ interface Props {
   board: Board
   selected?: string
   list: boolean
+  journey: boolean
   open: string[]
   setOpen: (ids: string[]) => void
   details: (n: Step) => void
   enter: (n: Step) => void
 }
-export function MapView({ graph, board, selected, list, open, setOpen, details, enter }: Props) {
+export function MapView({ graph, board, selected, list, journey, open, setOpen, details, enter }: Props) {
   const surface = useRef<HTMLDivElement>(null)
   const [size, resize] = useState([0, 0])
   const tree = board.view_mode === 'tree'
@@ -61,7 +77,7 @@ export function MapView({ graph, board, selected, list, open, setOpen, details, 
     observer.observe(view)
     return () => observer.disconnect()
   }, [])
-  const plot = useMemo(() => layout(board, open, size[0], size[1]), [board, open, size])
+  const plot = useMemo(() => layout(board, open, size[0], size[1], journey), [board, open, size, journey])
   const lineage = new Set(
     active
       ? plot.shown
@@ -104,15 +120,20 @@ export function MapView({ graph, board, selected, list, open, setOpen, details, 
     const plan = planned(graph.snapshot, board, n)
     const errors = n.error_cases || []
     const badge = errors.length > 1 ? `${errors.length} 条` : errors[0]?.code
+    const codeBadge = badge && <small className="code-badge">{badge}</small>
     const decision = tree && count && n.kind === 'branch'
     const text = title(n)
-    const description = !tree
-      ? subtitle(n)
-      : decision
-        ? `${count} 种结果`
-        : n === t.entry && n.title.includes('输入链接')
-          ? '输入仓库链接'
-          : ''
+    const effect = effectLabel(n)
+    const description =
+      journey && tree
+        ? journeySubtitle(n) || (decision ? `${count} 种结果` : '')
+        : !tree
+          ? subtitle(n)
+          : decision
+            ? `${count} 种结果`
+            : n === t.entry && n.title.includes('输入链接')
+              ? '输入仓库链接'
+              : ''
     const entryTitle =
       !n.short_title && n === t.entry && n.title.includes('输入链接') && board.title.includes('GitHub')
         ? 'GitHub 导入'
@@ -123,7 +144,8 @@ export function MapView({ graph, board, selected, list, open, setOpen, details, 
       <>
         <button
           className={`card ${kind} ${Icon === PanelTop ? 'window' : ''} ${plan ? 'planned' : ''}`}
-          title={n.title}
+          data-effect={n.state_effect}
+          title={journey && description ? `${n.title} · ${description}` : n.title}
           aria-expanded={count && !list ? expanded : undefined}
           onClick={action}
         >
@@ -131,10 +153,20 @@ export function MapView({ graph, board, selected, list, open, setOpen, details, 
             <Icon size={tree ? 20 : 21} />
           </span>
           <span className="card-text">
-            <strong>{entryTitle}</strong>
+            {effect ? (
+              <span className="effect-heading">
+                <strong>{entryTitle}</strong>
+                <span className="effect-badges">
+                  <span className="effect-label">{effect}</span>
+                  {codeBadge}
+                </span>
+              </span>
+            ) : (
+              <strong>{entryTitle}</strong>
+            )}
             {description && description !== text && <small>{description}</small>}
           </span>
-          {badge && <small className="code-badge">{badge}</small>}
+          {!effect && codeBadge}
           {child ? (
             <span className="plus">+{directCount(child)}</span>
           ) : (
@@ -264,8 +296,7 @@ export function Guide({ graph, board, go }: { graph: Hierarchy; board: Board; go
   const report = graph.snapshot.requests.find(
     (r) => r.state === 'review' && graph.snapshot.boards[r.board_id]?.nodes.some((n) => n.id === r.node_id),
   )
-  const edit = graph.edits[0],
-    tour = graph.tour(board)
+  const edit = graph.edits[0]
   if (report || edit) {
     const b = report ? graph.snapshot.boards[report.board_id] : edit.board
     const n = report ? b.nodes.find((n) => n.id === report.node_id)! : edit.node
@@ -296,6 +327,8 @@ export function Guide({ graph, board, go }: { graph: Hierarchy; board: Board; go
       </div>
     )
   }
+  if (graph.isJourney(board)) return null
+  const tour = graph.tour(board)
   if (!tour) return null
   return (
     <div className="guide">
