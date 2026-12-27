@@ -1,8 +1,9 @@
 # Glasspipe 任务看板 (`TASK_BOARD.md`)
 
-- **最后更新时间**：2026-12-27 16:55
+- **最后更新时间**：2026-12-27 16:58
 - **当前阶段**：V1.2 Harness 运行态白盒冲刺（静态双维度 + 运行态工具调用轨迹叠加 + 本机 AI 会话自动捕获）
 - **仓库**：`https://github.com/DilzatAzat/glasspipe`（`main`）
+- **核心定位与路线图（新会话必读）**：[docs/PRODUCT_VISION.md](docs/PRODUCT_VISION.md) · 接口契约：[docs/CONTRACT.md](docs/CONTRACT.md)
 
 ## 当前正在做
 - [ ] `T-1227-11`（Claude · `v12-server`）：后端 `RunStore`、REST `/api/runs*`、MCP `start_run / record_span / finish_run / list_runs`、本机 Claude/Codex 会话自动合成运行轨迹、Demo 运行示例与集成测试。
