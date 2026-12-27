@@ -91,6 +91,12 @@ export interface PipelineNode {
   outcome?: string | null;
   error_cases?: ErrorCase[];
   human_notes?: HumanNote[];
+  /** What this step does to the user's state (docs/CONTRACT.md §5.1). Missing means "navigate". */
+  state_effect?: StateEffect;
+  /** Where a state_effect "return" lands, e.g. "首页", "待命". */
+  return_target?: string;
+  /** Ordered behind-the-scenes steps shown as the white-box timeline. */
+  trace?: TraceStep[];
   /** Agent currently working on the module; null when nobody holds it. */
   assignee?: string | null;
   /** Short live description of what the assignee is doing right now. */
@@ -116,6 +122,11 @@ export interface PipelineBoard {
   description?: string;
   /** Missing means "architecture". */
   view_mode?: BoardViewMode;
+  /**
+   * Which of the two top-level views this board belongs to (docs/CONTRACT.md §5.1).
+   * Missing: "journey" when board_id is "journey", otherwise "architecture".
+   */
+  dimension?: BoardDimension;
   parent_board_id?: string | null;
   parent_node_id?: string | null;
   /** HEAD when the board was last synced. */
@@ -349,4 +360,30 @@ export interface FileReadResponse {
   truncated: boolean;
   content: string;
   matches?: Array<{ line: number; preview: string; match_kind: 'text' | 'symbol' }>;
+}
+
+// ---------------------------------------------------------------------------
+// V1.1 two dimensions, state-machine semantics, white-box trace (docs/CONTRACT.md §5)
+// ---------------------------------------------------------------------------
+
+export type BoardDimension = 'journey' | 'architecture';
+export const BOARD_DIMENSIONS = ['journey', 'architecture'] as const;
+
+export type StateEffect = 'navigate' | 'return' | 'inline' | 'silent';
+export const STATE_EFFECTS = ['navigate', 'return', 'inline', 'silent'] as const;
+
+export interface TraceStep {
+  /** Stage tag, e.g. "前端界面" | "飞书入口" | "接口路由" | "意图判断" | "核心服务" | "数据存储" | "外部服务" | "用户看到". */
+  stage: string;
+  /** What happens at this step, in plain words. */
+  title: string;
+  /** Optional detail: HTTP route, card type, condition, table… */
+  detail?: string;
+  /** One of node.anchors[].id, so the step opens the code at that line. */
+  anchor_id?: string;
+}
+
+/** Explicit dimension, else inferred from the board id (docs/CONTRACT.md §5.1). */
+export function boardDimension(board: Pick<PipelineBoard, 'board_id' | 'dimension'>): BoardDimension {
+  return board.dimension ?? (board.board_id === 'journey' ? 'journey' : 'architecture');
 }

@@ -16,6 +16,7 @@ const FIELD_SCORE: Record<string, number> = {
   anchor: 60,
   trigger: 50,
   outcome: 40,
+  trace: 35,
   cold_start: 30,
 };
 
@@ -116,8 +117,14 @@ export function search(
       if (!matched && anchorHit) {
         matched = ['anchor', [anchorHit.path, anchorHit.symbol, anchorHit.text].filter(Boolean).join(' · ')];
       }
+      // White-box steps (docs/CONTRACT.md §5.2): "签名校验" finds the node whose trace mentions it.
+      const traceHit = !matched ? node.trace?.find((t) => has(t.title) || has(t.detail)) : undefined;
+      const traceAnchor = traceHit?.anchor_id ? anchors.find((a) => a.id === traceHit.anchor_id) : undefined;
+      if (traceHit) {
+        matched = ['trace', `${traceHit.stage} · ${has(traceHit.title) ? traceHit.title : traceHit.detail}`];
+      }
       if (matched) {
-        const a = anchorHit ?? firstAnchor;
+        const a = traceAnchor ?? anchorHit ?? firstAnchor;
         scored.push({
           score: FIELD_SCORE[matched[0]] + (node.title.toLowerCase() === q ? 10 : 0),
           hit: {

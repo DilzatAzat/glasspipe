@@ -1,11 +1,15 @@
 ---
 name: glasspipe
-description: Draw and maintain a Glasspipe map of a codebase (architecture board + branch trees anchored to real code), sketch blueprints for new projects with planned nodes, and pick up changes an engineer marked on the map. Use when the user asks to map, diagram or explain how a project works ("画出这个项目的框架图", "这个按钮点了之后会怎样"), to plan a new project or feature before coding ("先梳理框架/画蓝图"), to handle a change marked in Glasspipe ("处理我在地图标的那处", "/glasspipe_next"), or after you change code in a repository that already has a Glasspipe map.
+description: Draw and maintain a Glasspipe map of a codebase in two views anchored to real code (用户全流程 journey tree + 系统架构 architecture board, with white-box traces), sketch blueprints for new projects with planned nodes, and pick up changes an engineer marked on the map. Use when the user asks to map, diagram or explain how a project works ("画出这个项目的框架图", "这个按钮点了之后会怎样"), to plan a new project or feature before coding ("先梳理框架/画蓝图"), to handle a change marked in Glasspipe ("处理我在地图标的那处", "/glasspipe_next"), or after you change code in a repository that already has a Glasspipe map.
 ---
 
 # Glasspipe
 
-Glasspipe is a local map of a project: one architecture board that answers "这个项目是怎么工作的？", and branch trees that answer "点了这个之后，会发生什么？". Every card points at real code, so the map can tell when it is out of date. Engineers read it in the browser (`http://localhost:5173`); you write it through the `glasspipe` MCP server.
+Glasspipe is a local map of a project in two views:
+- **用户全流程** (`board_id: "journey"`, `dimension: "journey"`, `view_mode: "tree"`): "这个项目怎么用？" From the first thing a person does to every result they can see. Opens by default.
+- **系统架构** (`board_id: "live"`, `dimension: "architecture"`): "这个项目是怎么工作的？" How the frontend, gateway, services, storage, external APIs and deployment connect.
+
+Branch trees below either view answer "点了这个之后，会发生什么？", and a node's `trace` shows the steps that happen behind the scenes. Every card points at real code, so the map can tell when it is out of date. Engineers read it in the browser (`http://localhost:5173`); you write it through the `glasspipe` MCP server.
 
 If the `glasspipe` MCP tools are not available, tell the user to connect it (see "Setup" at the end) and stop. Do not invent another file format.
 
@@ -25,12 +29,12 @@ Every Glasspipe tool takes an optional `project_id`. Get it once at the start of
 ## Map an existing project
 
 1. Call `get_cold_start_context` first and keep its `project_id`. It returns the packages, entry points (routes, events, CLI and MCP tools, pages) with `file:line`, user-facing error messages, and the boards that already exist. Read the files it points to; do not grep the whole repo.
-2. Root board `board_id: "live"`, `view_mode: "architecture"`:
-   - No map yet: write it with `sync_pipeline`.
-   - A map already exists: patch it with `upsert_nodes` (merge by id, keeps notes and drill-down links). Replace a whole board with `sync_pipeline` only when the engineer explicitly asks to redraw it.
-3. Pick the 1–3 flows users care about most (the main upload, import, login, message handling…). Write each as a `view_mode: "tree"` board with `upsert_nodes`, and link it from its module with `child_board_id`. Use board ids that do not exist yet; if a module already has a `child_board_id`, add nodes to that board instead of replacing the link.
+2. Draw both root boards. For each: no board yet → `sync_pipeline`; board exists → patch with `upsert_nodes` (merge by id, keeps notes and drill-down links). Replace a whole board only when the engineer explicitly asks to redraw it.
+   - **用户全流程**: `board_id: "journey"`, `dimension: "journey"`, `view_mode: "tree"`. Level 1: what a person can do first (`打开首页`, `在飞书发消息`, `运行 xx 命令`). Level 2: the pages, modals or cards they reach. Level 3: each success and each visible failure. See **States and traces** below.
+   - **系统架构**: `board_id: "live"`, `dimension: "architecture"`, `view_mode: "architecture"`, 6–10 modules.
+3. Give the 1–3 flows users care about most (the main upload, import, login, message handling…) their own `view_mode: "tree"` child board with `upsert_nodes` and link it with `child_board_id` from the journey node (or the architecture module). Child boards take the dimension of the board they hang from. Use board ids that do not exist yet; if a node already has a `child_board_id`, add nodes to that board instead of replacing the link.
 4. Run `check_drift`. Fix every `missing` node and every warning by correcting its anchors, then `upsert_nodes` only those nodes again.
-5. Do not change application code. Tell the user in two or three sentences which modules and which flows you drew.
+5. Do not change application code. Tell the user in two or three sentences which entries the journey has and which modules the architecture has.
 
 ## Modeling taste (what a good map looks like)
 
@@ -50,17 +54,25 @@ Every Glasspipe tool takes an optional `project_id`. Get it once at the start of
 - Side triggers and early exits use `kind: "guard"`: `预览后修改链接 → 原预览失效`, `普通群聊消息 → 静默结束`. They are drawn as a dashed branch below the entry.
 - `error_cases` hold the exact condition, code and the exact message text from the source, with `anchor_id` pointing at the anchor that raises it.
 
+**States and traces (用户全流程).**
+- `state_effect` says what a step does to the person's state. Leave it out for a normal next step (`"navigate"`).
+  - `"return"`: back to a global state, with `return_target` (`点 Logo → 首页`, `命令结束 → 待命`).
+  - `"inline"`: changes in place without leaving the page (`切换深浅色`, `展开收起`).
+  - `"silent"`: quietly ignored (`普通群聊消息`, `重复点击`).
+- `trace` lists 3–7 steps behind a key node, in order: `[{ stage, title, detail?, anchor_id? }]`. `stage` is a short tag such as `前端界面`, `飞书入口`, `接口路由`, `意图判断`, `核心服务`, `数据存储`, `外部服务`, `用户看到`. `detail` carries the route, card type, condition or table. `anchor_id` must be the `id` of one of the node's own anchors (give anchors ids for that); the write is rejected otherwise.
+- In `upsert_nodes`, omitting `state_effect`, `return_target`, `trace` or a board's `dimension` keeps them; `null`, `""` or `[]` clears them; a new `trace` replaces the whole list.
+
 **Anchors are evidence.** `anchors: [{ id?, path, symbol?, text? }]`, one path per anchor, repo-relative. Use `symbol` for a function, class or constant name and `text` for an exact literal (an error message, an event key). Never join paths with `+`. A card with no code yet is a blueprint (`planned`), not a guess.
 
 ## Blueprint a new project or feature
 
 Use this before code exists, so the engineer can see and adjust the framework first.
 
-1. Ask 3–5 concrete questions in one message: who uses it, where it starts, what success looks like, which failures matter.
-2. Write the modules with `upsert_nodes`, every node `planned: true`, no `anchors`. New project → `board_id: "live"`; new feature in a mapped project → its own new board (an id that is not taken yet), linked from the related module with `child_board_id`. If that module already links somewhere, add a new planned entry node that links to your board instead of replacing the existing link.
-3. Draw the key 1–2 flows as `view_mode: "tree"` boards, also `planned: true`, with the future error messages in `error_cases`.
+1. Ask 3–5 concrete questions in one message: who uses it, where it starts (the first action), what success looks like, which failures matter, what returns to the home screen or changes in place.
+2. Draw the 用户全流程 first with `upsert_nodes`, every node `planned: true`, no `anchors`. New project → `board_id: "journey"`, `dimension: "journey"`, `view_mode: "tree"`. New feature in a mapped project → its own new tree board (an id that is not taken yet), linked from a new planned entry node on `"journey"`; never replace an existing `child_board_id`. Use `state_effect` and the future error messages in `error_cases`; sketch `trace` steps without `anchor_id`.
+3. Then the 系统架构: new project → `board_id: "live"`, `dimension: "architecture"`, 6–10 planned modules; mapped project → add the new modules to `"live"` as planned nodes without touching existing ones.
 4. Stop and let the engineer review the map. Do not write code or create files until they say to start.
-5. While implementing, after each module works: `upsert_nodes` that node with real `anchors` and without `planned`. It turns from "规划中" into a normal card. Run `check_drift`.
+5. While implementing, after each node works: `upsert_nodes` it with real `anchors` (with ids), point its `trace` steps at them with `anchor_id`, and leave out `planned`. It turns from "规划中" into a normal card. Run `check_drift`.
 
 ## Handle a marked change (`claim_request → complete_request`)
 
