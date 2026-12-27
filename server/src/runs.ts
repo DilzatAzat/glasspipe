@@ -46,6 +46,8 @@ export class RunError extends StoreError {
   constructor(
     readonly status: 400 | 403 | 404 | 409,
     message: string,
+    /** Machine code for clients (docs/CONTRACT.md §7.2.2); derived from status when omitted. */
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -335,19 +337,30 @@ export class RunStore {
       const run = data.runs.find((r) => r.id === runId);
       if (!run) throw new RunError(404, `Run "${runId}" not found`);
       if (run.status !== 'running') {
-        throw new RunError(409, `Run ${run.id} is already ${run.status}; start a new run to record more steps.`);
+        throw new RunError(409, `Run ${run.id} is already ${run.status}; start a new run to record more steps.`, 'RUN_FINISHED');
       }
       const existing = input.span_id ? run.spans.find((s) => s.id === input.span_id) : undefined;
-      // board_id and node_id link a step to one map node, so they are set (or cleared) as a
-      // pair. On an in-place update a missing side is taken from the existing step.
-      const touched = input.board_id !== undefined || input.node_id !== undefined;
+      // board_id and node_id link a step to one map node and are always sent as a pair
+      // (docs/CONTRACT.md §6.2): both omitted keeps the existing link (or matches `files`),
+      // both null clears it, one side alone is a 400 -- also on an in-place update.
+      const hasBoard = input.board_id !== undefined;
+      const hasNode = input.node_id !== undefined;
       let link: { board_id: string | null; node_id: string | null } | null = null;
-      if (touched) {
-        const boardId = input.board_id !== undefined ? input.board_id : (existing?.board_id ?? null);
-        const nodeId = input.node_id !== undefined ? input.node_id : (existing?.node_id ?? null);
-        if (!!boardId !== !!nodeId) {
-          throw new RunError(400, 'Pass board_id and node_id together (both null clears the link); or pass files and let Glasspipe match the node');
+      if (hasBoard !== hasNode || (hasBoard && !!input.board_id !== !!input.node_id)) {
+        let hint = '';
+        if (existing && hasBoard !== hasNode) {
+          // Say what the merged pair would have pointed at, so the caller can fix it.
+          const b = hasBoard ? input.board_id : existing.board_id;
+          const n = hasNode ? input.node_id : existing.node_id;
+          if (b && n && (!boards[b] || !boards[b].nodes.some((x) => x.id === n))) {
+            hint = boards[b] ? ` (node "${n}" not found on board "${b}")` : ` (board "${b}" not found)`;
+          }
         }
+        throw new RunError(400, `Pass board_id and node_id together (both null clears the link); or pass files and let Glasspipe match the node${hint}`);
+      }
+      if (hasBoard) {
+        const boardId = input.board_id ?? null;
+        const nodeId = input.node_id ?? null;
         if (boardId && nodeId) {
           if (!boards[boardId]) throw new RunError(400, `Board "${boardId}" not found`);
           if (!boards[boardId].nodes.some((n) => n.id === nodeId)) throw new RunError(400, `Node "${nodeId}" not found on board "${boardId}"`);
@@ -385,7 +398,7 @@ export class RunStore {
         }
         span = existing;
       } else {
-        if (run.spans.length >= MAX_SPANS) throw new RunError(409, `Run ${run.id} already has ${MAX_SPANS} steps`);
+        if (run.spans.length >= MAX_SPANS) throw new RunError(409, `Run ${run.id} already has ${MAX_SPANS} steps`, 'RUN_LIMIT');
         const seq = run.spans.length + 1;
         // Auto ids skip any id a caller already chose (e.g. a custom "SP-02").
         const used = new Set(run.spans.map((x) => x.id));
@@ -425,7 +438,7 @@ export class RunStore {
     return this.write((data, now) => {
       const run = data.runs.find((r) => r.id === runId);
       if (!run) throw new RunError(404, `Run "${runId}" not found`);
-      if (run.status !== 'running') throw new RunError(409, `Run ${run.id} is already ${run.status}`);
+      if (run.status !== 'running') throw new RunError(409, `Run ${run.id} is already ${run.status}`, 'RUN_FINISHED');
       run.status = input.status;
       if (input.summary !== undefined) run.summary = input.summary;
       run.total_duration_ms =

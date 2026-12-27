@@ -222,7 +222,10 @@ export interface ProjectSummary {
   project_dir: string | null;
   data_file: string | null;
   is_demo: boolean;
+  /** Legacy: the active project. Daemon: alias of "is the default project". */
   is_active: boolean;
+  /** False when the registered directory is not reachable (daemon lists it, disabled). */
+  online?: boolean;
   board_count: number;
   node_count: number;
   stale_count: number;
@@ -310,7 +313,17 @@ export interface SnapshotPayload {
   mcp_clients: string[];
   /** Harness runs, newest first: persisted runs plus runs synthesized from local AI sessions. */
   runs: HarnessRun[];
+  /** V1.3 stream identity (docs/CONTRACT.md §7.2.3): new every process start. */
+  instance_id?: string;
+  /** New every time the project's context is (re)built. */
+  stream_id?: string;
+  /** Last published sequence number of this project's stream. */
+  seq?: number;
+  /** Background indexing state of the project (cold-start scan + freshness). */
+  index_state?: IndexState;
 }
+
+export type IndexState = 'loading' | 'ready' | 'failed';
 
 export type AiRequestState = 'open' | 'claimed' | 'review' | 'done';
 export const AI_REQUEST_STATES = ['open', 'claimed', 'review', 'done'] as const;
