@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
@@ -6,7 +7,8 @@ import { defaultBoardTitle } from './seed.js';
 import { summarizeChildBoard } from './rollup.js';
 import { anchorsFromModulePath, cleanAnchors, effectiveAnchors, modulePathFromAnchors } from './anchors.js';
 import { readGitState } from './freshness.js';
-import type { ProjectContext, ProjectManager } from './projects.js';
+import { ProjectError, ProjectManager, type ProjectContext } from './projects.js';
+import { GLASSPIPE_VERSION } from './version.js';
 import { StoreError, type MutationResult } from './store.js';
 import { cleanFiles } from './requests.js';
 import { validateFinish, validateNewRun, validateSpan } from './runs.js';
@@ -70,9 +72,14 @@ const projectId = z
   .string()
   .min(1)
   .describe(
-    'Project this call is about (project_id from get_cold_start_context or claim_request). Pass it on every call of a ' +
-      'task, so switching projects in the browser midway never redirects your writes. Omit only for one-off calls on the active project.',
+    'Project this call is about (project_id from resolve_project / get_cold_start_context or claim_request). Pass it on every call of a ' +
+      'task, so switching projects in the browser midway never redirects your writes. Required on the shared Glasspipe daemon endpoint.',
   );
+/** Optional selector of the four prompts (prompt arguments are strings). */
+const promptSelector = {
+  project_id: z.string().optional().describe('Project to use (from resolve_project / get_cold_start_context).'),
+  project_dir: z.string().optional().describe('Absolute workspace path of an already registered project.'),
+};
 const anchorsSchema = z
   .array(
     z.object({
@@ -218,15 +225,50 @@ function fail(message: string): CallToolResult {
   return { isError: true, content: [{ type: 'text', text: message }] };
 }
 
-/** Runs a handler, turning StoreError into a readable tool error. */
+/** Releases of the project leases a tool call took; released when the call ends. */
+const callScope = new AsyncLocalStorage<Array<() => void>>();
+/** Daemon: errors carry a machine code next to the human message. */
+const structuredErrors = new AsyncLocalStorage<boolean>();
+
+function errorCode(err: StoreError): string {
+  const e = err as StoreError & { code?: unknown; status?: unknown };
+  if (typeof e.code === 'string') return e.code;
+  switch (e.status) {
+    case 403:
+      return 'ACCESS_DENIED';
+    case 404:
+      return 'NOT_FOUND';
+    case 409:
+      return 'REQUEST_STATE_CONFLICT';
+    default:
+      return 'INVALID_INPUT';
+  }
+}
+
+/** Runs a handler, turning StoreError into a readable tool error, then releases its leases. */
 async function guarded(fn: () => Promise<CallToolResult> | CallToolResult): Promise<CallToolResult> {
+  const releases: Array<() => void> = [];
   try {
-    return await fn();
+    return await callScope.run(releases, fn);
   } catch (err) {
-    if (err instanceof StoreError) return fail(err.message);
+    if (err instanceof StoreError) {
+      if (!structuredErrors.getStore()) return fail(err.message);
+      const projectId = (err as StoreError & { projectId?: string }).projectId;
+      return fail(JSON.stringify({ error: err.message, code: errorCode(err), ...(projectId ? { project_id: projectId } : {}) }));
+    }
     console.error('[mcp] tool failed', err);
     return fail(`Internal error: ${(err as Error).message}`);
+  } finally {
+    for (const r of releases) r();
   }
+}
+
+/** How one MCP server instance (one session) selects projects (docs/CONTRACT.md §7.2.4). */
+export interface McpScope {
+  /** Immutable project of a `/mcp?project_id=p` session. */
+  pinnedProjectId?: string;
+  /** Called with every project a tool call or prompt used (session leases and presence). */
+  touch?: (ctx: ProjectContext) => void;
 }
 
 function requireBoard(boards: Record<string, PipelineBoard>, id: string): PipelineBoard {
@@ -317,12 +359,66 @@ async function anchorWarnings(ctx: ProjectContext, nodes: PipelineNode[]): Promi
   return out;
 }
 
-export function createMcpServer(manager: ProjectManager): McpServer {
-  const server = new McpServer({ name: 'glasspipe', version: '0.6.0' });
+export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): McpServer {
+  const server = new McpServer({ name: 'glasspipe', version: GLASSPIPE_VERSION });
+  const daemon = manager.mode === 'daemon';
+  const pinned = scope.pinnedProjectId;
 
-  /** Context of the active project, pinned once at the start of a tool call. */
-  /** Writable context of an explicit project_id (else the active project), pinned for the whole call. */
-  const pinWritable = (id?: string): Promise<ProjectContext> => manager.writableContextFor(id);
+  // Every tool runs with the daemon's structured errors; registerTool wraps the callback.
+  const register = server.registerTool.bind(server) as McpServer['registerTool'];
+  (server as { registerTool: unknown }).registerTool = ((name: string, config: never, cb: (...a: unknown[]) => unknown) =>
+    register(name, config, ((...a: unknown[]) => structuredErrors.run(daemon, () => cb(...a))) as never)) as never;
+
+  /** The project a call names, checked against the session pin. Never a fallback in daemon mode. */
+  const selectedId = (id: string | undefined): string | undefined => {
+    if (id !== undefined && pinned && id !== pinned) {
+      throw new ProjectError(409, `This MCP session is bound to project "${pinned}"; open another session for "${id}"`, 'PROJECT_MISMATCH', pinned);
+    }
+    return id ?? pinned;
+  };
+
+  /**
+   * Context of the call's project, pinned once for the whole call. Legacy: an omitted id is the
+   * active project. Daemon: an omitted id (and no session pin) is PROJECT_REQUIRED.
+   */
+  const pickCtx = async (id?: string): Promise<ProjectContext> => {
+    const chosen = selectedId(id);
+    if (!daemon) {
+      const ctx = await manager.contextFor(chosen);
+      scope.touch?.(ctx);
+      return ctx;
+    }
+    if (chosen === undefined) {
+      throw new ProjectError(
+        400,
+        'Pass project_id. Call resolve_project({ project_dir: "<absolute workspace path>" }) or get_cold_start_context({ project_dir }) first and reuse its project_id on every call.',
+        'PROJECT_REQUIRED',
+      );
+    }
+    const lease = await manager.acquire(chosen, 'request');
+    const releases = callScope.getStore();
+    if (releases) releases.push(lease.release);
+    else lease.release();
+    scope.touch?.(lease.ctx);
+    return lease.ctx;
+  };
+
+  /** Writable context of the call's project, pinned for the whole call. */
+  const pinWritable = async (id?: string): Promise<ProjectContext> => manager.writableContext(await pickCtx(id));
+
+  /** project_id from a directory (registering it) or an id, with the session pin applied. */
+  const resolveSelector = async (args: { project_id?: string; project_dir?: string }, registerDir: boolean) => {
+    const id = selectedId(args.project_id);
+    if (args.project_dir !== undefined) {
+      const r = await manager.resolve({ project_dir: args.project_dir, ...(id !== undefined ? { project_id: id } : {}) }, { register: registerDir });
+      if (pinned && r.project_id !== pinned) {
+        throw new ProjectError(409, `This MCP session is bound to project "${pinned}"`, 'PROJECT_MISMATCH', pinned);
+      }
+      return r;
+    }
+    if (id === undefined) return null;
+    return manager.resolve({ project_id: id });
+  };
 
   /** Writes to the pinned ctx, then derives freshness and broadcasts in the project's queue. */
   async function write<T>(
@@ -611,7 +707,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     },
     (args) =>
       guarded(async () => {
-        const ctx = await manager.contextFor(args.project_id);
+        const ctx = await pickCtx(args.project_id);
         const { boards } = ctx.store.snapshot();
         const board = requireBoard(boards, args.board_id);
         const project = { project_id: ctx.id, project_name: ctx.name, project_dir: ctx.dir, is_demo: ctx.isDemo, head_commit: ctx.freshness.head_commit };
@@ -822,7 +918,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     },
     (args) =>
       guarded(async () => {
-        const ctx = await manager.contextFor(args.project_id);
+        const ctx = await pickCtx(args.project_id);
         const f = await manager.refresh(ctx, true);
         const boards = ctx.store.boardsView();
         if (args.board_id) requireBoard(boards as Record<string, PipelineBoard>, args.board_id);
@@ -867,6 +963,48 @@ export function createMcpServer(manager: ProjectManager): McpServer {
       }),
   );
 
+  /**
+   * Project a prompt is about: an explicit id or registered directory, else the session pin,
+   * else (legacy only) the active project. Null means "unbound": the prompt returns a safe
+   * guidance template that names no project. Reading a prompt never registers or writes.
+   */
+  const promptProject = async (sel: { project_id?: string; project_dir?: string }): Promise<ProjectContext | null> => {
+    const id = sel.project_id?.trim() || undefined;
+    const dir = sel.project_dir?.trim() || undefined;
+    if (dir) {
+      let r;
+      try {
+        r = await resolveSelector({ ...(id ? { project_id: id } : {}), project_dir: dir }, false);
+      } catch (err) {
+        if (err instanceof ProjectError && err.code === 'PROJECT_UNKNOWN' && !id) return null;
+        throw err;
+      }
+      return promptContext(r!.project_id);
+    }
+    const chosen = selectedId(id);
+    if (chosen !== undefined) return promptContext(chosen);
+    return daemon ? null : manager.active();
+  };
+  const promptContext = async (id: string): Promise<ProjectContext> => {
+    if (!daemon) return manager.contextFor(id);
+    const lease = await manager.acquire(id, 'request');
+    try {
+      scope.touch?.(lease.ctx);
+      return lease.ctx;
+    } finally {
+      lease.release();
+    }
+  };
+  const unboundPrompt = (name: string, dir?: string) =>
+    promptText([
+      `Glasspipe 还不知道这次要处理哪个项目，所以 ${name} 暂时只给出步骤，不包含任何项目资料。`,
+      '',
+      `1. 先调用 get_cold_start_context({ project_dir: "${dir ? dir.replace(/"/g, '\\"') : '<当前工作区的绝对路径>'}" })。工作区路径必须是你的客户端确认的绝对路径；有多个工作区根、不确定是哪一个时先问我，不要猜。`,
+      '2. 记下返回的 project_id 和 url，之后每一次 Glasspipe 调用都带上这个 project_id。',
+      `3. 再次获取本提示词并传入 project_id（例如 ${name}({ project_id: "<返回的 project_id>" })），按完整步骤继续。`,
+      '取提示词本身不会登记目录，也不会写地图。',
+    ]);
+
   server.registerPrompt(
     'map_entry_flow',
     {
@@ -876,10 +1014,12 @@ export function createMcpServer(manager: ProjectManager): McpServer {
         entry_path: z.string().describe('Repo-relative file of the entry, e.g. "apps/server/src/routes/skills.ts".'),
         entry_label: z.string().describe('Entry label, e.g. "POST /skills/import-github/preview".'),
         board_id: z.string().optional().describe('Board id to write; defaults to a slug of the label.'),
+        ...promptSelector,
       },
     },
-    ({ entry_path, entry_label, board_id }) => {
-      const ctx = manager.active();
+    async ({ entry_path, entry_label, board_id, project_id, project_dir }) => {
+      const ctx = await promptProject({ project_id, project_dir });
+      if (!ctx) return unboundPrompt('map_entry_flow', project_dir);
       const target = board_id || `flow-${entry_label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'entry'}`;
       return {
         messages: [
@@ -896,7 +1036,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
                 '3. Every node needs anchors: [{ path, symbol? , text? }]. Use the exact function/constant name as symbol and the exact user-facing message as text. Never join paths with "+".',
                 '4. For error nodes fill error_cases with the exact condition, code and message from the source, and set anchor_id to the anchor that raises it.',
                 '5. Edges: kind "branch" for each outcome of a decision (label = the condition, e.g. "404 私有或不存在"), "flow" for the next step, "merge" where paths join. Do not chain parallel options as a sequence.',
-                `6. Write it with upsert_nodes({ board_id: "${target}", view_mode: "tree", title: "${entry_label}", nodes, edges }).`,
+                `6. Write it with upsert_nodes({ project_id: "${ctx.id}", board_id: "${target}", view_mode: "tree", title: "${entry_label}", nodes, edges }). Pass project_id "${ctx.id}" on every Glasspipe call of this task.`,
                 '7. If the result lists anchor warnings, fix those anchors and call upsert_nodes again for those nodes only.',
                 '8. Finish with check_drift to confirm the new nodes are "ok".',
               ].join('\n'),
@@ -916,23 +1056,52 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     agent?.trim() || server.server.getClientVersion()?.name || 'agent';
 
   server.registerTool(
+    'resolve_project',
+    {
+      title: 'Resolve project',
+      description:
+        'Turn the absolute path of the workspace you are working in into a Glasspipe project_id (registering it when new), ' +
+        'or check a known project_id. Returns { project_id, project_name, project_dir, is_demo, created, url }. ' +
+        'Passing both only verifies they match. Use the returned project_id on every later Glasspipe call.',
+      inputSchema: {
+        project_dir: z.string().min(1).optional().describe('Absolute workspace path confirmed by the client.'),
+        project_id: projectId.optional(),
+      },
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+    (args) =>
+      guarded(async () => {
+        const r = await resolveSelector(args, true);
+        if (!r) throw new ProjectError(400, 'Pass project_dir (absolute workspace path) or project_id', 'PROJECT_REQUIRED');
+        return ok(r);
+      }),
+  );
+
+  server.registerTool(
     'get_cold_start_context',
     {
       title: 'Get cold-start context',
       description:
-        'High-signal landmarks of the active project for drawing its map in one go: project info, HEAD, packages, ' +
+        'High-signal landmarks of a project for drawing its map in one go: project info, HEAD, packages, ' +
         'discovered entries (HTTP routes, events, CLI/MCP tools, pages, scripts) with file:line, and user-facing ' +
-        'error messages with their locations. Call this first instead of grepping the whole repository.',
+        'error messages with their locations. Call this first instead of grepping the whole repository. ' +
+        'Pass project_dir (the absolute path of the workspace you are working in) the first time: it registers the ' +
+        'directory if needed and returns its project_id and map url; pass that project_id on every later call.',
       inputSchema: {
         project_id: projectId.optional(),
+        project_dir: z.string().min(1).optional().describe('Absolute path of the workspace confirmed by the client. Registers it when new.'),
         max_entries: z.number().int().min(1).max(200).default(60),
         max_error_literals: z.number().int().min(0).max(200).default(40),
       },
-      annotations: { readOnlyHint: true },
+      // May register a new project directory (a write to the registry, never to the repository).
+      annotations: { readOnlyHint: false, idempotentHint: true },
     },
     (args) =>
       guarded(async () => {
-        const ctx = await manager.contextFor(args.project_id);
+        const resolved = await resolveSelector(args, true);
+        const ctx = await pickCtx(resolved?.project_id ?? args.project_id);
+        // A project that is still being indexed is reported as loading, never as empty.
+        if (daemon) await manager.waitIndexed(ctx, 8000);
         const cs = ctx.coldStart;
         const boards = ctx.store.boardsView();
         return ok({
@@ -940,6 +1109,10 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           project_name: ctx.name,
           project_dir: ctx.dir,
           is_demo: ctx.isDemo,
+          url: manager.projectUrl(ctx.id),
+          ...(resolved ? { created: resolved.created } : {}),
+          index_state: ctx.indexState,
+          ...(ctx.indexState === 'loading' ? { retry_hint: 'Indexing is still running; call get_cold_start_context again in a few seconds for entries.' } : {}),
           head_commit: ctx.freshness.head_commit,
           existing_boards: Object.values(boards).map((b) => ({ board_id: b.board_id, title: b.title, view_mode: b.view_mode ?? 'architecture', dimension: boardDimension(b), node_count: b.nodes.length })),
           scanned_at: cs?.scanned_at ?? null,
@@ -970,7 +1143,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     },
     (args) =>
       guarded(async () => {
-        const ctx = await manager.contextFor(args.project_id);
+        const ctx = await pickCtx(args.project_id);
         return ok({ project_id: ctx.id, requests: ctx.requests.list(200, args.state) });
       }),
   );
@@ -1190,7 +1363,7 @@ export function createMcpServer(manager: ProjectManager): McpServer {
     },
     (args) =>
       guarded(async () => {
-        const ctx = await manager.contextFor(args.project_id);
+        const ctx = await pickCtx(args.project_id);
         const runs = manager.runsOf(ctx);
         if (args.run_id) {
           const run = runs.find((r) => r.id === args.run_id);
@@ -1234,10 +1407,12 @@ export function createMcpServer(manager: ProjectManager): McpServer {
       description: 'Draw the whole project map from existing code: a 6-10 module root architecture board plus 1-3 key interaction trees, self-checked. Patches an existing map instead of replacing it.',
       argsSchema: {
         focus: z.string().optional().describe('Optional area to emphasise, e.g. "上传与导入".'),
+        ...promptSelector,
       },
     },
-    ({ focus }) => {
-      const ctx = manager.active();
+    async ({ focus, project_id, project_dir }) => {
+      const ctx = await promptProject({ project_id, project_dir });
+      if (!ctx) return unboundPrompt('map_project', project_dir);
       const existing = ctx.store.boardIds();
       const hasLive = existing.includes('live');
       const hasJourney = existing.includes('journey');
@@ -1286,10 +1461,12 @@ export function createMcpServer(manager: ProjectManager): McpServer {
           .describe(
             'Board id for the feature\'s own journey tree, used only when both roots exist. Must be a new id: not "journey" or "live", and not taken. Defaults to a free "plan-…" id derived from the idea.',
           ),
+        ...promptSelector,
       },
     },
-    ({ idea, board_id }) => {
-      const ctx = manager.active();
+    async ({ idea, board_id, project_id, project_dir }) => {
+      const ctx = await promptProject({ project_id, project_dir });
+      if (!ctx) return unboundPrompt('design_blueprint', project_dir);
       const ids = ctx.store.boardIds();
       const hasJourney = ids.includes('journey');
       const hasLive = ids.includes('live');
@@ -1336,10 +1513,12 @@ export function createMcpServer(manager: ProjectManager): McpServer {
       description: 'Claim the next change marked on the Glasspipe map, do it, keep the map in sync and report back.',
       argsSchema: {
         request_id: z.string().optional().describe('A specific request such as "REQ-03"; omit for the oldest open one.'),
+        ...promptSelector,
       },
     },
-    ({ request_id }) => {
-      const ctx = manager.active();
+    async ({ request_id, project_id, project_dir }) => {
+      const ctx = await promptProject({ project_id, project_dir });
+      if (!ctx) return unboundPrompt('glasspipe_next', project_dir);
       const open = ctx.requests.list(200, 'open');
       const claimArgs = `{ project_id: "${ctx.id}"${request_id ? `, request_id: "${request_id}"` : ''} }`;
       return promptText([

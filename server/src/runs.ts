@@ -46,6 +46,8 @@ export class RunError extends StoreError {
   constructor(
     readonly status: 400 | 403 | 404 | 409,
     message: string,
+    /** Machine code for clients (docs/CONTRACT.md §7.2.2); derived from status when omitted. */
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -335,7 +337,7 @@ export class RunStore {
       const run = data.runs.find((r) => r.id === runId);
       if (!run) throw new RunError(404, `Run "${runId}" not found`);
       if (run.status !== 'running') {
-        throw new RunError(409, `Run ${run.id} is already ${run.status}; start a new run to record more steps.`);
+        throw new RunError(409, `Run ${run.id} is already ${run.status}; start a new run to record more steps.`, 'RUN_FINISHED');
       }
       const existing = input.span_id ? run.spans.find((s) => s.id === input.span_id) : undefined;
       // board_id and node_id link a step to one map node, so they are set (or cleared) as a
@@ -385,7 +387,7 @@ export class RunStore {
         }
         span = existing;
       } else {
-        if (run.spans.length >= MAX_SPANS) throw new RunError(409, `Run ${run.id} already has ${MAX_SPANS} steps`);
+        if (run.spans.length >= MAX_SPANS) throw new RunError(409, `Run ${run.id} already has ${MAX_SPANS} steps`, 'RUN_LIMIT');
         const seq = run.spans.length + 1;
         // Auto ids skip any id a caller already chose (e.g. a custom "SP-02").
         const used = new Set(run.spans.map((x) => x.id));
@@ -425,7 +427,7 @@ export class RunStore {
     return this.write((data, now) => {
       const run = data.runs.find((r) => r.id === runId);
       if (!run) throw new RunError(404, `Run "${runId}" not found`);
-      if (run.status !== 'running') throw new RunError(409, `Run ${run.id} is already ${run.status}`);
+      if (run.status !== 'running') throw new RunError(409, `Run ${run.id} is already ${run.status}`, 'RUN_FINISHED');
       run.status = input.status;
       if (input.summary !== undefined) run.summary = input.summary;
       run.total_duration_ms =

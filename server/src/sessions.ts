@@ -124,6 +124,24 @@ function toRepoPath(abs: string, roots: string[]): string | null {
   return rel;
 }
 
+type Owns = (abs: string) => boolean;
+
+/**
+ * True for an absolute path that belongs to `roots` rather than to a foreign registered
+ * project nested deeper inside them (longest directory-segment match wins).
+ */
+function ownershipOf(roots: string[], foreignRoots: string[]): Owns {
+  const own = roots.map((r) => path.resolve(r));
+  const foreign = foreignRoots.map((r) => path.resolve(r)).filter((f) => !own.includes(f));
+  if (!foreign.length) return () => true;
+  return (abs) => {
+    const p = path.resolve(abs);
+    const mine = own.filter((r) => isInside(p, r)).reduce((n, r) => Math.max(n, r.length), -1);
+    if (mine < 0) return true;
+    return !foreign.some((f) => f.length > mine && isInside(p, f));
+  };
+}
+
 function rootFor(abs: string, roots: string[]): string | null {
   return roots.filter((r) => isInside(abs, r)).sort((a, b) => b.length - a.length)[0] ?? null;
 }
@@ -381,17 +399,25 @@ async function toEvent(
   timestamp: string,
   d: Described,
   roots: string[],
-): Promise<SessionEvent> {
+  owns: Owns = () => true,
+): Promise<SessionEvent | null> {
   const files = new Set<string>();
+  let foreign = 0;
   for (const p of d.explicit) {
     const abs = resolveAgainst(p, d.base);
+    if (abs && !owns(abs)) {
+      foreign++;
+      continue;
+    }
     const rel = abs && toRepoPath(abs, roots);
     if (rel) files.add(rel);
   }
+  // Every named file belongs to a separately registered nested project: the event is theirs.
+  if (foreign > 0 && files.size === 0) return null;
   for (const p of d.guessed) {
     if (files.size >= MAX_FILES_PER_EVENT) break;
     const abs = resolveAgainst(p, d.base);
-    if (!abs || !rootFor(abs, roots)) continue;
+    if (!abs || !rootFor(abs, roots) || !owns(abs)) continue;
     const rel = toRepoPath(abs, roots);
     if (rel && !NOISE_SEGMENTS.test(rel) && !files.has(rel) && (await exists(abs))) files.add(rel);
   }
@@ -430,7 +456,7 @@ function parseJson(line: string): Record<string, unknown> | null {
   }
 }
 
-async function parseClaude(file: string, size: number, roots: string[]): Promise<SessionEvent[]> {
+async function parseClaude(file: string, size: number, roots: string[], owns: Owns): Promise<SessionEvent[]> {
   const events: SessionEvent[] = [];
   for (const line of await tailLines(file, size)) {
     const j = parseJson(line);
@@ -439,18 +465,21 @@ async function parseClaude(file: string, size: number, roots: string[]): Promise
     const ts = typeof j.timestamp === 'string' ? j.timestamp : null;
     if (!ts || Number.isNaN(Date.parse(ts)) || !Array.isArray(message?.content)) continue;
     const cwd = typeof j.cwd === 'string' ? j.cwd : null;
+    // A session working in a separately registered nested project belongs to that project.
+    if (cwd && path.isAbsolute(cwd) && !owns(path.resolve(cwd)) && roots.some((r) => isInside(path.resolve(cwd), r))) continue;
     for (const c of message.content as Array<Record<string, unknown>>) {
       if (c?.type !== 'tool_use' || typeof c.name !== 'string') continue;
       const d = describeClaude(c.name, (c.input as Record<string, unknown>) ?? {}, cwd);
       if (!d) continue;
       const id = `claude:${typeof c.id === 'string' ? c.id : `${path.basename(file)}:${ts}:${c.name}`}`;
-      events.push(await toEvent(id, 'claude', c.name, new Date(ts).toISOString(), d, roots));
+      const ev = await toEvent(id, 'claude', c.name, new Date(ts).toISOString(), d, roots, owns);
+      if (ev) events.push(ev);
     }
   }
   return events;
 }
 
-async function parseCodex(file: string, size: number, cwd: string, roots: string[]): Promise<SessionEvent[]> {
+async function parseCodex(file: string, size: number, cwd: string, roots: string[], owns: Owns): Promise<SessionEvent[]> {
   const events: SessionEvent[] = [];
   for (const line of await tailLines(file, size)) {
     const j = parseJson(line);
@@ -464,7 +493,8 @@ async function parseCodex(file: string, size: number, cwd: string, roots: string
     const d = describeCodex(p.name, args, raw, cwd);
     if (!d) continue;
     const callId = str(p.call_id) ?? str(p.id) ?? `${path.basename(file)}:${ts}:${p.name}`;
-    events.push(await toEvent(`codex:${callId}`, 'codex', p.name, new Date(ts).toISOString(), d, roots));
+    const ev = await toEvent(`codex:${callId}`, 'codex', p.name, new Date(ts).toISOString(), d, roots, owns);
+    if (ev) events.push(ev);
   }
   return events;
 }
@@ -533,12 +563,13 @@ export class SessionReader {
    * Tool calls from sessions working in any of `roots` (project dir and worktrees, raw
    * and real paths), newest first, limited to the last 30 minutes. Never throws.
    */
-  async collect(roots: string[], now = Date.now()): Promise<SessionEvent[]> {
+  async collect(roots: string[], now = Date.now(), foreignRoots: string[] = []): Promise<SessionEvent[]> {
     try {
       const cutoff = now - SESSION_WINDOW_MS;
-      const [claude, codex] = await Promise.all([this.claudeCandidates(roots, cutoff), this.codexCandidates(roots, cutoff)]);
+      const owns = ownershipOf(roots, foreignRoots);
+      const [claude, codex] = await Promise.all([this.claudeCandidates(roots, cutoff), this.codexCandidates(roots, cutoff, owns)]);
       const chosen = [...claude, ...codex].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_SESSION_FILES);
-      const rootsKey = roots.join('\n');
+      const rootsKey = `${roots.join('\n')}\0${foreignRoots.join('\n')}`;
 
       const perFile = await Promise.all(
         chosen.map(async (c) => {
@@ -548,7 +579,7 @@ export class SessionReader {
           }
           try {
             const events =
-              c.agent === 'claude' ? await parseClaude(c.file, c.size, roots) : await parseCodex(c.file, c.size, c.cwd!, roots);
+              c.agent === 'claude' ? await parseClaude(c.file, c.size, roots, owns) : await parseCodex(c.file, c.size, c.cwd!, roots, owns);
             this.parsed.set(c.file, { size: c.size, mtimeMs: c.mtimeMs, rootsKey, events });
             return events;
           } catch {
@@ -600,7 +631,7 @@ export class SessionReader {
     return files;
   }
 
-  private async codexCandidates(roots: string[], cutoff: number): Promise<Candidate[]> {
+  private async codexCandidates(roots: string[], cutoff: number, owns: Owns): Promise<Candidate[]> {
     const files = await this.rolloutFiles();
     const seen = new Set(files);
     for (const f of this.codexCwd.keys()) if (!seen.has(f)) this.codexCwd.delete(f);
@@ -614,7 +645,7 @@ export class SessionReader {
         this.codexCwd.set(c.file, await codexSessionCwd(c.file).catch(() => null));
       }
       const cwd = this.codexCwd.get(c.file);
-      if (cwd && roots.some((r) => isInside(path.resolve(cwd), r))) out.push({ ...c, cwd });
+      if (cwd && roots.some((r) => isInside(path.resolve(cwd), r)) && owns(path.resolve(cwd))) out.push({ ...c, cwd });
     }
     return out;
   }

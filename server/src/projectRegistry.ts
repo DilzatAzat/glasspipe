@@ -1,0 +1,328 @@
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { writeJsonAtomic } from './atomic.js';
+import { Mutex } from './mutex.js';
+import { isInside } from './paths.js';
+import { StoreError } from './store.js';
+
+/**
+ * Registry of observed directories (docs/CONTRACT.md §7.2.1).
+ *
+ * `<stateRoot>/projects.json` maps project ids to canonical directories. Schema 2 stores a
+ * default preference instead of a global "active" project; a schema 1 file is migrated on
+ * first read (active_project_id becomes default_project_id). A file that exists but cannot
+ * be parsed is never overwritten: the registry stays read-only until a person repairs it.
+ *
+ * Every registration is validated, persisted, and only then made visible; a failed write is
+ * rolled back so no caller ever sees an id that is not on disk.
+ */
+
+export const DEMO_ID = 'demo';
+
+export type ErrorCode =
+  | 'PROJECT_REQUIRED'
+  | 'INVALID_SELECTOR'
+  | 'DEMO_READ_ONLY'
+  | 'ACCESS_DENIED'
+  | 'PROJECT_UNKNOWN'
+  | 'NOT_FOUND'
+  | 'PROJECT_MISMATCH'
+  | 'REQUEST_REVISION_CONFLICT'
+  | 'REQUEST_STATE_CONFLICT'
+  | 'OWNER_CONFLICT'
+  | 'RUN_FINISHED'
+  | 'RUN_LIMIT'
+  | 'PROJECT_OFFLINE'
+  | 'DAEMON_DRAINING'
+  | 'DAEMON_STARTING'
+  | 'REGISTRY_CORRUPT'
+  | 'INVALID_INPUT'
+  | 'METHOD_NOT_ALLOWED'
+  | 'UNSUPPORTED_MEDIA_TYPE'
+  | 'PAYLOAD_TOO_LARGE'
+  | 'INTERNAL';
+
+/** Project selection / registration error with an HTTP status and a machine code. */
+export class ProjectError extends StoreError {
+  readonly code: ErrorCode;
+  constructor(
+    readonly status: 400 | 403 | 404 | 409 | 500 | 503,
+    message: string,
+    code?: ErrorCode,
+    readonly projectId?: string,
+  ) {
+    super(message);
+    this.code = code ?? defaultCode(status);
+  }
+}
+
+function defaultCode(status: number): ErrorCode {
+  switch (status) {
+    case 400:
+      return 'INVALID_SELECTOR';
+    case 403:
+      return 'ACCESS_DENIED';
+    case 404:
+      return 'PROJECT_UNKNOWN';
+    case 409:
+      return 'PROJECT_MISMATCH';
+    case 503:
+      return 'PROJECT_OFFLINE';
+    default:
+      return 'INTERNAL';
+  }
+}
+
+export interface RegistryEntry {
+  project_id: string;
+  project_dir: string;
+}
+
+interface RegistryFileV2 {
+  schema: 2;
+  default_project_id?: string;
+  projects: RegistryEntry[];
+}
+
+/** Written next to boards.json under the state root: which directory owns that data. */
+export interface StateMeta {
+  project_dir: string;
+  /** One-time read-only import of a legacy in-repo map (docs/CONTRACT.md §7.2.1). */
+  imported_from?: { path: string; sha256: string; imported_at: string };
+}
+
+export function slug(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'project'
+  );
+}
+
+/** realpath + directory check; ProjectError 400 when it is not an existing directory. */
+export function realDir(dir: string): string {
+  let real: string;
+  try {
+    real = realpathSync(path.resolve(dir));
+  } catch {
+    throw new ProjectError(400, `Project directory does not exist: ${dir}`, 'INVALID_SELECTOR');
+  }
+  if (!statSync(real).isDirectory()) throw new ProjectError(400, `Not a directory: ${dir}`, 'INVALID_SELECTOR');
+  return real;
+}
+
+function realOrResolved(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+export class ProjectRegistry {
+  private readonly entries = new Map<string, RegistryEntry>();
+  private readonly lock = new Mutex();
+  private defaultPref: string | undefined;
+  /** True when projects.json exists but could not be read: never written in that state. */
+  private corrupt = false;
+  private readonly stateReal: string;
+
+  constructor(readonly stateRoot: string) {
+    this.stateReal = realOrResolved(stateRoot);
+  }
+
+  get isCorrupt(): boolean {
+    return this.corrupt;
+  }
+
+  get defaultProjectId(): string | undefined {
+    return this.defaultPref;
+  }
+
+  private file(): string {
+    return path.join(this.stateRoot, 'projects.json');
+  }
+
+  async load(): Promise<void> {
+    let raw: string;
+    try {
+      raw = await readFile(this.file(), 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+      this.corrupt = true;
+      console.warn(`[projects] cannot read ${this.file()}: ${(err as Error).message}; registry is read-only`);
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+    const obj = parsed as { schema?: unknown; projects?: unknown; default_project_id?: unknown; active_project_id?: unknown } | null;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !Array.isArray(obj.projects)) {
+      this.corrupt = true;
+      console.warn(`[projects] ${this.file()} is not a valid registry; it is kept as is and not overwritten`);
+      return;
+    }
+    for (const p of obj.projects as Array<Partial<RegistryEntry> | null>) {
+      if (!p || typeof p.project_id !== 'string' || typeof p.project_dir !== 'string') continue;
+      if (!p.project_id || p.project_id === DEMO_ID || this.entries.has(p.project_id)) continue;
+      this.entries.set(p.project_id, { project_id: p.project_id, project_dir: p.project_dir });
+    }
+    // Schema 1 -> 2: the last active project becomes the default preference, once.
+    const pref = obj.schema === 2 ? obj.default_project_id : obj.active_project_id;
+    if (typeof pref === 'string' && pref) this.defaultPref = pref;
+  }
+
+  async persist(): Promise<void> {
+    if (this.corrupt) throw new ProjectError(503, 'projects.json is damaged; repair or move it, then restart Glasspipe', 'REGISTRY_CORRUPT');
+    const data: RegistryFileV2 = {
+      schema: 2,
+      ...(this.defaultPref ? { default_project_id: this.defaultPref } : {}),
+      projects: [...this.entries.values()],
+    };
+    await writeJsonAtomic(this.file(), data);
+  }
+
+  list(): RegistryEntry[] {
+    return [...this.entries.values()];
+  }
+
+  get(id: string): RegistryEntry | undefined {
+    return this.entries.get(id);
+  }
+
+  has(id: string): boolean {
+    return this.entries.has(id);
+  }
+
+  findByDir(real: string): RegistryEntry | undefined {
+    for (const e of this.entries.values()) if (e.project_dir === real) return e;
+    return undefined;
+  }
+
+  isOnline(e: RegistryEntry): boolean {
+    try {
+      return statSync(e.project_dir).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Canonical directory for a client-supplied path (daemon rules): absolute, existing
+   * directory, not the filesystem root, not the whole home directory, not the state root
+   * or anything inside it.
+   */
+  canonicalize(dir: unknown): string {
+    if (typeof dir !== 'string' || !dir.trim()) throw new ProjectError(400, '"project_dir" must be a non-empty string', 'INVALID_SELECTOR');
+    if (dir.includes('\0')) throw new ProjectError(400, '"project_dir" must not contain NUL', 'INVALID_SELECTOR');
+    if (!path.isAbsolute(dir)) throw new ProjectError(400, `"project_dir" must be an absolute path: ${dir}`, 'INVALID_SELECTOR');
+    const real = realDir(dir);
+    if (real === path.parse(real).root) throw new ProjectError(403, 'The filesystem root cannot be a project', 'ACCESS_DENIED');
+    const home = realOrResolved(os.homedir());
+    if (real === home) throw new ProjectError(403, 'The whole home directory cannot be a project; pick a repository inside it', 'ACCESS_DENIED');
+    if (isInside(real, this.stateReal) || isInside(real, path.resolve(this.stateRoot))) {
+      throw new ProjectError(403, 'The Glasspipe state directory cannot be a project', 'ACCESS_DENIED');
+    }
+    return real;
+  }
+
+  /**
+   * Registers `real` (already canonical). Idempotent per directory. With `strict`, the
+   * entry is only kept when projects.json was written (daemon); otherwise a failed write is
+   * logged and the entry stays in memory (legacy behavior).
+   */
+  async register(real: string, strict: boolean): Promise<{ entry: RegistryEntry; created: boolean }> {
+    return this.lock.run(async () => {
+      const existing = this.findByDir(real);
+      if (existing) return { entry: existing, created: false };
+      if (strict && this.corrupt) {
+        throw new ProjectError(503, 'projects.json is damaged; repair or move it, then restart Glasspipe', 'REGISTRY_CORRUPT');
+      }
+      const entry = { project_id: this.allocateId(real), project_dir: real };
+      this.entries.set(entry.project_id, entry);
+      try {
+        await this.persist();
+      } catch (err) {
+        if (strict) {
+          this.entries.delete(entry.project_id);
+          if (err instanceof ProjectError) throw err;
+          throw new ProjectError(500, `Could not save the project registry: ${(err as Error).message}`, 'INTERNAL');
+        }
+        if (!this.corrupt) console.warn('[projects] could not save registry:', (err as Error).message);
+      }
+      return { entry, created: true };
+    });
+  }
+
+  /** Records the default preference (first registration from a CLI, or legacy startup). */
+  async setDefault(id: string, onlyIfUnset: boolean): Promise<void> {
+    if (onlyIfUnset && this.defaultPref) return;
+    if (this.defaultPref === id) return;
+    this.defaultPref = id;
+    await this.persist().catch((err) => {
+      if (!this.corrupt) console.warn('[projects] could not save registry:', (err as Error).message);
+    });
+  }
+
+  private allocateId(real: string): string {
+    const base = slug(path.basename(real));
+    const hashed = `${base}-${createHash('sha1').update(real).digest('hex').slice(0, 6)}`;
+    const taken = (id: string) => id === DEMO_ID || this.entries.has(id) || !this.stateDirFreeFor(id, real);
+    let id = base;
+    if (taken(id)) id = hashed;
+    for (let n = 2; taken(id); n++) id = `${hashed}-${n}`;
+    return id;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Per-project state directory
+  // ---------------------------------------------------------------------------
+
+  stateDir(id: string): string {
+    return path.join(this.stateRoot, 'projects', id);
+  }
+
+  readMeta(id: string): Partial<StateMeta> | null {
+    try {
+      return JSON.parse(readFileSync(path.join(this.stateDir(id), 'meta.json'), 'utf8')) as Partial<StateMeta>;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Owner recorded in <state_root>/projects/<id>/meta.json, or null when absent/unreadable. */
+  stateOwner(id: string): string | null {
+    const meta = this.readMeta(id);
+    return typeof meta?.project_dir === 'string' ? meta.project_dir : null;
+  }
+
+  /**
+   * True when <state_root>/projects/<id> can hold `real`'s data: it does not exist yet, or
+   * meta.json says it belongs to `real`. A directory without an owner record is never
+   * attached to a new registration, since nothing proves whose boards it holds.
+   */
+  private stateDirFreeFor(id: string, real: string): boolean {
+    if (!existsSync(this.stateDir(id))) return true;
+    return this.stateOwner(id) === real;
+  }
+
+  async writeStateMeta(entry: RegistryEntry, extra: Partial<StateMeta> = {}): Promise<void> {
+    const current = this.readMeta(entry.project_id);
+    const owner = typeof current?.project_dir === 'string' ? current.project_dir : null;
+    if (owner !== null && owner !== entry.project_dir) {
+      throw new ProjectError(409, `State directory of "${entry.project_id}" belongs to another directory`, 'OWNER_CONFLICT', entry.project_id);
+    }
+    if (owner === entry.project_dir && Object.keys(extra).length === 0) return;
+    const dir = this.stateDir(entry.project_id);
+    await mkdir(dir, { recursive: true });
+    const meta: StateMeta = { ...(current ?? {}), project_dir: entry.project_dir, ...extra } as StateMeta;
+    await writeFile(path.join(dir, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+  }
+}

@@ -341,40 +341,84 @@ function scopeToPrefix(files: string[], prefix: string): string[] {
   return files.filter((f) => f.startsWith(prefix)).map((f) => f.slice(prefix.length));
 }
 
+/**
+ * Other registered projects, for attributing signals (docs/CONTRACT.md §7.2.1): a separately
+ * registered sibling worktree or nested directory owns its own dirty files, processes and
+ * sessions, and report folders are only read when the project's basename is unambiguous.
+ */
+export interface WatchScope {
+  /** Canonical directories of every other registered project. */
+  foreignRoots: string[];
+  /** False when another registered project has the same basename (reports are keyed by name). */
+  reportsAllowed: boolean;
+}
+
+/**
+ * Decides whether an absolute path belongs to this project: among this project's roots and
+ * the foreign roots that contain it, the longest (most specific, by directory segment) wins.
+ */
+export function makeOwnership(ownRoots: string[], foreignRoots: string[]): (abs: string) => boolean {
+  const own = [...new Set(ownRoots.map((r) => path.resolve(r)))];
+  const foreign = [...new Set(foreignRoots.map((r) => path.resolve(r)))].filter((f) => !own.includes(f));
+  return (abs: string) => {
+    const p = path.resolve(abs);
+    const mine = own.filter((r) => isInside(p, r)).reduce((n, r) => Math.max(n, r.length), -1);
+    if (mine < 0) return false;
+    return !foreign.some((f) => f.length > mine && isInside(p, f));
+  };
+}
+
 /** Collects all four signals once. Never throws. */
 export async function scanProject(
   projectDir: string,
   projectName: string,
   children: Set<ChildProcess> = new Set(),
   sessions: SessionReader = new SessionReader(),
+  scope: WatchScope = { foreignRoots: [], reportsAllowed: true },
 ): Promise<ActivityScan> {
   const now = Date.now();
   const projectReal = await realOrSelf(projectDir);
+  const foreign = scope.foreignRoots;
 
   const [listed, procs, allCommits, reports, prefix] = await Promise.all([
     listWorktrees(projectDir, children),
     findAgentProcesses(children),
     recentCommits(projectDir, children),
-    recentReports(projectName, now),
+    scope.reportsAllowed ? recentReports(projectName, now) : Promise.resolve([]),
     gitPrefix(projectDir, children),
   ]);
   // When the project is a subdirectory of the repo, every worktree contributes the same
   // subdirectory: its paths, processes and sessions are all scoped there.
   const sub = prefix.replace(/\/+$/, '');
-  const worktrees: Worktree[] = sub
+  const scoped: Worktree[] = sub
     ? listed.map((w) => ({ ...w, path: path.join(w.path, sub), real: path.join(w.real, sub) }))
     : listed;
-  const commits = sub
-    ? allCommits.map((c) => ({ ...c, files: scopeToPrefix(c.files, prefix) })).filter((c) => c.files.length > 0)
-    : allCommits;
+  // A linked worktree that lies inside another registered project belongs to that project;
+  // unregistered linked worktrees keep aggregating into this one.
+  const keep = scoped.map(
+    (w) => w.real === projectReal || isInside(projectReal, w.real) || !foreign.some((f) => isInside(w.real, f) || isInside(w.path, f)),
+  );
+  const worktrees = scoped.filter((_, i) => keep[i]);
+  const sources = listed.filter((_, i) => keep[i]);
+  const ownRoots = [...new Set([projectDir, projectReal, ...worktrees.flatMap((w) => [w.path, w.real])].map((p) => path.resolve(p)))];
+  const owns = makeOwnership(ownRoots, foreign);
+  const commits = (
+    sub ? allCommits.map((c) => ({ ...c, files: scopeToPrefix(c.files, prefix) })).filter((c) => c.files.length > 0) : allCommits
+  )
+    .map((c) => (foreign.length ? { ...c, files: c.files.filter((f) => owns(path.join(projectReal, f))) } : c))
+    .filter((c) => c.files.length > 0 || !foreign.length);
   // Sessions are keyed by the directory the agent started in: match raw and real paths
-  // of the project and every worktree.
-  const sessionRoots = [
-    ...new Set([projectDir, projectReal, ...worktrees.flatMap((w) => [w.path, w.real])].map((p) => path.resolve(p))),
-  ];
-  const sessionEvents = await sessions.collect(sessionRoots, now);
+  // of the project and every worktree it owns.
+  const sessionEvents = await sessions.collect(ownRoots, now, foreign);
 
-  const statuses = await Promise.all(worktrees.map((w) => dirtyFiles(w.path, children, prefix)));
+  const statuses = await Promise.all(
+    worktrees.map(async (w) => {
+      const st = await dirtyFiles(w.path, children, prefix);
+      if (!foreign.length) return st;
+      const files = st.files.filter((f) => owns(path.join(w.real, f)));
+      return { files, count: files.length + Math.max(0, st.count - st.files.length) };
+    }),
+  );
   const dirtyLocations = new Map<string, Set<string>>();
   const dirtyTimes = new Map<string, string>();
   await Promise.all(
@@ -402,13 +446,13 @@ export async function scanProject(
     const cwd = cwds.get(p.pid);
     if (!cwd) continue;
     const root = roots.filter((r) => isInside(cwd, r)).sort((a, b) => b.length - a.length)[0];
-    if (!root) continue;
+    if (!root || (foreign.length && !owns(cwd))) continue;
     const wt = worktrees.find((w) => w.real === root);
     activeAgents.push({
       pid: p.pid,
       agent: p.agent,
       cwd,
-      worktree: wt && !wt.is_main ? path.basename(listed[worktrees.indexOf(wt)].path) : null,
+      worktree: wt && !wt.is_main ? path.basename(sources[worktrees.indexOf(wt)].path) : null,
       branch: wt?.branch ?? null,
     });
     agentRoots.set(p.pid, root);
@@ -423,7 +467,7 @@ export async function scanProject(
     active_agents: activeAgents,
     worktrees: worktrees.map((w, i) => ({
       // The source worktree, even when only its project subdirectory is scanned.
-      path: listed[i].path,
+      path: sources[i].path,
       branch: w.branch,
       dirty_count: statuses[i].count,
       is_main: w.is_main,
@@ -632,6 +676,8 @@ export interface WatcherOptions {
   getBoards: () => Readonly<Record<string, PipelineBoard>>;
   /** Called when the activity changes in content (scanned_at alone does not count). */
   onChange: (activity: LiveActivity) => void;
+  /** Other registered projects, re-read every poll (registrations may change). */
+  scope?: () => WatchScope;
 }
 
 export class ActivityWatcher {
@@ -712,7 +758,7 @@ export class ActivityWatcher {
     const startedAt = Date.now();
     this.inFlight = (async () => {
       try {
-        const scan = await scanProject(this.opts.projectDir, this.opts.projectName(), this.children, this.sessions);
+        const scan = await scanProject(this.opts.projectDir, this.opts.projectName(), this.children, this.sessions, this.opts.scope?.());
         if (this.stopped) return;
         this.scan = scan;
         const activity = buildLiveActivity(scan, this.opts.getBoards());

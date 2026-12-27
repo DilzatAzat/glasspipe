@@ -3,35 +3,63 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
+import type { Lease, ProjectContext } from './projects.js';
+import type { McpScope } from './tools.js';
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const SESSION_IDLE_MS = 30 * 60 * 1000;
 const MAX_SESSIONS = 200;
 
 interface Session {
+  id: string;
   transport: StreamableHTTPServerTransport;
   server: McpServer;
   lastSeen: number;
+  pinnedProjectId?: string;
+  /** Projects this session used: one watcher lease each, released when the session ends. */
+  leases: Map<string, Lease>;
+  closed: boolean;
 }
 
 export interface McpHttpOptions {
-  createServer: () => McpServer;
+  createServer: (scope: McpScope) => McpServer;
   /** Host header values accepted by DNS-rebinding protection. Empty disables the check. */
   allowedHosts: string[];
   /** Computed per request instead of allowedHosts, e.g. when the port is only known after listen. */
   allowedHostsFn?: () => string[];
-  /** Called with clientInfo.name once a session's initialize handshake completes. */
+  /** Legacy: called with clientInfo.name once a session's initialize handshake completes. */
   onClientInitialized?: (clientName: string | undefined) => void;
+  /**
+   * Daemon: per-project presence. A session that first uses a project takes a lease on it;
+   * every lease is released on DELETE, close, idle sweep, eviction and shutdown.
+   */
+  projectLeases?: {
+    lease: (ctx: ProjectContext) => Lease;
+    attach: (ctx: ProjectContext, sessionId: string, clientName: string | undefined) => void;
+    detach: (ctx: ProjectContext, sessionId: string) => void;
+  };
+  /**
+   * Daemon: a request carrying an unknown or expired mcp-session-id gets 404 (re-initialize)
+   * instead of a throwaway stateless server.
+   */
+  strictSessions?: boolean;
+}
+
+export interface McpRequestScope {
+  /** Validated project of `/mcp?project_id=p`. */
+  pinnedProjectId?: string;
 }
 
 /**
- * Streamable HTTP endpoint with sessions plus a stateless fallback.
+ * Streamable HTTP endpoint with sessions plus a stateless fallback for calls without a
+ * session id (docs/CONTRACT.md §3, §7.2.4).
  *
  * - `initialize` (no session header) opens a new session; its id is returned in `mcp-session-id`.
  * - Requests carrying a known session id are routed to that session.
- * - Any other POST (no session header, or an id unknown because the server restarted) is
- *   served by a throwaway stateless transport, so plain curl calls and clients holding
- *   stale ids keep working instead of failing with session errors.
+ * - Legacy: any other POST is served by a throwaway stateless transport, so plain curl calls
+ *   and clients holding stale ids keep working.
+ * - Daemon: an unknown session id is a 404; only requests without a session id fall back to
+ *   a stateless server, and those never leave a presence mark.
  */
 export class McpHttpHandler {
   private readonly sessions = new Map<string, Session>();
@@ -46,18 +74,25 @@ export class McpHttpHandler {
     return this.sessions.size;
   }
 
-  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async handle(req: IncomingMessage, res: ServerResponse, scope: McpRequestScope = {}): Promise<void> {
     const sessionId = headerValue(req, 'mcp-session-id');
     const session = sessionId ? this.sessions.get(sessionId) : undefined;
+    if (session && scope.pinnedProjectId !== undefined && scope.pinnedProjectId !== session.pinnedProjectId) {
+      return sendRpcError(res, 409, -32002, 'This MCP session is bound to another project; initialize a new session for that project.');
+    }
 
     if (req.method === 'GET' || req.method === 'DELETE') {
       if (!session) return sendRpcError(res, 404, -32001, 'Session not found. Send initialize to start a new session.');
       session.lastSeen = Date.now();
+      if (req.method === 'DELETE') res.once('finish', () => this.endSession(session));
       return session.transport.handleRequest(req, res);
     }
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'GET, POST, DELETE, OPTIONS');
       return sendRpcError(res, 405, -32000, 'Method not allowed.');
+    }
+    if (sessionId && !session && this.opts.strictSessions) {
+      return sendRpcError(res, 404, -32001, 'Session not found or expired. Send initialize to start a new session.');
     }
 
     let body: unknown;
@@ -74,40 +109,55 @@ export class McpHttpHandler {
       return session.transport.handleRequest(req, res, body);
     }
     if (!sessionId && containsInitialize(body)) {
-      return this.startSession(req, res, body);
+      return this.startSession(req, res, body, scope);
     }
-    return this.handleStateless(req, res, body);
+    return this.handleStateless(req, res, body, scope);
   }
 
+  /** Ends every session and releases their project leases. */
   async closeAll(): Promise<void> {
     clearInterval(this.sweeper);
     const all = [...this.sessions.values()];
-    this.sessions.clear();
-    await Promise.allSettled(all.map((s) => s.server.close()));
+    await Promise.allSettled(all.map((s) => this.endSession(s)));
   }
 
-  private async startSession(req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> {
+  /** Sessions per project id (status / tests). */
+  projectSessionCounts(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const s of this.sessions.values()) for (const id of s.leases.keys()) out[id] = (out[id] ?? 0) + 1;
+    return out;
+  }
+
+  private async startSession(req: IncomingMessage, res: ServerResponse, body: unknown, scope: McpRequestScope): Promise<void> {
     if (this.sessions.size >= MAX_SESSIONS) this.evictOldest();
-    const server = this.opts.createServer();
+    const holder: { session?: Session } = {};
+    const server = this.opts.createServer({
+      ...(scope.pinnedProjectId !== undefined ? { pinnedProjectId: scope.pinnedProjectId } : {}),
+      ...(this.opts.projectLeases ? { touch: (ctx: ProjectContext) => this.touch(holder.session, ctx) } : {}),
+    });
     this.trackClient(server);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       enableJsonResponse: true,
       ...this.rebindingOptions(),
       onsessioninitialized: (id) => {
-        this.sessions.set(id, { transport, server, lastSeen: Date.now() });
+        const s: Session = { id, transport, server, lastSeen: Date.now(), leases: new Map(), closed: false };
+        if (scope.pinnedProjectId !== undefined) s.pinnedProjectId = scope.pinnedProjectId;
+        holder.session = s;
+        this.sessions.set(id, s);
       },
     });
     transport.onclose = () => {
-      if (transport.sessionId) this.sessions.delete(transport.sessionId);
+      if (holder.session) void this.endSession(holder.session);
     };
     await server.connect(transport);
     await transport.handleRequest(req, res, body);
   }
 
-  private async handleStateless(req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> {
-    const server = this.opts.createServer();
-    this.trackClient(server);
+  private async handleStateless(req: IncomingMessage, res: ServerResponse, body: unknown, scope: McpRequestScope): Promise<void> {
+    // No touch: a one-off call never marks a project as having a connected client.
+    const server = this.opts.createServer(scope.pinnedProjectId !== undefined ? { pinnedProjectId: scope.pinnedProjectId } : {});
+    if (!this.opts.projectLeases) this.trackClient(server);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -120,7 +170,40 @@ export class McpHttpHandler {
     await transport.handleRequest(req, res, body);
   }
 
-  /** Reports the client name after initialize (stateless calls with initialize count too). */
+  /** First use of a project by a session: lease (keeps its watcher) + presence. */
+  private touch(session: Session | undefined, ctx: ProjectContext): void {
+    const pl = this.opts.projectLeases;
+    if (!pl || !session || session.closed) return;
+    const held = session.leases.get(ctx.id);
+    if (held && held.ctx === ctx) return;
+    if (held) {
+      pl.detach(held.ctx, session.id);
+      held.release();
+    }
+    session.leases.set(ctx.id, pl.lease(ctx));
+    let name: string | undefined;
+    try {
+      name = session.server.server.getClientVersion()?.name;
+    } catch {
+      name = undefined;
+    }
+    pl.attach(ctx, session.id, name);
+  }
+
+  private async endSession(s: Session): Promise<void> {
+    if (s.closed) return;
+    s.closed = true;
+    this.sessions.delete(s.id);
+    const pl = this.opts.projectLeases;
+    for (const lease of s.leases.values()) {
+      pl?.detach(lease.ctx, s.id);
+      lease.release();
+    }
+    s.leases.clear();
+    await s.server.close().catch(() => undefined);
+  }
+
+  /** Legacy: reports the client name after initialize (stateless calls with initialize count too). */
   private trackClient(server: McpServer): void {
     const notify = this.opts.onClientInitialized;
     if (!notify) return;
@@ -142,23 +225,17 @@ export class McpHttpHandler {
 
   private sweepIdle(): void {
     const cutoff = Date.now() - SESSION_IDLE_MS;
-    for (const [id, s] of this.sessions) {
-      if (s.lastSeen < cutoff) {
-        this.sessions.delete(id);
-        void s.server.close();
-      }
+    for (const s of this.sessions.values()) {
+      if (s.lastSeen < cutoff) void this.endSession(s);
     }
   }
 
   private evictOldest(): void {
-    let oldest: [string, Session] | undefined;
-    for (const entry of this.sessions) {
-      if (!oldest || entry[1].lastSeen < oldest[1].lastSeen) oldest = entry;
+    let oldest: Session | undefined;
+    for (const s of this.sessions.values()) {
+      if (!oldest || s.lastSeen < oldest.lastSeen) oldest = s;
     }
-    if (oldest) {
-      this.sessions.delete(oldest[0]);
-      void oldest[1].server.close();
-    }
+    if (oldest) void this.endSession(oldest);
   }
 }
 
@@ -218,6 +295,6 @@ export function readJsonBody(req: IncomingMessage): Promise<unknown> {
 
 function sendRpcError(res: ServerResponse, status: number, code: number, message: string): void {
   if (res.headersSent) return;
-  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify({ jsonrpc: '2.0', error: { code, message }, id: null }));
 }

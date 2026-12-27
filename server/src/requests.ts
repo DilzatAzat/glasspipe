@@ -31,6 +31,8 @@ export class RequestError extends StoreError {
   constructor(
     readonly status: 400 | 403 | 404 | 409,
     message: string,
+    /** Machine code for clients (docs/CONTRACT.md §7.2.2); derived from status when omitted. */
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -264,7 +266,7 @@ export class RequestStore {
       const r = data.requests.find((x) => x.id === id);
       if (!r) throw new RequestError(404, `Request "${id}" not found`);
       if (patch.expected_revision !== undefined && patch.expected_revision !== r.revision) {
-        throw new RequestError(409, `Request ${r.id} changed (revision ${r.revision}, you had ${patch.expected_revision}). Reload and try again.`);
+        throw new RequestError(409, `Request ${r.id} changed (revision ${r.revision}, you had ${patch.expected_revision}). Reload and try again.`, 'REQUEST_REVISION_CONFLICT');
       }
       if (patch.state === 'claimed' || patch.state === 'review') {
         throw new RequestError(400, '"claimed" and "review" are set by agents via claim_request / complete_request');
@@ -341,7 +343,7 @@ export class RequestStore {
         throw new RequestError(409, `Request ${r.id} is ${r.state}; only a claimed (or open) request can be reported. Claim it again if it was sent back.`);
       }
       if (expectedRevision !== undefined && expectedRevision !== r.revision) {
-        throw new RequestError(409, `Request ${r.id} changed since you claimed it (revision ${r.revision}, you had ${expectedRevision}). Claim it again.`);
+        throw new RequestError(409, `Request ${r.id} changed since you claimed it (revision ${r.revision}, you had ${expectedRevision}). Claim it again.`, 'REQUEST_REVISION_CONFLICT');
       }
       r.state = 'review';
       r.result_summary = summary;
