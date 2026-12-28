@@ -133,26 +133,33 @@ curl -fsS -X POST "$BASE/api/runs/$RUN/finish?project_id=$PROJECT" -H 'Content-T
 
 如果仓库中已有 `.pipeline/boards.json`，首次迁移仅从中读取并导入用户状态目录，后续修改不写回仓库。
 
-## 开放插件包与 IDE 侧边栏（V1.3 第二阶段）
+## 零浏览器原生内嵌入口（终端 TUI · IDE 侧边栏 · AI 客户端插件）
 
-除 `glasspipe setup` 外，本仓库直接提供三端开放插件包（统一基于 `skills/glasspipe/SKILL.md` 与 `glasspipe mcp` stdio，不自动下载二进制、不写业务仓）与 VS Code / Cursor 通用扩展（`.vsix`）：
+无需专门打开独立浏览器窗口，Glasspipe 直接嵌在你正在工作的界面里（浏览器页面仍可作为可选入口）：
 
-- **Codex**：`.agents/plugins/marketplace.json` + `plugins/codex/glasspipe/`
+- **终端原生 TUI（Ghostty / tmux 窗格）**：
   ```bash
-  codex plugin marketplace add /path/to/glasspipe   # 或 DilzatAzat/glasspipe
-  codex plugin add glasspipe@glasspipe-tools
+  glasspipe tui                        # 在当前 tmux 窗格打开实时 TUI（支持窄侧栏与宽分屏）
+  glasspipe tui /path/to/repo --once   # 输出单帧快照后退出（适用于脚本或非 TTY）
   ```
-- **Claude Code**：`.claude-plugin/marketplace.json` + `plugins/claude/glasspipe/`
-  ```bash
-  claude plugin marketplace add ./                  # 或 DilzatAzat/glasspipe
-  claude plugin install glasspipe@glasspipe-tools
-  ```
-- **Antigravity**：`plugins/antigravity/glasspipe/`（可用 `agy plugin validate --strict ./plugins/antigravity/glasspipe` 校验或直接安装）。
-- **VS Code / Cursor 扩展（`.vsix`）**：`extensions/vscode/`（支持 VS Code `^1.85.0` 与 Cursor；工作区自动跟随、多根选择、不可信与远程/虚拟工作区拦截、侧边栏只读地图、点击源码直接跳行、在浏览器中提要求与验收）。
+  键盘切换 `1 工作白盒` / `2 用户全流程` / `3 系统架构`；支持 `d` 黑盒透视、`v` 源码预览、`g` 统一 `git diff`、`a`/`x` 确认通过或退回、`r` 终端内提要求（支持中文与多报错选范围）、`/` 搜索与 `R` 重新扫描；退出（`q` / `Ctrl-C`）恢复终端状态且不停止共享服务。
+- **VS Code / Cursor 扩展（`.vsix` · 侧边栏全闭环）**：`extensions/vscode/`（支持 VS Code `^1.85.0` 与 Cursor；工作区自动跟随、多根选择、不可信与远程/虚拟工作区拦截、侧边栏内一站完成看图、点击源码跳行、提要求/干涉模块、审 `git diff` 确认通过或退回、重新扫描与删除非会话记录）。
   ```bash
   npm run package:vscode
   code --install-extension extensions/vscode/glasspipe-1.3.0.vsix
   ```
+- **Codex / Claude Code / Antigravity 开放插件包**（统一基于 `skills/glasspipe/SKILL.md` 与 `glasspipe mcp` stdio，不自动下载二进制、不写业务仓）：
+  - **Codex**（`.agents/plugins/marketplace.json` + `plugins/codex/glasspipe/`）：
+    ```bash
+    codex plugin marketplace add /path/to/glasspipe   # 或 DilzatAzat/glasspipe
+    codex plugin add glasspipe@glasspipe-tools
+    ```
+  - **Claude Code**（`.claude-plugin/marketplace.json` + `plugins/claude/glasspipe/`）：
+    ```bash
+    claude plugin marketplace add ./                  # 或 DilzatAzat/glasspipe
+    claude plugin install glasspipe@glasspipe-tools
+    ```
+  - **Antigravity**：`plugins/antigravity/glasspipe/`（可用 `agy plugin validate --strict ./plugins/antigravity/glasspipe` 校验或直接安装）。
 
 > 每个客户端只需选用 `glasspipe setup` 或插件包之一，避免重复注册同一个 `glasspipe` MCP 服务。
 
@@ -165,6 +172,7 @@ npm run install:all
 ./start.sh /path/to/your/project    # 本地开发入口
 npm run build:release               # 构建单端口发行版
 npm run pack:cli                    # 生成可安装的 CLI 包
+npm run test:tui                    # 运行终端 TUI 全套测试（含 PTY）
 npm run check:plugins && npm run test:plugins   # 校验三端插件包
 npm run package:vscode && npm run test:vscode   # 打包并测试 IDE .vsix 扩展
 ```

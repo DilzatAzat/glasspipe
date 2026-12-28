@@ -36,7 +36,7 @@ export interface McpHttpOptions {
   projectLeases?: {
     lease: (ctx: ProjectContext) => Lease;
     attach: (ctx: ProjectContext, sessionId: string, clientName: string | undefined) => void;
-    detach: (ctx: ProjectContext, sessionId: string) => void;
+    detach: (ctx: ProjectContext, sessionId: string) => void | Promise<void>;
   };
   /**
    * Daemon: a request carrying an unknown or expired mcp-session-id gets 404 (re-initialize)
@@ -84,7 +84,10 @@ export class McpHttpHandler {
     if (req.method === 'GET' || req.method === 'DELETE') {
       if (!session) return sendRpcError(res, 404, -32001, 'Session not found. Send initialize to start a new session.');
       session.lastSeen = Date.now();
-      if (req.method === 'DELETE') res.once('finish', () => this.endSession(session));
+      if (req.method === 'DELETE') {
+        await this.releaseLeases(session);
+        res.once('finish', () => void this.endSession(session));
+      }
       return session.transport.handleRequest(req, res);
     }
     if (req.method !== 'POST') {
@@ -190,16 +193,23 @@ export class McpHttpHandler {
     pl.attach(ctx, session.id, name);
   }
 
+  private async releaseLeases(s: Session): Promise<void> {
+    const pl = this.opts.projectLeases;
+    const leases = [...s.leases.values()];
+    s.leases.clear();
+    const pending: Array<void | Promise<void>> = [];
+    for (const lease of leases) {
+      if (pl) pending.push(pl.detach(lease.ctx, s.id));
+      lease.release();
+    }
+    await Promise.allSettled(pending);
+  }
+
   private async endSession(s: Session): Promise<void> {
     if (s.closed) return;
     s.closed = true;
     this.sessions.delete(s.id);
-    const pl = this.opts.projectLeases;
-    for (const lease of s.leases.values()) {
-      pl?.detach(lease.ctx, s.id);
-      lease.release();
-    }
-    s.leases.clear();
+    await this.releaseLeases(s);
     await s.server.close().catch(() => undefined);
   }
 

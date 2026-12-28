@@ -1199,9 +1199,9 @@ export class ProjectManager {
   }
 
   /** Daemon: an MCP session that used `ctx` ended. */
-  mcpDetach(ctx: ProjectContext, sessionKey: string): void {
+  async mcpDetach(ctx: ProjectContext, sessionKey: string): Promise<void> {
     if (!ctx.mcpSessions.delete(sessionKey)) return;
-    void this.publishSnapshot(ctx);
+    await this.publishSnapshot(ctx);
   }
 
   // ---------------------------------------------------------------------------
