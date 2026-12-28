@@ -14,6 +14,7 @@ export interface Step {
   id: string;
   title: string;
   short_title?: string;
+  kind?: string;
   child_board_id?: string;
   layer?: string;
   outcome?: string;

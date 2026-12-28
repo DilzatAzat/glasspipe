@@ -650,6 +650,27 @@ export interface MacroPhase {
    - Unit tests for `width.ts` (CJK/emoji/ANSI/wrap/truncate), `input.ts` (arrows/Esc/Ctrl-C/UTF-8 Chinese IME), `state.ts` & `render.ts` (narrow `56x24` & wide `128x36` width-bound invariants, all 3 tabs, overlays, demo read-only, 0 banned words).
    - Integration tests against a real isolated Glasspipe daemon (boards, file, diff, search, createRequest, approve/reopen + revision conflict, rescan, WS live update & seq gap recovery, quit leaves daemon alive & observed repo untouched) + black-box `glasspipe tui <repo> --once` CLI run.
 
+### 8.4 V1.4.1 — 2D Spatial Box-and-Arrow Canvas, Layout A Wide Strip & SGR Mouse (`cli/src/tui/`)
+> Target primary viewport: **tmux Layout A** (bottom horizontal strip, ~70% width × ~32% height, e.g. `120–180 cols × 16–22 rows` in Ghostty/tmux), while gracefully adapting to compact (`80–119 × 14–20`) and narrow (`48–79`) panes. Shared contract types live in `cli/src/tui/canvasTypes.ts`.
+
+1. **Full-Width Spatial 2D Canvas (`canvas.ts` & `layout.ts`)**:
+   - **No permanent right-half detail split**: the 2D diagram occupies **100% of terminal width** (`rows 3 .. H-2`). Compact **1-line top bar** merges brand + live status + clickable tabs (`1 工作白盒` / `2 用户全流程` / `3 系统架构`), and **1-line bottom summary/shortcut bar** displays the selected card's 1-line summary + key hints. Detail / Trace / Source / Diff / Compose / Search / Help open as clean centered bordered modal overlays (`Esc` or clicking outside dismisses instantly).
+   - **2D CellBuffer (`canvas.ts`)**: CJK-aware 2D character/style grid guaranteeing wide glyphs never bisect box borders and every clipped viewport line has visible `displayWidth <= width`.
+   - **Architecture 2D Canvas (`buildArchScene`)**:
+     - Groups modules left-to-right into columns by architectural `layer` (with topological rank fallback), rendering each module as a crisp 3-row (or 4-row when tall enough) rounded box card (`╭───╮` / `╰───╯`; bold `┏━━━┓` in cyan/blue for selected; dashed `┌┄┄┄┐` in amber for `planned`; magenta badge `●待审`/`⚡AI` for pending review/live edits; blue `+N` pill for drillable `child_board_id`).
+     - Routes orthogonal Unicode connectors (`─ │ ╭ ╮ ╰ ╯ ├ ┤ ▶`, dashed `┄ ┆ ▶` for `deploy`/`guard`) with concise verb labels on horizontal gaps; **incoming and outgoing edges of the selected card highlight brightly** while unrelated edges stay dim.
+     - Populates accurate spatial `neighbors` (`left`/`right`/`up`/`down`) on every `CanvasCard` (preferring connected targets/sources when moving `→`/`←`).
+   - **Journey 2D Branch Tree (`buildJourneyScene`)**:
+     - Renders left-to-right tree cards connected by a shared orthogonal trunk (`─┬─▶`, `├─▶`, `└─▶`) with dashed guard elbows (`╰┄┄▶`) below; semantic card markers (`✓` outcome green, `!` error red, `◇ +N` branch amber, `↺` return, `⟳` inline, `◌` silent); gracefully stacks vertically when `viewportWidth < 64`.
+   - **Work White-Box Horizontal Pipeline (`buildWorkScene`)**:
+     - Designed for Layout A's horizontal strip: top run selector pills → horizontal boxed macro phase track (`╭─① 调研 ✓─╮──▶╭─② 改造 ●─╮──▶╭─③ 验证 ·─╮`) → conclusion headline (`macro_summary`) + clickable touched module pills (clicking or pressing `Enter` jumps directly onto that module card on the 2D map; `e` toggles raw `RunSpan[]`).
+2. **SGR Mouse & Spatial Navigation (`input.ts`, `state.ts`, `render.ts`, `index.ts`)**:
+   - Interactive mode enables SGR mouse (`\x1b[?1000h\x1b[?1006h`) and ALWAYS disables it (`\x1b[?1006l\x1b[?1000l`) on every exit/signal/crash path.
+   - `input.ts` parses SGR mouse press/wheel (`\x1b[<btn;col;rowM`) into `{ kind: 'mouse', action: 'click' | 'wheelUp' | 'wheelDown', col, row }` (1-based terminal coords converted cleanly to 0-based) while still ignoring mouse release (`m`), drag/move, OSC/DCS, unknown CSI, and Alt/Meta chords!
+   - Clicking top tabs switches views; single-clicking a card selects it (updating bottom summary & active edge highlights); clicking an already-selected card (or double-click within 450ms) drills into `child_board_id` or opens Detail modal; clicking a work module jumps straight onto its 2D map card; wheel scrolls canvas or active modal; clicking outside a modal closes it.
+   - Spatial keyboard navigation: `←`/`→`/`↑`/`↓` (and `h`/`j`/`k`/`l`) move spatially across 2D cards via `neighborOf()`, auto-panning the camera via `focusScroll()` (`H`/`J`/`K`/`L` manual pan); `Enter` drills into `child_board_id` or opens Detail modal; `d`/`v`/`g`/`r`/`a`/`x`/`/`/`R`/`?`/`q` keep full V1.4 functionality with verbatim project source/diff preservation and 0 banned terms in TUI chrome.
+
+
 ---
 
 ## 9. V1.4 Step 2 — Zero-Browser IDE Sidebar Full Read-Write Loop (`extensions/vscode/` & `web/`)
