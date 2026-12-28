@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button } from './ui'
-import { ArrowUp, Check, Copy, Folder, TriangleAlert } from 'lucide-react'
+import { ArrowUp, Check, Copy, FileCode, Folder, TriangleAlert } from 'lucide-react'
 import type { FileReadResponse } from './pipeline'
 import { location, occurrences, previewKey, type Evidence, type Target } from './anchors'
 import type { BoardActions } from './useBoards'
+import { useHost } from './host'
 
 type Entry = { name: string; path: string; kind: 'directory' | 'file'; size?: number }
 type Source = FileReadResponse | { kind: 'directory'; path: string; entries: Entry[] }
@@ -44,6 +45,7 @@ interface Props {
 }
 
 export function CodePreview({ target, projectRequest, explicitLine, onLine, errorCase, onEvidence }: Props) {
+  const host = useHost()
   const [history, setHistory] = useState<string[]>([])
   const [source, setSource] = useState<Source>()
   const [error, setError] = useState('')
@@ -119,6 +121,12 @@ export function CodePreview({ target, projectRequest, explicitLine, onLine, erro
           {!history.length && target.symbol && <small> · {target.symbol}</small>}
         </code>
         {source && <CopyButton text={location(path, focus)} label={focus ? '复制位置' : '复制路径'} />}
+        {file && host.capabilities.canOpenSource && (
+          <Button onClick={() => host.openSource?.(file.path || path, focus ?? line)}>
+            <FileCode size={15} />
+            在编辑器打开
+          </Button>
+        )}
       </div>
       {error ? (
         <p className="notice danger" role="alert">

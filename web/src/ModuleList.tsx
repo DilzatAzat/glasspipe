@@ -3,6 +3,7 @@ import type { SnapshotPayload, MacroPhase } from './pipeline'
 import { linked, moduleKey, activityLabel, type WorkRun } from './runs'
 import { Button } from './ui'
 import type { Highlight } from './workContext'
+import { useHost } from './host'
 
 export function ModuleList({
   run,
@@ -18,6 +19,7 @@ export function ModuleList({
   online: boolean
 }) {
   const modules = phase ? phase.modules : run.touched_modules
+  const readonly = useHost().capabilities.readonly
   const action =
     run.status === 'running'
       ? online
@@ -58,7 +60,7 @@ export function ModuleList({
                 >
                   看位置
                 </Button>
-                {!snapshot.is_demo && (
+                {!snapshot.is_demo && !readonly && (
                   <Button
                     data-action="intervene"
                     intent="quiet"

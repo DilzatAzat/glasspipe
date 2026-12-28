@@ -9,8 +9,10 @@ import { ModuleList } from './ModuleList'
 import { presentRun, resolvePhase, sortSpans, type WorkRun, type PhaseChoice } from './runs'
 import type { SnapshotPayload } from './pipeline'
 import type { Highlight } from './workContext'
+import { useHost } from './host'
 function HarnessEmpty({ snapshot }: { snapshot: SnapshotPayload }) {
   const agents = snapshot.live_activity?.active_agents ?? []
+  const host = useHost()
   const api = window.location.origin
   const query = `?project_id=${encodeURIComponent(snapshot.project_id)}`
   const id = JSON.stringify(snapshot.project_id)
@@ -50,18 +52,28 @@ function HarnessEmpty({ snapshot }: { snapshot: SnapshotPayload }) {
         <p>在项目目录用 Claude Code 或 Codex 开始工作，这里会自动显示工作阶段和涉及的模块。</p>
         {!!agents.length && <p>已检测到 {agents.map((a) => a.agent).join(' / ')}，等待工作开始。</p>}
       </div>
-      <details className="work-details">
-        <summary>接入自己的自动化流程</summary>
-        {['HTTP', 'MCP'].map((name, i) => (
-          <div className="harness-snippet" key={name}>
-            <div className="harness-snippet-bar">
-              {name} 上报示例
-              <CopyButton label="复制示例" text={i ? mcpSnippet : httpSnippet} />
+      {host.capabilities.mode === 'ide' ? (
+        <p>
+          接入自己的自动化流程需要本机服务地址，请{' '}
+          <button className="btn" onClick={() => host.openInBrowser?.()}>
+            在浏览器打开
+          </button>{' '}
+          后复制上报示例。
+        </p>
+      ) : (
+        <details className="work-details">
+          <summary>接入自己的自动化流程</summary>
+          {['HTTP', 'MCP'].map((name, i) => (
+            <div className="harness-snippet" key={name}>
+              <div className="harness-snippet-bar">
+                {name} 上报示例
+                <CopyButton label="复制示例" text={i ? mcpSnippet : httpSnippet} />
+              </div>
+              <pre>{i ? mcpSnippet : httpSnippet}</pre>
             </div>
-            <pre>{i ? mcpSnippet : httpSnippet}</pre>
-          </div>
-        ))}
-      </details>
+          ))}
+        </details>
+      )}
     </section>
   )
 }

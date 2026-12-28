@@ -2,9 +2,12 @@ import { Boxes, PencilRuler } from 'lucide-react'
 import type { SnapshotPayload } from './pipeline'
 import { CopyButton } from './CodePreview'
 import { projectPrompt } from './projectPrompt'
+import { useHost } from './host'
 
 export function Welcome({ snapshot: s }: { snapshot: SnapshotPayload }) {
   const scan = s.cold_start
+  // Webview pages have no daemon origin; only stdio setup applies there.
+  const ide = useHost().capabilities.mode === 'ide'
   const api = window.location.origin
   const query = `?project_id=${encodeURIComponent(s.project_id)}`
   const mcp = `${api}/mcp`
@@ -19,7 +22,9 @@ export function Welcome({ snapshot: s }: { snapshot: SnapshotPayload }) {
         {s.index_state === 'loading'
           ? '正在读取项目线索，请稍候。'
           : s.index_state === 'failed'
-            ? '暂时无法读取项目线索，可在更多菜单中重试。'
+            ? ide
+              ? '暂时无法读取项目线索，可在浏览器中重新扫描。'
+              : '暂时无法读取项目线索，可在更多菜单中重试。'
             : scan &&
               `已在本地识别 ${scan.entries.length} 个代码入口与 ${scan.error_literals.length} 条报错线索。`}
         不会自动改动你的业务代码。
@@ -37,26 +42,34 @@ export function Welcome({ snapshot: s }: { snapshot: SnapshotPayload }) {
             <details>
               <summary>MCP 未连接 · 复制客户端配置</summary>
               <p>
-                推荐先运行 <code>glasspipe setup</code>，为已安装的 Codex、Claude Code、Cursor 和
-                Antigravity 一键配置 stdio MCP。手动配置时使用 <code>glasspipe mcp</code>。
+                推荐先运行 <code>glasspipe setup</code>，为已安装的 Codex、Claude Code、Cursor 和 Antigravity
+                一键配置 stdio MCP。手动配置时使用 <code>glasspipe mcp</code>。
               </p>
               <CopyButton label="复制 setup 命令" text="glasspipe setup" />
-              <p>仅支持 HTTP 时，使用共享地址 <code>{mcp}</code>，调用工具时再指定项目。</p>
-              <div className="row wrap">
-                {Object.entries({
-                  Claude: `claude mcp add --transport http glasspipe-http "${mcp}"`,
-                  Codex: `codex mcp add glasspipe-http --url "${mcp}"`,
-                  Cursor: JSON.stringify({ mcpServers: { 'glasspipe-http': { url: mcp } } }, null, 2),
-                }).map(([label, text]) => (
-                  <CopyButton key={label} label={label} text={text} />
-                ))}
-              </div>
+              {!ide && (
+                <>
+                  <p>
+                    仅支持 HTTP 时，使用共享地址 <code>{mcp}</code>，调用工具时再指定项目。
+                  </p>
+                  <div className="row wrap">
+                    {Object.entries({
+                      Claude: `claude mcp add --transport http glasspipe-http "${mcp}"`,
+                      Codex: `codex mcp add glasspipe-http --url "${mcp}"`,
+                      Cursor: JSON.stringify({ mcpServers: { 'glasspipe-http': { url: mcp } } }, null, 2),
+                    }).map(([label, text]) => (
+                      <CopyButton key={label} label={label} text={text} />
+                    ))}
+                  </div>
+                </>
+              )}
             </details>
           )}
-          <details>
-            <summary>不用 MCP？复制单次整仓建图指令</summary>
-            <CopyButton text={once} label="复制整仓指令" />
-          </details>
+          {!ide && (
+            <details>
+              <summary>不用 MCP？复制单次整仓建图指令</summary>
+              <CopyButton text={once} label="复制整仓指令" />
+            </details>
+          )}
         </section>
         <section>
           <PencilRuler size={30} />

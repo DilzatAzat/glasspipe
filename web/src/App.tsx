@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowLeft, X } from 'lucide-react'
+import { ArrowLeft, ExternalLink, X } from 'lucide-react'
 import { BoardHeader, ProjectLinks } from './BoardHeader'
 import { CodePreview, CopyButton } from './CodePreview'
 import { GlobalSearch } from './GlobalSearch'
@@ -22,6 +22,8 @@ import { projectPrompt } from './projectPrompt'
 import { parseProjectRoute, pushProjectUrl, replaceProjectUrl, subscribeProjectRoute } from './projectRoute'
 import { useBoards, useProjectList, type BoardActions } from './useBoards'
 import { WorkspaceBar, dimensions, type View } from './WorkspaceBar'
+import { defaultTransport, type IdeHostState, type Transport } from './transport'
+import { HostContext } from './host'
 import { useWorkspaceContext, type Highlight } from './workContext'
 function MissingMap({ dimension, project }: { dimension: BoardDimension; project: SnapshotPayload }) {
   const { name, icon: Icon, prompt } = dimensions[dimension]
@@ -452,13 +454,16 @@ const routeMessages: Record<string, string> = {
   INVALID_SELECTOR: '项目链接无效，请核对项目编号。',
 }
 
-function ProjectPage({ id }: { id: string | null }) {
-  const actions = useBoards(id, replaceProjectUrl)
+const ignoreDefault = () => {}
+function ProjectPage({ id, transport = defaultTransport }: { id: string | null; transport?: Transport }) {
+  const ide = !transport.capabilities.canSwitchProject
+  const actions = useBoards(id, ide ? ignoreDefault : replaceProjectUrl, transport)
   const { snapshot: s, routeError, retry } = actions
   if (!s && (routeError || actions.failed)) {
     const reason = routeError
       ? (routeMessages[routeError.code] ?? routeError.message)
       : '无法连接项目服务，请确认服务已启动。'
+    if (ide) return <HostNotice transport={transport} message={reason} retry={retry} />
     return <ProjectPicker reason={reason} retry={retry} projects={actions.projects} id={id} />
   }
   return (
@@ -478,7 +483,80 @@ function ProjectPage({ id }: { id: string | null }) {
   )
 }
 
+function HostNotice({
+  transport,
+  message,
+  retry,
+  canSelectFolder,
+}: {
+  transport: Transport
+  message: string
+  retry?: () => void
+  canSelectFolder?: boolean
+}) {
+  return (
+    <main className="popover projects host-notice">
+      <h3>Glasspipe 项目地图</h3>
+      <p role="status">{message}</p>
+      <div className="row wrap">
+        {retry && (
+          <button className="btn" onClick={retry}>
+            重试
+          </button>
+        )}
+        {canSelectFolder && (
+          <button className="btn" onClick={() => transport.selectFolder?.()}>
+            选择工作区文件夹
+          </button>
+        )}
+        {transport.capabilities.canOpenInBrowser && (
+          <button className="btn" onClick={() => transport.openInBrowser?.()}>
+            <ExternalLink size={15} />
+            在浏览器打开
+          </button>
+        )}
+      </div>
+    </main>
+  )
+}
+
+// The extension binds one folder; its state replaces the URL as the project route.
+function IdeApp({ transport }: { transport: Transport }) {
+  const [state, setState] = useState<IdeHostState>()
+  useEffect(() => transport.subscribeHostState?.(setState), [transport])
+  if (!state) return <div className="loading">正在连接编辑器…</div>
+  if (state.status !== 'ready') {
+    if (state.status === 'loading')
+      return <div className="loading">{state.message || '正在打开项目地图…'}</div>
+    return (
+      <HostNotice
+        transport={transport}
+        message={state.message}
+        canSelectFolder={state.canSelectFolder}
+        retry={state.canRetry ? () => transport.refreshHost?.() : undefined}
+      />
+    )
+  }
+  return (
+    <ProjectPage
+      key={`${state.generation}:${state.project_id}`}
+      id={state.project_id}
+      transport={transport}
+    />
+  )
+}
+
 export function App() {
+  if (!defaultTransport.capabilities.canSwitchProject)
+    return (
+      <HostContext.Provider value={defaultTransport}>
+        <IdeApp transport={defaultTransport} />
+      </HostContext.Provider>
+    )
+  return <BrowserApp />
+}
+
+function BrowserApp() {
   const search = useSyncExternalStore(subscribeProjectRoute, () => window.location.search)
   const route = parseProjectRoute(search)
   const projects = useProjectList(route.kind === 'invalid')

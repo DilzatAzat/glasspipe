@@ -8,7 +8,7 @@ import type {
   SnapshotPayload,
 } from './pipeline'
 import { pushProjectUrl } from './projectRoute'
-import { ApiError, browserTransport, type BoardMessage, type Transport } from './transport'
+import { ApiError, defaultTransport, type BoardMessage, type Transport } from './transport'
 
 export type Connection = 'connected' | 'reconnecting' | 'disconnected'
 export type ProjectTarget = { project_id: string } | { project_dir: string }
@@ -30,8 +30,10 @@ const routeCodes = ['INVALID_SELECTOR', ...projectCodes]
 
 // The registry can change without a broadcast to this project. Read it only
 // while a selector is visible and keep the snapshot list as a fallback.
-export function useProjectList(enabled: boolean, transport: Transport = browserTransport) {
+export function useProjectList(enabled: boolean, transport: Transport = defaultTransport) {
   const [projects, setProjects] = useState<ProjectSummary[]>()
+  // The IDE host is bound to one folder and cannot list or switch projects.
+  enabled &&= transport.capabilities.canSwitchProject
   useEffect(() => {
     if (!enabled) {
       setProjects(undefined)
@@ -248,7 +250,8 @@ function createSession(projectId: string | null, transport: Transport, render: (
       id = projectId,
       epoch = streamEpoch
     if (!id || !current(token, id)) throw cancelled()
-    const url = new URL(path, window.location.origin)
+    // Only path and query are sent, so the base just parses relative paths (webviews have no http origin).
+    const url = new URL(path, 'http://localhost')
     url.searchParams.set('project_id', id)
     const signal = init?.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal
     try {
@@ -268,8 +271,7 @@ function createSession(projectId: string | null, transport: Transport, render: (
         } else if (error.status === 409 && error.code === 'REQUEST_REVISION_CONFLICT') {
           error.message = '待办已更新，请查看最新状态后再操作。'
           void hydrate()
-        } else if (projectCodes.includes(error.code))
-          showRouteError(error)
+        } else if (projectCodes.includes(error.code)) showRouteError(error)
       }
       throw error
     }
@@ -367,7 +369,7 @@ function createSession(projectId: string | null, transport: Transport, render: (
 export function useBoards(
   routeProjectId: string | null,
   onResolvedDefault: (id: string) => void,
-  transport: Transport = browserTransport,
+  transport: Transport = defaultTransport,
 ) {
   const [view, render] = useState(initial)
   const [session, setSession] = useState(() => createSession(routeProjectId, transport, render))

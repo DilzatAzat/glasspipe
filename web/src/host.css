@@ -1,0 +1,17 @@
+/* IDE webview host (docs/CONTRACT.md §7.4.2). Browser pages never get data-host. */
+html[data-host='ide'] body {
+  padding: 0;
+}
+.host-notice .row {
+  gap: 8px;
+  margin-top: 12px;
+}
+.host-notice .btn,
+.host-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.host-actions small {
+  color: var(--soft);
+}
