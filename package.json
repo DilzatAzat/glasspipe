@@ -18,6 +18,7 @@
     "build:vscode": "npm run build --prefix web && npm run build --prefix extensions/vscode",
     "package:vscode": "npm run build:vscode && npm run package --prefix extensions/vscode",
     "test:vscode": "npm run test --prefix extensions/vscode",
+    "test:tui": "npm run build --prefix cli && node scripts/test-tui.mjs",
     "test:v13": "node scripts/test-v13.mjs"
   }
 }

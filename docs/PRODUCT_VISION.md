@@ -37,20 +37,21 @@
 
 ---
 
-## 4. 入口生态定调（V1.3 路线图：不做孤立客户端，寄生在 CLI / IDE / AI 客户端里）
+## 4. 入口生态定调（V1.3–V1.4 路线图：零独立浏览器窗口，全原生内嵌到干活的地方）
 
-Glasspipe 作为辅助工具，必须出现在开发者正在干活的地方，**1 套统一底座 + 5 类标准入口**（均通过开放生态自助分发，**无需找 OpenAI / Anthropic / Cursor 官方商务审批**）：
+开发者不会专门打开一个独立网页去用 Glasspipe。Glasspipe 必须以**1 套统一本机底座 + 3 类零浏览器原生内嵌入口**寄生在开发者当前所在的工作界面里（全部走开放生态自助分发，**无需厂商商务审批**；浏览器页面仅作兜底与可选查看，不再是必需入口）：
 
-- **共同底座（V1.3 先补齐）**：
-  1. 单端口常驻守护进程（`localhost:3100` 同时托管前端静态页 + REST + WS + MCP，告别 5173 开发服）；
-  2. 多标签页 URL 隔离（`/?project=<id>`），同时看多个项目互不冲突；
-  3. 按 `project_dir` 自动注册挂载，无需用户手动填路径。
-- **5 类入口（按落地优先级）**：
-  1. **全局 CLI `glasspipe`**：在任意业务仓库目录敲 `glasspipe` 即 0.5 秒后台拉起并打开该项目白盒图；`glasspipe setup` 一键写入本机全部 AI 工具的 MCP 与 `SKILL.md`。
-  2. **AI 客户端开放插件包（Codex / Claude Code / Antigravity）**：打包 `Plugin = MCP + Skill + 钩子`，通过 GitHub / `/plugins` 市场一行命令安装；后续适配 **MCP Apps（`ui://`）**，在 Claude / Cursor / VS Code 对话窗内直接嵌可交互白盒图。
-  3. **IDE 通用扩展（`.vsix` · Cursor / VS Code / Windsurf）**：侧边栏自动跟随当前打开的工作区展示白盒图，点白盒步骤直接跳转编辑器真实源码行。
-  4. **团队内网只读分享页（中后期可选）**：CI 同步画布，供 PM / QA / 新人零安装通过浏览器查看与分享。
-  5. **macOS 菜单栏轻量浮窗（可选 · 非主力）**：面向 Ghostty + tmux 终端重度用户，全局快捷键随时呼出查看红点与验收。
+- **共同底座（V1.3 已完成）**：
+  1. 单端口常驻守护进程（`127.0.0.1:3100` 同时托管静态页 + REST + WS + MCP）；
+  2. 多项目并发隔离（`/?project=<id>` 与按 `project_id` 路由，互不串台）；
+  3. 全局 CLI `glasspipe` / `glasspipe setup` / `glasspipe mcp` 与三端开放插件包（Codex / Claude Code / Antigravity）。
+- **3 类零浏览器原生内嵌入口（V1.4 主线）**：
+  1. **终端命令行 TUI（`glasspipe tui` · Ghostty / tmux 原生窗格）**：直接常驻在 tmux 侧边窗格，实时查看工作白盒阶段、用户全流程/系统架构树、源码预览、统一 `git diff` 验收与终端内标记修改要求，全程不离开终端。
+  2. **IDE / ADE 全闭环侧边栏（`.vsix` · VS Code / Cursor / Windsurf）**：在已有只读侧边栏与点击跳行基础上，通过白名单桥接补齐提要求、验收 `git diff`（确认通过 / 还要再改）、干涉模块与重新扫描，全程在 IDE 内完成闭环。
+  3. **AI 客户端原生内嵌（MCP Apps · `ui://`）**：面向支持 MCP Apps 的图形化 AI 客户端（Claude / Cursor / VS Code Chat 等），在对话窗内直接嵌入可交互 pipeline 卡片；纯终端 AI 客户端（Claude Code / Codex CLI）则天然搭配 tmux 侧边 `glasspipe tui` 窗格联动。
+- **可选扩展（中后期按需）**：
+  - 团队内网只读分享页（CI 同步画布，供 PM / QA / 新人查看）；
+  - 可选接入公司内部 OpenAI 兼容网关实现一键分析陌生仓库（不破坏零 LLM 纯 MCP 模式）。
 
 ---
 

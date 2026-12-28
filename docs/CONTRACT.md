@@ -612,6 +612,75 @@ export interface MacroPhase {
      - `@vscode/vsce` produces `extensions/vscode/glasspipe-<version>.vsix` via `vsce package --no-dependencies`.
      - `npm run test:vscode` runs automated tests covering `pathGuard`, `bridge` (whitelist, bound `project_id`, generation isolation, dispose without stopping daemon), multi-root/trust/remote selection, and `.vsix` archive verification.
 
+---
+
+## 8. V1.4 Step 1 — Embedded Terminal TUI (`glasspipe tui` · Ghostty / tmux Native Pane)
+
+> Frozen contract for `cli/src/tui/**`, `cli/src/cli.ts`, and `scripts/test-tui.mjs`. Zero new runtime npm dependencies (reuses `ws` already bundled in `cli/package.json`).
+
+### 8.1 CLI Command Surface
+- `glasspipe tui [dir] [--port N] [--view work|journey|arch] [--once] [--width N] [--height N]`
+  - Defaults `dir` to `process.cwd()`; supports `--` separator, spaces, and non-ASCII paths; validates canonical directory (`realpathSync`, exit `5` on invalid dir).
+  - Calls `ensureDaemon(port)` and `resolveProject(live, dir)` — NEVER starts a second server, NEVER writes to the observed repo, and NEVER stops the shared daemon on quit (`q` / `Ctrl-C`).
+  - Existing `glasspipe [dir]` browser behavior and `--no-open --json` remain 100% unchanged for V1.3 compatibility.
+  - `--view work|journey|arch`: overrides initial tab. When omitted, defaults to `work` if the project has at least one `HarnessRun`, otherwise `journey` (or `arch` if only architecture board exists).
+  - `--once` (single-frame snapshot mode): fetches initial snapshot, renders one static clean frame at `--width` (default `process.stdout.columns || 100`) × `--height` (default `process.stdout.rows || 30`) to `stdout`, closes cleanly, and exits `0` without enabling TTY raw mode or alternate screen.
+  - Interactive mode (without `--once`): requires TTY `stdin` & `stdout` (if non-TTY, prints clear error to `stderr` advising `--once` and exits `2`). Enters alternate screen (`\x1b[?1049h`), hides cursor (`\x1b[?25l`), enables raw mode, listens to `SIGWINCH`, and ALWAYS restores cursor, normal screen (`\x1b[?25h\x1b[?1049l`), and cooked mode in `finally` / `SIGINT` / `SIGTERM` / error paths.
+
+### 8.2 Loopback Live Client (`cli/src/tui/client.ts`)
+- Connects strictly to `http://127.0.0.1:<port>` (no `Origin` header, `Host: 127.0.0.1:<port>`) and `ws://127.0.0.1:<port>/ws?project_id=<encoded>` bound to the resolved `project_id`.
+- Enforces `(instance_id, stream_id, seq)` monotonicity: ignores `seq <= seen`, triggers full `GET /api/boards?project_id=<id>` re-hydrate on `seq` gap, handles heartbeat `ping`/`pong` (15s interval, 8s deadline) and initial snapshot timeout (10s), reconnects with bounded backoff on disconnect/daemon restart, and drops stale responses.
+- Supports full in-terminal operations scoped to bound `project_id`:
+  - Read: `GET /api/boards`, `GET /api/file`, `GET /api/diff`, `GET /api/search`
+  - Mutate (blocked cleanly on `is_demo` with notice): `POST /api/requests`, `PATCH /api/requests/:id` (with `expected_revision`), `POST /api/projects/rescan`.
+
+### 8.3 Views, Responsive Layout & Keyboard Interaction (`cli/src/tui/{width,model,state,input,render}.ts`)
+1. **Accurate East Asian / CJK Cell Width (`width.ts`)**:
+   - Computes real terminal display width (East Asian Wide/Fullwidth & emoji = 2 cells, combining marks & ANSI CSI escapes = 0 cells); provides `stripAnsi`, `displayWidth`, `truncateWidth(text, maxCols)`, and `wrapWidth(text, maxCols)`.
+   - Guarantee: every rendered row's visible width is strictly `<= cols` so borders and alignment NEVER break in Ghostty or tmux at narrow (`48–95` cols) or wide (`>=96` cols) pane sizes.
+2. **Three First-Class Tabs (`1` / `2` / `3` or `Tab`)**:
+   - **`工作白盒` (`work`)**: Active & recent runs list (auto-captured Claude Code / Codex sessions + API/MCP runs), horizontal/compact macro phase track (`① 调研 → ② 改造 → ③ 验证`) with status glyphs, conclusion headline (`macro_summary`), and **涉及模块** list (`Enter` jumps to module in map; `e` toggles collapsed raw `RunSpan[]` — collapsed by default).
+   - **`用户全流程` (`journey`)**: Tree view of `journey` root + drillable `child_board_id` subtrees with breadcrumbs, state-machine badges (`↺ 回到<目标>`, `⟳ 原地生效`, `静默忽略`), blueprint `规划中`, and live review/edit badges.
+   - **`系统架构` (`arch`)**: Modules grouped left-to-right by architectural layer with outgoing call/deploy edges and drillable `child_board_id`.
+3. **In-Terminal Detail, Code, Diff & Request Loop (Zero Browser)**:
+   - Wide pane (`width >= 96`): 2-column split (left pipeline/tree, right live Detail/Trace/Code/Diff). Narrow tmux pane (`width < 96`): single-column primary list + full-pane overlay for Detail/Code/Diff/Search/Compose (`Esc` closes overlay first, then backs up drill stack).
+   - Keys: `j/k` or `↑/↓` navigate; `Enter`/`l`/`→` expand or drill/inspect; `h`/`←` collapse or back; `d` detail & 「黑盒透视」 trace; `v` read-only source preview (`GET /api/file` with focus line marker `>`); `g` unified `git diff` viewer (`GET /api/diff`, green `+` / red `-`); `a` approve (`state: 'done'`) / `x` reopen (`state: 'open'`) on `review` requests; `r` inline request composer (supports UTF-8/Chinese IME input, scope toggle for multi-error nodes, `Enter` submit `POST /api/requests`, `Esc` cancel); `/` search overlay (`GET /api/search`); `R` rescan; `?` help; `q` / `Ctrl-C` quit.
+   - **Zero 7 banned jargon terms** (`锚点`/`处待核对`/`定位失效`/`扫描发现`/`分支续接`/`任务包`/`存为备忘`) anywhere in `cli/src/tui/` or rendered output.
+4. **Automated Verification (`scripts/test-tui.mjs`, `npm run test:tui`)**:
+   - Unit tests for `width.ts` (CJK/emoji/ANSI/wrap/truncate), `input.ts` (arrows/Esc/Ctrl-C/UTF-8 Chinese IME), `state.ts` & `render.ts` (narrow `56x24` & wide `128x36` width-bound invariants, all 3 tabs, overlays, demo read-only, 0 banned words).
+   - Integration tests against a real isolated Glasspipe daemon (boards, file, diff, search, createRequest, approve/reopen + revision conflict, rescan, WS live update & seq gap recovery, quit leaves daemon alive & observed repo untouched) + black-box `glasspipe tui <repo> --once` CLI run.
+
+---
+
+## 9. V1.4 Step 2 — Zero-Browser IDE Sidebar Full Read-Write Loop (`extensions/vscode/` & `web/`)
+
+> Extends §7.4.2 so VS Code / Cursor engineers can inspect, jump to source, submit requests (`提要求` / `干涉此模块`), review & approve/reopen `git diff`, rescan, and delete non-session runs **entirely inside the IDE sidebar** without opening an external browser window.
+
+1. **Extended Strict Webview ↔ Host Bridge Protocol (`web/src/transport.ts` & `extensions/vscode/src/bridge.ts`)**:
+   - Add whitelisted `mutate` message from webview to host:
+     `{ type: 'mutate', id: string, generation: number, op: HostMutateOp, args?: Record<string, string>, body?: Record<string, unknown> }`
+     where `HostMutateOp` is strictly one of:
+     - `'createRequest'` → `POST /api/requests?project_id=<bound>` (JSON body: `board_id`, `node_id`, `error_case_index?`, `scope_label`, `target_message?`, `instruction`)
+     - `'updateRequest'` → `PATCH /api/requests/:request_id?project_id=<bound>` (`args.request_id`, JSON body: `state?`, `instruction?`, `expected_revision?`)
+     - `'deleteRequest'` → `DELETE /api/requests/:request_id?project_id=<bound>` (`args.request_id`)
+     - `'rescan'` → `POST /api/projects/rescan?project_id=<bound>`
+     - `'deleteRun'` → `DELETE /api/runs/:run_id?project_id=<bound>` (`args.run_id`)
+   - Host `bridge.ts` strictly enforces:
+     - Only the 5 whitelisted `HostMutateOp` values above are accepted; unknown ops, arbitrary URLs, extra top-level fields, `project_id` in `args` or `body`, or oversized bodies (> 64 KB) are rejected with `400 INVALID_INPUT` and zero daemon requests.
+     - Host ALWAYS injects its bound `project_id` on loopback HTTP (`127.0.0.1:<port>`, no `Origin` header, `Content-Type: application/json` when body is sent).
+     - `generation` is verified before dispatch and before posting reply; stale replies are dropped; `retryable` is strictly `false` on mutation network errors (never auto-retry uncertain writes).
+     - Response `project_id` MUST equal bound `project_id` (else `409 PROJECT_MISMATCH`).
+   - Host `state` (`status: 'ready'`) additionally includes verified loopback `origin: "http://127.0.0.1:<port>"` so copyable MCP/HTTP snippets in `Welcome`, `HarnessView`, and `IntentComposer` display the real local loopback origin instead of `vscode-webview://`.
+2. **IDE Sidebar Full-Loop Capabilities (`web/src/`)**:
+   - `vscodeTransport` updates capabilities to `{ mode: 'ide', readonly: false, canSwitchProject: false, canOpenSource: true, canOpenInBrowser: true }`.
+   - `BoardHeader`, `NodeInspector`, `ModuleList`, `WorkSummary`, `Welcome`, `HarnessView`:
+     - Restore full interactive controls inside IDE sidebar: `提要求`, `审改动` (`确认通过` / `还要再改`), `干涉此模块` / `请 AI 修复` / `提后续要求`, `重新扫描代码线索`, `删除工作记录`, and `IntentComposer`!
+     - Keep global project switching disabled (`canSwitchProject: false`, folder selection stays controlled by the IDE workspace/command) and keep `在浏览器打开` as a quiet optional action in the top bar / more menu (no longer forcing users out to a browser for writes or review).
+     - Keep `在编辑器打开` in `CodePreview.tsx`, `demo` read-only protection, Chromium 114 (`AbortSignal.any`) compatibility, 310px narrow layout integrity, and 0 banned jargon terms!
+3. **Verification (`npm run test:vscode`)**:
+   - Extend `bridge.test.mjs`, `webTransport.test.mjs`, `hostPage.test.mjs`, and `vsix.test.mjs` to test all 5 whitelisted mutations (injecting bound `project_id`, rejecting foreign `project_id`/non-whitelisted mutations/oversized bodies, non-retryable network errors, generation isolation, copyable snippet origin without `vscode-webview://`, and full fresh `.vsix` repackaging).
+
+
 
 
 
