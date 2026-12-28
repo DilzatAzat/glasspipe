@@ -50,6 +50,19 @@ export interface BridgeOptions {
   maxPending?: number
   heartbeatMs?: number
   heartbeatTimeoutMs?: number
+  /** Time allowed for the handshake plus the first snapshot frame. */
+  initialTimeoutMs?: number
+}
+
+type SocketEntry = {
+  generation: number
+  ws: WebSocket
+  /** Ping interval; one per socket. */
+  heartbeat?: NodeJS.Timeout
+  /** Pending pong deadline; replaced on every ping. */
+  deadline?: NodeJS.Timeout
+  /** Handshake + first snapshot deadline; cleared once a snapshot for the bound project arrives. */
+  initial?: NodeJS.Timeout
 }
 
 const OPS: Record<HostReadOp, { path: (args: Record<string, string>) => string; args: readonly string[] }> = {
@@ -148,7 +161,7 @@ export class Bridge {
   private binding: BridgeBinding | undefined
   private lastState: Record<string, unknown> | undefined
   private readonly inflight = new Map<string, { generation: number; request: http.ClientRequest }>()
-  private socket: { generation: number; ws: WebSocket; timers: NodeJS.Timeout[] } | undefined
+  private socket: SocketEntry | undefined
   private disposed = false
   private readonly opts: Required<BridgeOptions>
 
@@ -163,6 +176,7 @@ export class Bridge {
       maxPending: 64,
       heartbeatMs: 15_000,
       heartbeatTimeoutMs: 8_000,
+      initialTimeoutMs: 10_000,
       ...options,
     }
   }
@@ -176,6 +190,11 @@ export class Bridge {
   /** Open HTTP requests and sockets held for this window (tests and diagnostics). */
   get openResources() {
     return { requests: this.inflight.size, socket: !!this.socket }
+  }
+  /** Live timers held for the socket (tests and diagnostics). */
+  get socketTimers() {
+    const e = this.socket
+    return { heartbeat: !!e?.heartbeat, deadline: !!e?.deadline, initial: !!e?.initial }
   }
 
   /** Binds a verified project. Releases everything held for the previous generation. */
@@ -365,7 +384,7 @@ export class Bridge {
     this.closeSocket()
     const url = `ws://${this.opts.host}:${binding.port}/ws?project_id=${encodeURIComponent(binding.project_id)}`
     const ws = new WebSocket(url, { headers: { Host: `${this.opts.host}:${binding.port}` }, perMessageDeflate: false })
-    const entry = { generation, ws, timers: [] as NodeJS.Timeout[] }
+    const entry: SocketEntry = { generation, ws }
     this.socket = entry
     const lost = () => {
       if (this.socket !== entry) return
@@ -373,15 +392,14 @@ export class Bridge {
       if (generation === this.generation && !this.disposed)
         this.host.post({ type: 'disconnected', generation, project_id: binding.project_id })
     }
-    let deadline: NodeJS.Timeout | undefined
-    const heartbeat = setInterval(() => {
+    // A socket stuck in CONNECTING, or one that only answers pings, never delivers a baseline.
+    entry.initial = setTimeout(lost, this.opts.initialTimeoutMs)
+    entry.heartbeat = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return
       ws.send(JSON.stringify({ type: 'ping' }))
-      clearTimeout(deadline)
-      deadline = setTimeout(lost, this.opts.heartbeatTimeoutMs)
-      entry.timers.push(deadline)
+      clearTimeout(entry.deadline)
+      entry.deadline = setTimeout(lost, this.opts.heartbeatTimeoutMs)
     }, this.opts.heartbeatMs)
-    entry.timers.push(heartbeat)
     ws.on('message', (data) => {
       if (this.socket !== entry || generation !== this.generation) return
       let frame: unknown
@@ -392,11 +410,16 @@ export class Bridge {
       }
       if (!isObject(frame)) return
       if (frame.type === 'pong') {
-        clearTimeout(deadline)
+        clearTimeout(entry.deadline)
+        entry.deadline = undefined
         return
       }
       if (typeof frame.type !== 'string' || !EVENT_TYPES.has(frame.type)) return
       if (frame.project_id !== binding.project_id) return
+      if (entry.initial && frame.type === 'snapshot' && isObject(frame.boards)) {
+        clearTimeout(entry.initial)
+        entry.initial = undefined
+      }
       this.host.post({ type: 'event', generation, project_id: binding.project_id, event: frame })
     })
     ws.on('close', lost)
@@ -411,7 +434,10 @@ export class Bridge {
     const entry = this.socket
     if (!entry) return
     this.socket = undefined
-    for (const t of entry.timers) clearTimeout(t)
+    clearInterval(entry.heartbeat)
+    clearTimeout(entry.deadline)
+    clearTimeout(entry.initial)
+    entry.heartbeat = entry.deadline = entry.initial = undefined
     entry.ws.removeAllListeners('message')
     entry.ws.removeAllListeners('close')
     entry.ws.on('error', () => {})

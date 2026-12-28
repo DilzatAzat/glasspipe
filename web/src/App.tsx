@@ -455,7 +455,13 @@ const routeMessages: Record<string, string> = {
 }
 
 const ignoreDefault = () => {}
-function ProjectPage({ id, transport = defaultTransport }: { id: string | null; transport?: Transport }) {
+export function ProjectPage({
+  id,
+  transport = defaultTransport,
+}: {
+  id: string | null
+  transport?: Transport
+}) {
   const ide = !transport.capabilities.canSwitchProject
   const actions = useBoards(id, ide ? ignoreDefault : replaceProjectUrl, transport)
   const { snapshot: s, routeError, retry } = actions
@@ -463,7 +469,8 @@ function ProjectPage({ id, transport = defaultTransport }: { id: string | null; 
     const reason = routeError
       ? (routeMessages[routeError.code] ?? routeError.message)
       : '无法连接项目服务，请确认服务已启动。'
-    if (ide) return <HostNotice transport={transport} message={reason} retry={retry} />
+    // The host is still bound to this project, so the browser can open it.
+    if (ide) return <HostNotice transport={transport} message={reason} retry={retry} bound />
     return <ProjectPicker reason={reason} retry={retry} projects={actions.projects} id={id} />
   }
   return (
@@ -483,16 +490,19 @@ function ProjectPage({ id, transport = defaultTransport }: { id: string | null; 
   )
 }
 
-function HostNotice({
+export function HostNotice({
   transport,
   message,
   retry,
   canSelectFolder,
+  bound = false,
 }: {
   transport: Transport
   message: string
   retry?: () => void
   canSelectFolder?: boolean
+  /** True only when the host holds a verified project URL to open. */
+  bound?: boolean
 }) {
   return (
     <main className="popover projects host-notice">
@@ -509,7 +519,7 @@ function HostNotice({
             选择工作区文件夹
           </button>
         )}
-        {transport.capabilities.canOpenInBrowser && (
+        {bound && transport.capabilities.canOpenInBrowser && (
           <button className="btn" onClick={() => transport.openInBrowser?.()}>
             <ExternalLink size={15} />
             在浏览器打开
@@ -520,23 +530,31 @@ function HostNotice({
   )
 }
 
+/** Page for every host state except ready. No project is bound, so nothing can open in the browser. */
+export function HostStatePage({
+  state,
+  transport,
+}: {
+  state: Exclude<IdeHostState, { status: 'ready' }>
+  transport: Transport
+}) {
+  if (state.status === 'loading') return <div className="loading">{state.message || '正在打开项目地图…'}</div>
+  return (
+    <HostNotice
+      transport={transport}
+      message={state.message}
+      canSelectFolder={state.canSelectFolder}
+      retry={state.canRetry ? () => transport.refreshHost?.() : undefined}
+    />
+  )
+}
+
 // The extension binds one folder; its state replaces the URL as the project route.
 function IdeApp({ transport }: { transport: Transport }) {
   const [state, setState] = useState<IdeHostState>()
   useEffect(() => transport.subscribeHostState?.(setState), [transport])
   if (!state) return <div className="loading">正在连接编辑器…</div>
-  if (state.status !== 'ready') {
-    if (state.status === 'loading')
-      return <div className="loading">{state.message || '正在打开项目地图…'}</div>
-    return (
-      <HostNotice
-        transport={transport}
-        message={state.message}
-        canSelectFolder={state.canSelectFolder}
-        retry={state.canRetry ? () => transport.refreshHost?.() : undefined}
-      />
-    )
-  }
+  if (state.status !== 'ready') return <HostStatePage state={state} transport={transport} />
   return (
     <ProjectPage
       key={`${state.generation}:${state.project_id}`}

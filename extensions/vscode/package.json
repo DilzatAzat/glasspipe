@@ -113,7 +113,8 @@
     "build": "npm run typecheck && node esbuild.mjs",
     "vscode:prepublish": "npm run build",
     "package": "vsce package --no-dependencies",
-    "test": "npm run package && node esbuild.mjs --test && node --test test/*.test.mjs"
+    "pretest": "npm run build --prefix ../../web && npm run package",
+    "test": "node esbuild.mjs --test && node --test test/*.test.mjs"
   },
   "dependencies": {
     "ws": "^8.23.4"
@@ -124,6 +125,7 @@
     "@types/ws": "^8.18.2",
     "@vscode/vsce": "^3.6.0",
     "esbuild": "^0.25.0",
+    "playwright-core": "^1.57.0",
     "typescript": "^5.9.3"
   }
 }

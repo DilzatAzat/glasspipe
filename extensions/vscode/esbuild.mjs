@@ -18,13 +18,40 @@ if (test) {
     outExtension: { '.js': '.cjs' },
     sourcemap: 'inline',
   })
-  // The webview side of the bridge, built outside Vite.
+  // Controller with `vscode` left external; tests supply a stub for it.
   await build({
     ...common,
-    platform: 'neutral',
-    entryPoints: [join(here, '../../web/src/transport.ts')],
-    outfile: join(here, 'test-dist/webTransport.cjs'),
-    define: { 'import.meta.env': '{}' },
+    entryPoints: [join(here, 'src/Sidebar.ts')],
+    outfile: join(here, 'test-dist/Sidebar.cjs'),
+    external: ['vscode'],
+    sourcemap: 'inline',
+  })
+  // The webview side of the bridge and the board session, built outside Vite.
+  const web = (name, out) =>
+    build({
+      ...common,
+      entryPoints: [join(here, `../../web/src/${name}.ts`)],
+      outfile: join(here, `test-dist/${out}.cjs`),
+      define: { 'import.meta.env': '{}', 'process.env.NODE_ENV': '"production"' },
+    })
+  await web('transport', 'webTransport')
+  await web('useBoards', 'webSession')
+  await web('abort', 'webAbort')
+  // App shell plus the static renderer in one bundle so both share a single React copy.
+  await build({
+    ...common,
+    stdin: {
+      contents:
+        "export { HostNotice, HostStatePage } from './src/App'\n" +
+        "export { renderToStaticMarkup } from 'react-dom/server'\n" +
+        "export { createElement } from 'react'",
+      resolveDir: join(here, '../../web'),
+      loader: 'tsx',
+    },
+    outfile: join(here, 'test-dist/webApp.cjs'),
+    jsx: 'automatic',
+    loader: { '.css': 'empty', '.svg': 'empty' },
+    define: { 'import.meta.env': '{}', 'process.env.NODE_ENV': '"production"' },
   })
 } else {
   rmSync(join(here, 'dist'), { recursive: true, force: true })

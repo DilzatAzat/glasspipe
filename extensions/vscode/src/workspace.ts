@@ -17,12 +17,10 @@ export interface WorkspaceSnapshot<F extends FolderLike = FolderLike> {
   pinned?: string
   /** Folder that owns the active text editor (uri string). */
   active?: string
-  /** Folder the view is currently bound to (uri string). */
-  current?: string
 }
 
 export type Selection<F extends FolderLike = FolderLike> =
-  | { kind: 'ready'; folder: F; reason: 'single' | 'pinned' | 'active' | 'current' }
+  | { kind: 'ready'; folder: F; reason: 'single' | 'pinned' | 'active' }
   | { kind: 'empty' | 'untrusted' | 'unsupported' | 'ambiguous'; message: string; canSelectFolder?: boolean }
 
 export const messages = {
@@ -43,7 +41,7 @@ export function chooseFolder<F extends FolderLike>(ws: WorkspaceSnapshot<F>): Se
   if (!ws.trusted) return { kind: 'untrusted', message: messages.untrusted }
   const multi = ws.folders.length > 1
   const pick = (uri: string | undefined) => (uri ? ws.folders.find((f) => key(f) === uri) : undefined)
-  const ready = (folder: F, reason: 'single' | 'pinned' | 'active' | 'current'): Selection<F> =>
+  const ready = (folder: F, reason: 'single' | 'pinned' | 'active'): Selection<F> =>
     isLocal(folder)
       ? { kind: 'ready', folder, reason }
       : { kind: 'unsupported', message: messages.virtual, canSelectFolder: multi }
@@ -52,11 +50,9 @@ export function chooseFolder<F extends FolderLike>(ws: WorkspaceSnapshot<F>): Se
   if (!ws.folders.some(isLocal)) return { kind: 'unsupported', message: messages.virtual }
   const pinned = pick(ws.pinned)
   if (pinned) return ready(pinned, 'pinned')
+  // §7.4.2: pinned → active editor's local folder → ambiguous. No other fallback.
   const active = pick(ws.active)
   if (active && isLocal(active)) return ready(active, 'active')
-  // Focus moved to a panel or an untitled file: keep the folder the user was looking at.
-  const current = pick(ws.current)
-  if (current && isLocal(current)) return ready(current, 'current')
   return { kind: 'ambiguous', message: messages.ambiguous, canSelectFolder: true }
 }
 

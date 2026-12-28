@@ -10,6 +10,14 @@ export const VIEW_ID = 'glasspipe.map'
 const LOOPBACK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/\?project=[^#\s]+$/
 
 type Bound = { key: string; folder: vscode.WorkspaceFolder; project: ProjectBinding; folderReal: string }
+type Pending = { key: string; promise: Promise<Bound>; abort: AbortController }
+
+export interface ControllerDeps {
+  /** Replaced in tests; defaults to running the verified local CLI. */
+  openProject?: typeof openProject
+}
+
+const isAbort = (error: unknown) => error instanceof Error && error.name === 'AbortError'
 
 /**
  * One controller per window. It owns the folder choice and the verified CLI binding;
@@ -19,17 +27,22 @@ export class MapController implements vscode.Disposable {
   private view: vscode.WebviewView | undefined
   private bridge: Bridge | undefined
   private pinned: string | undefined
+  /** Last verified binding. Reused only when it matches the folder chosen from a fresh snapshot. */
   private current: Bound | undefined
-  /** Folder whose last CLI run failed; retried only on refresh or a config change. */
-  private failed: string | undefined
+  /** In-flight CLI run, shared by the sidebar and `glasspipe.open` for the same folder. */
+  private pending: Pending | undefined
+  /** Folder the sidebar is showing or loading. */
+  private target: string | undefined
   private attempt = 0
-  private abort: AbortController | undefined
+  private readonly openProject: typeof openProject
   private readonly disposables: vscode.Disposable[] = []
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly log: vscode.LogOutputChannel,
+    deps: ControllerDeps = {},
   ) {
+    this.openProject = deps.openProject ?? openProject
     this.pinned = context.workspaceState.get<string>('glasspipe.pinnedFolder')
     this.disposables.push(
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.sync()),
@@ -38,7 +51,12 @@ export class MapController implements vscode.Disposable {
         if ((vscode.workspace.workspaceFolders?.length ?? 0) > 1) this.sync()
       }),
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (e.affectsConfiguration('glasspipe')) this.sync(true)
+        if (e.affectsConfiguration('glasspipe')) {
+          // CLI path or port changed: no earlier binding can be trusted.
+          this.cancelPending()
+          this.current = undefined
+          this.sync(true)
+        }
       }),
     )
   }
@@ -52,7 +70,6 @@ export class MapController implements vscode.Disposable {
       folders: vscode.workspace.workspaceFolders ?? [],
       pinned: this.pinned,
       active: active?.uri.toString(),
-      current: this.current?.key,
     }
   }
 
@@ -65,7 +82,7 @@ export class MapController implements vscode.Disposable {
       post: (message) => void view.webview.postMessage(message),
       openSource: (source) => this.openSource(source),
       openInBrowser: (url) => this.openUrl(url),
-      selectFolder: () => this.selectFolder(),
+      selectFolder: () => void this.selectFolder(),
       refresh: () => this.sync(true),
       warn: (message) => this.log.warn(message),
     })
@@ -76,15 +93,23 @@ export class MapController implements vscode.Disposable {
       inbound.dispose()
       if (this.view === view) this.detach()
     })
-    this.current = undefined
     this.sync(true)
   }
 
+  /** Closing the view forgets this window's binding; the shared daemon keeps running. */
   private detach() {
-    this.abort?.abort()
+    this.attempt++
+    this.cancelPending()
+    this.current = undefined
+    this.target = undefined
     this.bridge?.dispose()
     this.bridge = undefined
     this.view = undefined
+  }
+
+  private cancelPending() {
+    this.pending?.abort.abort()
+    this.pending = undefined
   }
 
   private page(webview: vscode.Webview, webRoot: vscode.Uri) {
@@ -106,49 +131,69 @@ export class MapController implements vscode.Disposable {
     if (!bridge) return
     const selection: Selection<vscode.WorkspaceFolder> = chooseFolder(this.snapshot())
     if (selection.kind !== 'ready') {
-      this.abort?.abort()
       this.attempt++
+      this.cancelPending()
       this.current = undefined
-      this.failed = undefined
+      this.target = undefined
       bridge.setStatus(selection.kind, selection.message, { canSelectFolder: selection.canSelectFolder })
       return
     }
     const key = selection.folder.uri.toString()
-    if (!force && (this.current?.key === key || this.failed === key)) return
-    void this.bind(selection.folder)
+    // Same folder already shown, loading or failed: keep it (refresh or a folder change retries).
+    if (!force && this.target === key) return
+    void this.show(selection.folder, force)
   }
 
-  private async bind(folder: vscode.WorkspaceFolder) {
+  private async show(folder: vscode.WorkspaceFolder, force: boolean) {
     const bridge = this.bridge!
     const attempt = ++this.attempt
-    this.abort?.abort()
-    const abort = new AbortController()
-    this.abort = abort
-    this.current = undefined
-    this.failed = undefined
+    this.target = folder.uri.toString()
     const multi = (vscode.workspace.workspaceFolders?.length ?? 0) > 1
     bridge.setStatus('loading', `正在打开「${folder.name}」的项目地图…`)
     try {
-      const binding = await this.resolve(folder, abort.signal)
+      const binding = await this.ensure(folder, force)
       if (attempt !== this.attempt || this.bridge !== bridge) return
-      this.current = binding
-      const bound: BridgeBinding = {
+      bridge.bind({
         project_id: binding.project.project_id,
         project_name: binding.project.project_name,
         folder_name: folder.name,
         folder: binding.folderReal,
         port: binding.project.port,
         url: binding.project.url,
-      }
-      bridge.bind(bound)
+      } satisfies BridgeBinding)
     } catch (error) {
-      if (attempt !== this.attempt || this.bridge !== bridge || abort.signal.aborted) return
+      if (attempt !== this.attempt || this.bridge !== bridge || isAbort(error)) return
       const message = error instanceof CliFailure ? error.message : '无法启动 glasspipe，请查看输出面板。'
       this.log.error(`打开项目失败：${error instanceof Error ? error.message : String(error)}`)
-      // Following the editor back to this folder should not re-run a failing CLI.
-      this.failed = folder.uri.toString()
       bridge.setStatus('error', message, { canRetry: true, canSelectFolder: multi })
     }
+  }
+
+  /**
+   * Verified binding for `folder`. Reuses the matching binding or in-flight run unless forced;
+   * a different folder or a forced refresh cancels the earlier run.
+   */
+  private ensure(folder: vscode.WorkspaceFolder, force = false): Promise<Bound> {
+    const key = folder.uri.toString()
+    if (!force && this.current?.key === key) return Promise.resolve(this.current)
+    if (!force && this.pending?.key === key) return this.pending.promise
+    this.cancelPending()
+    const abort = new AbortController()
+    const promise: Promise<Bound> = this.resolve(folder, abort.signal).then(
+      (bound) => {
+        if (this.pending?.promise === promise) {
+          this.pending = undefined
+          this.current = bound
+        }
+        return bound
+      },
+      (error) => {
+        if (this.pending?.promise === promise) this.pending = undefined
+        throw error
+      },
+    )
+    this.pending = { key, promise, abort }
+    return promise
   }
 
   private async resolve(folder: vscode.WorkspaceFolder, signal?: AbortSignal): Promise<Bound> {
@@ -157,7 +202,7 @@ export class MapController implements vscode.Disposable {
     const cliPath = config.inspect<string>('cliPath')?.globalValue ?? ''
     const port = config.inspect<number | null>('port')?.globalValue ?? null
     const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file')
-    const project = await openProject(folder.uri.fsPath, {
+    const project = await this.openProject(folder.uri.fsPath, {
       cliPath,
       port,
       workspaceRoots: folders.map((f) => f.uri.fsPath),
@@ -166,41 +211,56 @@ export class MapController implements vscode.Disposable {
     return { key: folder.uri.toString(), folder, project, folderReal: realpathSync(folder.uri.fsPath) }
   }
 
-  async selectFolder() {
+  /**
+   * QuickPick for multi-root windows. Returns the folder now in effect, or undefined when the
+   * user cancelled or the choice still leaves no folder (e.g. following an editor outside them).
+   */
+  async selectFolder(): Promise<vscode.WorkspaceFolder | undefined> {
     const ws = this.snapshot()
-    const gate = chooseFolder({ ...ws, pinned: undefined, active: undefined, current: undefined })
+    const gate = chooseFolder({ ...ws, pinned: undefined, active: undefined })
     if (gate.kind === 'empty' || gate.kind === 'untrusted' || (gate.kind === 'unsupported' && ws.remoteName)) {
       void vscode.window.showInformationMessage(gate.message)
-      return
+      return undefined
     }
     const items = folderChoices(ws)
-    if (!items.length) return
+    if (!items.length) return undefined
     const picked = await vscode.window.showQuickPick(items, {
       title: 'Glasspipe：选择工作区文件夹',
       placeHolder: '选择要显示项目地图的文件夹',
     })
-    if (!picked) return
+    if (!picked) return undefined
     this.pinned = picked.uri
     await this.context.workspaceState.update('glasspipe.pinnedFolder', picked.uri)
-    this.sync(true)
+    this.sync()
+    const selection = chooseFolder(this.snapshot())
+    return selection.kind === 'ready' ? selection.folder : undefined
   }
 
-  /** `glasspipe.open`: opens the verified loopback URL for the current folder in the browser. */
+  /** `glasspipe.open`: opens the verified loopback URL for the folder chosen right now. */
   async openInBrowser() {
-    if (this.current) return this.openUrl(this.current.project.url)
-    const selection = chooseFolder(this.snapshot())
-    if (selection.kind === 'ambiguous') return this.selectFolder()
+    let selection = chooseFolder(this.snapshot())
+    if (selection.kind === 'ambiguous') {
+      // Ask once; cancelling or a still-unclear choice ends the command.
+      if (!(await this.selectFolder())) return
+      selection = chooseFolder(this.snapshot())
+      if (selection.kind === 'ambiguous') return
+    }
     if (selection.kind !== 'ready') {
       void vscode.window.showWarningMessage(selection.message)
       return
     }
+    const folder = selection.folder
+    // Point the sidebar at the same folder first so both share one CLI run instead of cancelling each other.
+    this.sync()
     try {
       const bound = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: 'Glasspipe：正在打开项目地图…' },
-        () => this.resolve(selection.folder),
+        () => this.ensure(folder),
       )
+      if (bound.key !== folder.uri.toString()) return
       await this.openUrl(bound.project.url)
     } catch (error) {
+      if (isAbort(error)) return
       void vscode.window.showErrorMessage(error instanceof CliFailure ? error.message : '无法启动 glasspipe。')
     }
   }

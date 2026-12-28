@@ -41,8 +41,8 @@ test('manifest matches the contract', () => {
   assert.equal(pkg.name, 'glasspipe')
   assert.equal(pkg.displayName, 'Glasspipe')
   assert.equal(pkg.publisher, 'glasspipe')
+  // The CLI is the only version source (§7.4.2).
   assert.equal(pkg.version, cliPkg.version)
-  assert.equal(pkg.version, '1.3.0')
   assert.equal(pkg.engines.vscode, '^1.85.0')
   assert.equal(pkg.main, './dist/extension.cjs')
   assert.equal(pkg.capabilities.untrustedWorkspaces.supported, false)
@@ -70,7 +70,7 @@ test('bundle keeps only vscode external and includes ws', () => {
 })
 
 test('vsix contains the extension, icon and web app, and nothing else', () => {
-  const zip = readZip(join(here, `glasspipe-${pkg.version}.vsix`))
+  const zip = readZip(join(here, `glasspipe-${cliPkg.version}.vsix`))
   const names = [...zip.keys()]
   for (const required of ['extension/package.json', 'extension/dist/extension.cjs', 'extension/media/activitybar.svg', 'extension/media/web/index.html', 'extension.vsixmanifest'])
     assert.ok(names.includes(required), required)
@@ -83,13 +83,31 @@ test('vsix contains the extension, icon and web app, and nothing else', () => {
     assert.ok(/^(extension\/(package\.json|readme\.md|LICENSE\.txt|dist\/extension\.cjs|media\/.+)|extension\.vsixmanifest|\[Content_Types\]\.xml)$/.test(name), `unexpected ${name}`)
   }
   const shipped = JSON.parse(zip.get('extension/package.json')().toString('utf8'))
-  assert.equal(shipped.version, '1.3.0')
+  assert.equal(shipped.version, cliPkg.version)
   assert.equal(shipped.main, './dist/extension.cjs')
   for (const [name, read] of zip) {
     if (!/\.(js|cjs|html|css|json|md|svg|txt|xml|vsixmanifest)$/.test(name)) continue
     const text = read().toString('utf8')
     for (const word of BANNED) assert.ok(!text.includes(word), `${word} in ${name}`)
   }
+})
+
+test('vsix web assets are byte-identical to the current web/dist build', () => {
+  const zip = readZip(join(here, `glasspipe-${cliPkg.version}.vsix`))
+  const dist = join(root, 'web/dist')
+  const walk = (dir, prefix = '') =>
+    readdirSync(dir).flatMap((n) => {
+      const p = join(dir, n)
+      return statSync(p).isDirectory() ? walk(p, `${prefix}${n}/`) : [`${prefix}${n}`]
+    })
+  const expected = walk(dist).filter((f) => !/\.map$/i.test(f) && !f.split('/').some((p) => p.startsWith('.')))
+  const shipped = [...zip.keys()].filter((n) => n.startsWith('extension/media/web/')).map((n) => n.slice('extension/media/web/'.length))
+  assert.deepEqual(shipped.sort(), [...expected].sort())
+  for (const rel of expected)
+    assert.ok(zip.get(`extension/media/web/${rel}`)().equals(readFileSync(join(dist, rel))), `stale ${rel} in vsix`)
+  // Bundled index.html must reference the hashed assets that web/dist just produced.
+  const index = readFileSync(join(dist, 'index.html'), 'utf8')
+  for (const [, ref] of index.matchAll(/(?:src|href)="\/(assets\/[^"]+)"/g)) assert.ok(expected.includes(ref), ref)
 })
 
 test('banned terms are absent from web/src, web/dist and media/web', () => {

@@ -15,3 +15,28 @@ html[data-host='ide'] body {
 .host-actions small {
   color: var(--soft);
 }
+/* The IDE header shows the bound project as plain text; let it shrink before the buttons do. */
+html[data-host='ide'] header .left {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+html[data-host='ide'] header .project {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+html[data-host='ide'] header .project strong {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+html[data-host='ide'] header .right,
+html[data-host='ide'] header .search {
+  flex: none;
+}

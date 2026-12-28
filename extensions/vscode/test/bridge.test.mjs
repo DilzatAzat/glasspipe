@@ -314,3 +314,80 @@ test('network failure is reported as a retryable error', async () => {
   const r = await reply('down')
   assert.deepEqual([r.ok, r.status, r.error.code, r.error.retryable], [false, 0, 'NETWORK_ERROR', true])
 })
+
+test('P1-6: a handshake that never completes times out and reports disconnected', async (t) => {
+  // Accepts TCP but never answers the HTTP upgrade.
+  const net = await import('node:net')
+  const sockets = []
+  const server = net.createServer((s) => sockets.push(s))
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+  const port = server.address().port
+  const mock = mockHost()
+  const bridge = new Bridge(mock.host, { initialTimeoutMs: 120, heartbeatMs: 30 })
+  bridge.bind({ project_id: 'p', project_name: 'p', folder_name: 'f', folder: tempDir(), port, url: `http://127.0.0.1:${port}/?project=p` })
+  const g = bridge.currentGeneration
+  bridge.handle({ type: 'subscribe', generation: g })
+  await waitFor(() => sockets.length === 1, { label: 'tcp connect' })
+  assert.deepEqual(bridge.socketTimers, { heartbeat: true, deadline: false, initial: true })
+  const lost = await waitFor(() => mock.posts.find((m) => m.type === 'disconnected'), { label: 'timeout', timeout: 2000 })
+  assert.deepEqual(lost, { type: 'disconnected', generation: g, project_id: 'p' })
+  assert.deepEqual(bridge.openResources, { requests: 0, socket: false })
+  assert.deepEqual(bridge.socketTimers, { heartbeat: false, deadline: false, initial: false })
+  bridge.dispose()
+})
+
+test('P1-6: a socket that only answers pings and never sends a snapshot times out', async (t) => {
+  const { WebSocketServer } = (await import('node:module')).createRequire(import.meta.url)('ws')
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await new Promise((r) => wss.once('listening', r))
+  const received = []
+  let closed = false
+  wss.on('connection', (ws) => {
+    ws.on('message', (d) => {
+      const m = JSON.parse(String(d))
+      received.push(m.type)
+      if (m.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }))
+    })
+    ws.on('close', () => (closed = true))
+    // Frames for another project or without boards do not count as a baseline.
+    ws.send(JSON.stringify({ type: 'snapshot', project_id: 'other', boards: {} }))
+    ws.send(JSON.stringify({ type: 'snapshot', project_id: 'p' }))
+  })
+  t.after(() => wss.close())
+  const port = wss.address().port
+  const mock = mockHost()
+  const bridge = new Bridge(mock.host, { initialTimeoutMs: 250, heartbeatMs: 30, heartbeatTimeoutMs: 1000 })
+  bridge.bind({ project_id: 'p', project_name: 'p', folder_name: 'f', folder: tempDir(), port, url: `http://127.0.0.1:${port}/?project=p` })
+  const g = bridge.currentGeneration
+  bridge.handle({ type: 'subscribe', generation: g })
+  await waitFor(() => received.filter((x) => x === 'ping').length >= 3, { label: 'pings answered' })
+  const lost = await waitFor(() => mock.posts.find((m) => m.type === 'disconnected'), { label: 'initial timeout', timeout: 2000 })
+  assert.equal(lost.generation, g)
+  await waitFor(() => closed, { label: 'socket closed' })
+  bridge.dispose()
+})
+
+test('P1-6 / P2-3: first snapshot clears the initial timer; heartbeat keeps one deadline at a time', async (t) => {
+  const daemon = await startDaemon()
+  t.after(() => daemon.close())
+  const { bridge, bind, mock } = setup(daemon, { initialTimeoutMs: 150, heartbeatMs: 20, heartbeatTimeoutMs: 400 })
+  bind()
+  bridge.handle({ type: 'subscribe', generation: bridge.currentGeneration })
+  const socket = await waitFor(() => daemon.sockets[0])
+  await waitFor(() => mock.posts.find((m) => m.type === 'event'), { label: 'snapshot' })
+  assert.equal(bridge.socketTimers.initial, false)
+  // Well past the initial timeout with many ping/pong rounds: still connected, no timer build-up.
+  await waitFor(() => socket.received.filter((m) => m.type === 'ping').length >= 15, { label: 'pings' })
+  await sleep(200)
+  assert.equal(mock.posts.filter((m) => m.type === 'disconnected').length, 0)
+  const timers = bridge.socketTimers
+  assert.equal(timers.heartbeat, true)
+  assert.equal(timers.initial, false)
+  assert.equal(Object.keys(timers).length, 3, 'fixed timer fields only')
+  bridge.handle({ type: 'unsubscribe', generation: bridge.currentGeneration })
+  assert.deepEqual(bridge.socketTimers, { heartbeat: false, deadline: false, initial: false })
+})

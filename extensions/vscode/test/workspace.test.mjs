@@ -44,20 +44,36 @@ test('single local folder is followed automatically', () => {
   assert.equal(s.reason, 'single')
 })
 
-test('multi-root: pinned > active editor > current > ambiguous', () => {
+test('multi-root: pinned > active editor > ambiguous (no other fallback)', () => {
   assert.deepEqual(chooseFolder(ws({})), { kind: 'ambiguous', message: messages.ambiguous, canSelectFolder: true })
   const active = chooseFolder(ws({ active: 'file:///work/b' }))
   assert.deepEqual([active.kind, active.folder, active.reason], ['ready', b, 'active'])
   const pinned = chooseFolder(ws({ pinned: 'file:///work/a', active: 'file:///work/b' }))
   assert.deepEqual([pinned.folder, pinned.reason], [a, 'pinned'])
-  const current = chooseFolder(ws({ current: 'file:///work/b' }))
-  assert.deepEqual([current.folder, current.reason], [b, 'current'])
   // A stale pin (folder removed from the workspace) falls back to following the editor.
   const stale = chooseFolder(ws({ pinned: 'file:///work/gone', active: 'file:///work/a' }))
   assert.deepEqual([stale.folder, stale.reason], [a, 'active'])
-  // An editor in a virtual folder does not move the view off a local one.
-  const virt = chooseFolder({ trusted: true, folders: [a, v], active: v.uri.toString(), current: a.uri.toString() })
-  assert.deepEqual([virt.folder, virt.reason], [a, 'current'])
+  // The previously shown folder is never kept: the snapshot has no such input.
+  assert.equal(chooseFolder({ ...ws({}), current: 'file:///work/a' }).kind, 'ambiguous')
+})
+
+test('multi-root: unpin → follow editor, untitled/outside editor → ambiguous, back to B → ready(B)', () => {
+  const steps = [
+    [{ pinned: 'file:///work/a', active: 'file:///work/b' }, 'ready:a'],
+    // Unpin while editing B: follow the editor at once.
+    [{ active: 'file:///work/b' }, 'ready:b'],
+    // Untitled document or a file outside every folder: no owning folder.
+    [{ active: undefined }, 'ambiguous'],
+    [{ active: 'untitled:Untitled-1' }, 'ambiguous'],
+    [{ active: 'file:///elsewhere/x.ts' }, 'ambiguous'],
+    // Back to a file in B.
+    [{ active: 'file:///work/b' }, 'ready:b'],
+  ]
+  for (const [over, expected] of steps) {
+    const s = chooseFolder(ws(over))
+    assert.equal(s.kind === 'ready' ? `ready:${s.folder.name}` : s.kind, expected, JSON.stringify(over))
+  }
+  // An editor in a virtual folder never selects it.
   assert.equal(chooseFolder({ trusted: true, folders: [a, v], active: v.uri.toString() }).kind, 'ambiguous')
 })
 
