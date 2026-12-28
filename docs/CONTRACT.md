@@ -504,6 +504,114 @@ export interface MacroPhase {
      - Acquires per-user setup lock, checks pre-write file hash/mtime to detect concurrent drift (re-computes at most twice), writes atomically (`0600`/original mode), records receipt in `<stateRoot>/setup/<tx>/receipt.json` (`0600`), and supports `--undo <receipt>` reverting ONLY entries whose current content still matches what setup wrote.
    - Exit codes: `0` ok/noop, `2` usage/args, `3` stopped (`status`), `4` instance/port conflict, `5` invalid directory, `6` setup conflict/partial, `7` startup timeout or protocol incompatibility.
 
+### 7.4 Open AI Client Plugins & IDE Universal Extension (`.vsix`) (`入口生态第二阶段`)
+
+> Frozen single source of truth shared between `scripts/build-plugins.mjs`, `.agents/plugins/`, `.claude-plugin/`, `plugins/`, `web/`, and `extensions/vscode/`.
+
+#### 7.4.1 AI Client Open Plugin Packages (`Codex` / `Claude Code` / `Antigravity`)
+1. **Single Source of Truth & Build Script (`scripts/build-plugins.mjs`)**:
+   - `skills/glasspipe/SKILL.md` is the ONLY editable workflow skill source.
+   - `cli/package.json` `version` (currently `1.3.0`) is the ONLY version source across all plugin manifests and marketplace entries.
+   - `web/public/pipeline.svg` is the icon source for plugin assets (`plugins/antigravity/glasspipe/assets/logo.svg`).
+   - `scripts/build-plugins.mjs` deterministically builds/updates all committed plugin trees and marketplace catalogs (2-space indented JSON with trailing newline). All referenced plugin files MUST exist as real committed files (zero symlinks pointing outside a plugin root, zero gitignored dist-only plugin trees).
+   - `node scripts/build-plugins.mjs --check` verifies byte-for-byte parity between generated output and committed files, exact `skills/glasspipe/SKILL.md` SHA-256 parity, exact `cli/package.json` version parity, zero symlinks, and zero stray untracked files inside `plugins/{codex,claude,antigravity}/glasspipe/`.
+   - **No hooks / no auto-download in V1.3**: plugins strictly invoke the user's installed `glasspipe mcp` over stdio; they never auto-download binaries, never install lifecycle hooks, and never write files into observed repositories.
+
+2. **Exact Plugin & Marketplace Output Contract**:
+   - **Codex (`.agents/plugins/marketplace.json` + `plugins/codex/glasspipe/`)**:
+     - `.agents/plugins/marketplace.json`:
+       ```json
+       {
+         "name": "glasspipe-tools",
+         "plugins": [
+           {
+             "name": "glasspipe",
+             "source": { "source": "local", "path": "./plugins/codex/glasspipe" },
+             "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+             "category": "Productivity"
+           }
+         ]
+       }
+       ```
+     - `plugins/codex/glasspipe/plugin.json`: `$schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"`, `name: "glasspipe"`, `version` (from `cli/package.json`), `description`.
+     - `plugins/codex/glasspipe/mcp.json`: `$schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"`, `mcpServers.glasspipe: { type: "stdio", command: "glasspipe", args: ["mcp"] }`.
+     - `plugins/codex/glasspipe/skills/glasspipe/SKILL.md`: exact copy of `skills/glasspipe/SKILL.md`.
+   - **Claude Code (`.claude-plugin/marketplace.json` + `plugins/claude/glasspipe/`)**:
+     - `.claude-plugin/marketplace.json`: `name: "glasspipe-tools"`, `owner: { name: "Glasspipe" }`, `metadata: { description }`, `plugins: [{ name: "glasspipe", source: "./plugins/claude/glasspipe", description, version, author: { name: "Glasspipe" }, repository: "https://github.com/DilzatAzat/glasspipe", license: "MIT" }]`.
+     - `plugins/claude/glasspipe/.claude-plugin/plugin.json`: `name: "glasspipe"`, `version`, `description`, `author: { name: "Glasspipe" }`, `repository: "https://github.com/DilzatAzat/glasspipe"`, `license: "MIT"`.
+     - `plugins/claude/glasspipe/.mcp.json` (at plugin root — auto-discovered, NEVER inside `.claude-plugin/` and NEVER duplicated in `plugin.json`): `{ "mcpServers": { "glasspipe": { "command": "glasspipe", "args": ["mcp"] } } }`.
+     - `plugins/claude/glasspipe/skills/glasspipe/SKILL.md`: exact copy of `skills/glasspipe/SKILL.md`.
+     - `plugins/claude/glasspipe/README.md`: concise (>=40 words) English/bilingual install & usage overview referencing `glasspipe` CLI and `glasspipe setup` (satisfies Claude plugin directory README check).
+   - **Antigravity (`plugins/antigravity/glasspipe/`)**:
+     - `plugins/antigravity/glasspipe/plugin.json`: `name: "glasspipe"`, `displayName: "Glasspipe"`, `version`, `description`, `author: { name: "Glasspipe" }`, `repository: "https://github.com/DilzatAzat/glasspipe"`, `logo: "assets/logo.svg"`.
+     - `plugins/antigravity/glasspipe/mcp_config.json`: `{ "mcpServers": { "glasspipe": { "command": "glasspipe", "args": ["mcp"] } } }`.
+     - `plugins/antigravity/glasspipe/assets/logo.svg`: exact copy of `web/public/pipeline.svg`.
+     - `plugins/antigravity/glasspipe/skills/glasspipe/SKILL.md`: exact copy of `skills/glasspipe/SKILL.md`.
+
+3. **Official Validator & Automated Acceptance (`scripts/test-plugins.mjs`, `npm run test:plugins`)**:
+   - Runs `node scripts/build-plugins.mjs --check`, schema/structure/symlink/SHA-256 assertions for all 3 targets.
+   - Runs official local CLIs against disposable temp homes (never mutating user `~/.codex`, `~/.claude`, or `~/.gemini`):
+     - `claude plugin validate --strict <repo>` and `claude plugin validate --strict <repo>/plugins/claude/glasspipe`.
+     - `CODEX_HOME=<tmp> codex plugin marketplace add <repo> --json` → `codex plugin list --available --json` → `codex plugin add glasspipe@glasspipe-tools --json` (asserts cached plugin files match).
+     - `PATH=<tmp-with-glasspipe-bin>:$PATH agy plugin validate --strict <repo>/plugins/antigravity/glasspipe`.
+
+#### 7.4.2 IDE Universal Extension (`.vsix` · VS Code / Cursor) & Web Host Bridge
+1. **Web Host Bridge (`web/src/transport.ts` & Read-Only Sidebar Mode)**:
+   - `Transport` exposes `readonly capabilities: HostCapabilities`:
+     ```ts
+     export interface HostCapabilities {
+       readonly mode: 'browser' | 'ide'
+       readonly readonly: boolean
+       readonly canSwitchProject: boolean
+       readonly canOpenSource: boolean
+       readonly canOpenInBrowser: boolean
+     }
+     ```
+     and optional methods `openSource?(path: string, line?: number): void`, `openInBrowser?(): void`, `selectFolder?(): void`, `refreshHost?(): void`, `subscribeHostState?(cb: (state: IdeHostState) => void): () => void`.
+   - `browserTransport` sets `{ mode: 'browser', readonly: false, canSwitchProject: true, canOpenSource: false, canOpenInBrowser: false }`, preserving 100% of existing browser behavior.
+   - `defaultTransport`: when `window.__GLASSPIPE_HOST__?.mode === 'vscode'` and `typeof window.acquireVsCodeApi === 'function'`, activates `vscodeTransport` (`{ mode: 'ide', readonly: true, canSwitchProject: false, canOpenSource: true, canOpenInBrowser: true }`). Never uses `fetch`, `WebSocket`, `history.pushState`, or `history.replaceState` in IDE mode.
+   - **Strict Webview ↔ Extension Message Protocol**:
+     - **Webview → Host (strictly whitelisted)**:
+       - `{ type: 'ready' }`
+       - `{ type: 'read', id: string, generation: number, op: HostReadOp, args?: Record<string, string | number> }` where `HostReadOp` is strictly `'boards' | 'file' | 'diff' | 'search' | 'activity' | 'requests' | 'runs' | 'run'` (read-only GET proxy only; no `project_id` accepted from webview — host always injects its bound `project_id`).
+       - `{ type: 'subscribe', generation: number }` / `{ type: 'unsubscribe', generation: number }`
+       - `{ type: 'openSource', path: string, line?: number }`
+       - `{ type: 'openInBrowser' }` (no URL parameter allowed; host opens its own verified loopback URL)
+       - `{ type: 'selectFolder' }` / `{ type: 'refresh' }`
+     - **Host → Webview**:
+       - `{ type: 'state', generation: number, status: 'ready', project_id: string, project_name: string, folder_name: string }`
+       - `{ type: 'state', generation: number, status: 'loading' | 'empty' | 'ambiguous' | 'untrusted' | 'unsupported' | 'error', message: string, canSelectFolder?: boolean, canRetry?: boolean }`
+       - `{ type: 'reply', id: string, generation: number, project_id?: string, ok: true, data: unknown }` | `{ type: 'reply', id: string, generation: number, project_id?: string, ok: false, status: number, error: ApiErrorBody }`
+       - `{ type: 'event', generation: number, project_id: string, event: BoardMessage }`
+       - `{ type: 'disconnected', generation: number, project_id: string }`
+   - **IDE Sidebar UI Rules (`web/src/`)**:
+     - Hide global project switcher (`BoardHeader`) and unavailable write/mutation controls (`提要求`, review confirmation `确认通过`/`还要再改`, `干涉此模块`/`请 AI 修复`/`提后续要求`, `重新扫描代码线索`, `删除工作记录`).
+     - Expose **`在浏览器打开`** action in `BoardHeader` and `NodeInspector` footer (`"在浏览器中提要求或验收改动"`) calling `transport.openInBrowser?.()`.
+     - Expose **`在编辑器打开`** button in `CodePreview.tsx` (passing `path` and resolved 1-based `focus ?? line`) calling `transport.openSource?.(path, focus ?? line)`.
+     - Preserve ZERO occurrences of the 7 banned internal jargon terms across `web/src`, `web/dist`, `cli/dist/web`, and `extensions/vscode/media/web`.
+
+2. **Extension Manifest, Trust Boundary & Multi-Root Behavior (`extensions/vscode/`)**:
+   - `extensions/vscode/package.json`: `name: "glasspipe"`, `displayName: "Glasspipe"`, `publisher: "glasspipe"`, `version` synced with `cli/package.json` (`1.3.0`), `engines.vscode: "^1.85.0"` (VS Code & Cursor compatible), `main: "./dist/extension.cjs"`, `capabilities.untrustedWorkspaces.supported: false`, `capabilities.virtualWorkspaces.supported: false`.
+   - Commands: `glasspipe.open` (`在浏览器中打开项目地图`), `glasspipe.refresh` (`刷新项目地图`), `glasspipe.selectFolder` (`选择工作区文件夹`).
+   - Activity Bar view container `glasspipe` (`media/activitybar.svg`) + WebviewView `glasspipe.map` (`项目地图`), activation on `onView:glasspipe.map` and commands.
+   - Optional settings: `glasspipe.cliPath` (explicit absolute CLI executable override), `glasspipe.port` (optional daemon port override).
+   - **Trust & Remote Boundary (`src/workspace.ts`, `src/cli.ts`)**:
+     - Untrusted workspace (`!vscode.workspace.isTrusted`) → refuse CLI execution and display untrusted notice.
+     - Remote / virtual workspace (`vscode.env.remoteName` set or folder `uri.scheme !== 'file'`) → refuse CLI execution and display unsupported notice (never pass remote paths to local CLI or connect to wrong localhost).
+     - No open folders → show idle/empty state, never launch CLI.
+     - Single `file:` folder → auto-follow; multi-root → respect explicit pinned folder (`glasspipe.selectFolder`), else follow `activeTextEditor` folder, else show QuickPick / `ambiguous` prompt to select folder.
+     - Invokes verified absolute CLI via `execFile(cliPath, ['--json', '--no-open', ...(port ? ['--port', String(port)] : []), '--', folderFsPath], { shell: false })` — NEVER invokes workspace-local scripts or `shell: true`. Validates returned `project_id`, `project_dir === realpathSync(folderFsPath)`, and exact loopback `url === http://127.0.0.1:<port>/?project=<encoded>`.
+     - Per-window independent state; switching folder or closing view/window disposes ONLY that window's bridge subscriptions and pending requests, NEVER stops the shared `glasspipe` daemon.
+   - **Sidebar CSP & Path Guard (`src/Sidebar.ts`, `src/bridge.ts`, `src/pathGuard.ts`)**:
+     - Bundles `web/dist` into `extensions/vscode/media/web/` during `npm run build:vscode`; `localResourceRoots` restricted to `[media/web]`; nonce CSP with `connect-src 'none'` and `frame-ancestors 'none'`; rewrites `/assets/...` and `/pipeline.svg` via `webview.asWebviewUri`.
+     - `bridge.ts` enforces the exact message whitelist above, injects bound `project_id`, checks `generation`, proxies read-only GET requests over loopback HTTP and WS events over loopback `ws://127.0.0.1:<port>/ws?project_id=<bound>` (no wildcard CORS needed).
+     - `pathGuard.ts` independently validates `openSource(path, line)` before `showTextDocument`: rejects null bytes, absolute/`~`/drive paths, `..`, `.git`, `node_modules`, `.env*`, secret filenames/extensions (`.pem`, `.key`, `.p12`, `id_rsa`, `.npmrc`, `credentials.json`, etc.), verifies canonical `realpath` stays strictly inside bound folder `realpath` (no symlink escape), converts 1-based `line` to clamped 0-based `Position`.
+   - **Packaging & Testing (`npm run build:vscode`, `npm run package:vscode`, `npm run test:vscode`)**:
+     - `esbuild` bundles `src/extension.ts` → `dist/extension.cjs` (`cjs`, `node`, `external: ['vscode']`), copies `web/dist` (excluding `.map` & dotfiles) to `media/web/`.
+     - `@vscode/vsce` produces `extensions/vscode/glasspipe-<version>.vsix` via `vsce package --no-dependencies`.
+     - `npm run test:vscode` runs automated tests covering `pathGuard`, `bridge` (whitelist, bound `project_id`, generation isolation, dispose without stopping daemon), multi-root/trust/remote selection, and `.vsix` archive verification.
+
+
 
 
 

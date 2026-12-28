@@ -6,3 +6,5 @@ build/
 *.log
 .env
 .env.local
+extensions/vscode/media/web/
+extensions/vscode/*.vsix

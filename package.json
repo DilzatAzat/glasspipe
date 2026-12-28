@@ -12,6 +12,12 @@
     "start:server": "npm start --prefix server",
     "build:release": "node scripts/build-release.mjs",
     "pack:cli": "npm run build:release && npm pack --prefix cli ./cli",
+    "build:plugins": "node scripts/build-plugins.mjs",
+    "check:plugins": "node scripts/build-plugins.mjs --check",
+    "test:plugins": "node scripts/test-plugins.mjs",
+    "build:vscode": "npm run build --prefix web && npm run build --prefix extensions/vscode",
+    "package:vscode": "npm run build:vscode && npm run package --prefix extensions/vscode",
+    "test:vscode": "npm run test --prefix extensions/vscode",
     "test:v13": "node scripts/test-v13.mjs"
   }
 }
