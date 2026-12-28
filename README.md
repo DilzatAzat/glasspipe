@@ -137,12 +137,14 @@ curl -fsS -X POST "$BASE/api/runs/$RUN/finish?project_id=$PROJECT" -H 'Content-T
 
 无需专门打开独立浏览器窗口，Glasspipe 直接嵌在你正在工作的界面里（浏览器页面仍可作为可选入口）：
 
-- **终端原生 TUI（Ghostty / tmux 窗格）**：
+- **终端原生 TUI（Ghostty / tmux 方案 A 底部横条 · 2D 框线画布 + 鼠标交互）**：
   ```bash
-  glasspipe tui                        # 在当前 tmux 窗格打开实时 TUI（支持窄侧栏与宽分屏）
+  glasspipe tui                        # 全宽 2D 框线架构图 / 流程图 / 工作白盒（实时联动）
   glasspipe tui /path/to/repo --once   # 输出单帧快照后退出（适用于脚本或非 TTY）
+  # 在当前 tmux 窗口底部切出方案 A 横条（约 32% 高度）常驻实时架构图：
+  tmux split-window -f -v -l 32% -c "$PWD" "glasspipe tui"
   ```
-  键盘切换 `1 工作白盒` / `2 用户全流程` / `3 系统架构`；支持 `d` 黑盒透视、`v` 源码预览、`g` 统一 `git diff`、`a`/`x` 确认通过或退回、`r` 终端内提要求（支持中文与多报错选范围）、`/` 搜索与 `R` 重新扫描；退出（`q` / `Ctrl-C`）恢复终端状态且不停止共享服务。
+  采用 100% 宽度 2D 框线画布（系统架构分层卡片 + 正交箭头 + 活跃连线高亮；用户全流程左到右树状主干；工作白盒横向阶段条 + 可点击模块胶囊）。支持 SGR 鼠标点击选中、双击下钻、滚轮平移（含横向/Shift 滚轮）、点浮层外关闭（按住 Shift / Option 拖动仍可选字），以及空间 `←↑↓→` 卡片导航、居中浮层（`d` 详情 / `v` 源码 / `g` diff / `r` 提要求 / `/` 搜索）、`a`/`x` 审批与 `R` 重扫；退出（`q` / `Ctrl-C`）自动恢复终端与鼠标模式且不停止共享服务。
 - **VS Code / Cursor 扩展（`.vsix` · 侧边栏全闭环）**：`extensions/vscode/`（支持 VS Code `^1.85.0` 与 Cursor；工作区自动跟随、多根选择、不可信与远程/虚拟工作区拦截、侧边栏内一站完成看图、点击源码跳行、提要求/干涉模块、审 `git diff` 确认通过或退回、重新扫描与删除非会话记录）。
   ```bash
   npm run package:vscode
@@ -172,7 +174,7 @@ npm run install:all
 ./start.sh /path/to/your/project    # 本地开发入口
 npm run build:release               # 构建单端口发行版
 npm run pack:cli                    # 生成可安装的 CLI 包
-npm run test:tui                    # 运行终端 TUI 全套测试（含 PTY）
+npm run test:tui-canvas && npm run test:tui     # 运行终端 2D 画布与 TUI 全套测试（含 PTY）
 npm run check:plugins && npm run test:plugins   # 校验三端插件包
 npm run package:vscode && npm run test:vscode   # 打包并测试 IDE .vsix 扩展
 ```
