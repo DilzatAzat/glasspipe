@@ -110,6 +110,20 @@ test('vsix web assets are byte-identical to the current web/dist build', () => {
   for (const [, ref] of index.matchAll(/(?:src|href)="\/(assets\/[^"]+)"/g)) assert.ok(expected.includes(ref), ref)
 })
 
+test('§9: the packaged sidebar bundle is the read-write build and the README no longer says read-only', () => {
+  const zip = readZip(join(here, `glasspipe-${cliPkg.version}.vsix`))
+  const js = [...zip.keys()].filter((n) => /^extension\/media\/web\/assets\/.+\.js$/.test(n))
+  assert.equal(js.length, 1)
+  const bundle = zip.get(js[0])().toString('utf8')
+  for (const op of ['createRequest', 'updateRequest', 'deleteRequest', 'rescan', 'deleteRun']) assert.ok(bundle.includes(op), op)
+  assert.ok(!bundle.includes('IDE_READ_ONLY'), 'read-only refusal removed')
+  const extension = zip.get('extension/dist/extension.cjs')().toString('utf8')
+  for (const op of ['createRequest', 'updateRequest', 'deleteRequest', 'deleteRun']) assert.ok(extension.includes(op), `host ${op}`)
+  const readme = zip.get('extension/readme.md')().toString('utf8')
+  assert.ok(!readme.includes('侧边栏只读'), 'README read-only wording removed')
+  assert.ok(readme.includes('确认通过') && readme.includes('还要再改'))
+})
+
 test('banned terms are absent from web/src, web/dist and media/web', () => {
   const walk = (dir) =>
     readdirSync(dir).flatMap((n) => {

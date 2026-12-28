@@ -27,9 +27,9 @@ test('browser transport keeps full browser capabilities', () => {
   })
 })
 
-test('IDE transport is read-only and maps API paths to whitelisted host ops', async () => {
+test('IDE transport is read-write and maps API reads to whitelisted host ops', async () => {
   const { transport, sent, deliver, ready } = harness()
-  assert.deepEqual(transport.capabilities, { mode: 'ide', readonly: true, canSwitchProject: false, canOpenSource: true, canOpenInBrowser: true })
+  assert.deepEqual(transport.capabilities, { mode: 'ide', readonly: false, canSwitchProject: false, canOpenSource: true, canOpenInBrowser: true })
   assert.deepEqual(sent[0], { type: 'ready' })
   ready(3)
   const pending = transport.request('/api/file?path=src%2Fa.ts&around_line=4&project_id=proj-a')
@@ -49,20 +49,83 @@ test('IDE transport is read-only and maps API paths to whitelisted host ops', as
     assert.equal(hostRead(p), null, p)
 })
 
-test('IDE transport refuses writes, project switching and foreign projects without messaging the host', async () => {
+test('§9: the five sidebar writes become mutate messages with the host-bound project', async () => {
+  const { transport, sent, deliver, ready } = harness()
+  ready(4, 'proj-a')
+  const body = { board_id: 'b', node_id: 'n', error_case_index: null, target_message: null, scope_label: 's', instruction: 'i' }
+  const cases = [
+    [['/api/requests?project_id=proj-a', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }], { op: 'createRequest', body }],
+    [['/api/requests/R%201?project_id=proj-a', { method: 'PATCH', body: JSON.stringify({ state: 'done', expected_revision: 2 }) }], { op: 'updateRequest', args: { request_id: 'R 1' }, body: { state: 'done', expected_revision: 2 } }],
+    [['/api/requests/R-2?project_id=proj-a', { method: 'DELETE' }], { op: 'deleteRequest', args: { request_id: 'R-2' } }],
+    [['/api/projects/rescan?project_id=proj-a', { method: 'POST' }], { op: 'rescan' }],
+    [['/api/runs/run%2F9?project_id=proj-a', { method: 'DELETE' }], { op: 'deleteRun', args: { run_id: 'run/9' } }],
+  ]
+  for (const [[path, init], expected] of cases) {
+    const pending = transport.request(path, init)
+    const msg = sent.at(-1)
+    const { id, ...rest } = msg
+    assert.deepEqual(rest, { type: 'mutate', generation: 4, ...expected }, path)
+    assert.ok(!('project_id' in (msg.args ?? {})) && !('project_id' in (msg.body ?? {})))
+    deliver({ type: 'reply', id, generation: 4, project_id: 'proj-a', ok: true, data: { project_id: 'proj-a', done: expected.op } })
+    assert.equal((await pending).done, expected.op)
+  }
+})
+
+test('IDE transport refuses non-whitelisted writes, project switching and foreign projects locally', async () => {
   const { transport, sent, ready } = harness()
   ready()
   const before = sent.length
   const refusals = [
-    transport.request('/api/requests', { method: 'POST', body: '{}' }),
-    transport.request('/api/runs/r1', { method: 'DELETE' }),
-    transport.request('/api/projects/rescan?project_id=proj-a', { method: 'POST' }),
     transport.request('/api/projects/resolve', { method: 'POST', body: JSON.stringify({ project_dir: '/x' }) }),
+    transport.request('/api/projects/active', { method: 'POST', body: '{}' }),
+    transport.request('/api/runs', { method: 'POST', body: '{}' }),
+    transport.request('/api/runs/r1/spans', { method: 'POST', body: '{}' }),
+    transport.request('/api/runs/r1/finish', { method: 'POST', body: '{}' }),
+    transport.request('/api/runs/r1', { method: 'PATCH', body: '{}' }),
+    transport.request('/api/requests', { method: 'DELETE' }),
+    transport.request('/api/requests', { method: 'PUT', body: '{}' }),
+    transport.request('/api/requests', { method: 'POST' }),
+    transport.request('/api/requests', { method: 'POST', body: 'not json' }),
+    transport.request('/api/requests', { method: 'POST', body: '[1]' }),
+    transport.request('/api/projects/rescan', { method: 'POST', body: '{}' }),
+    transport.request('/api/runs/r1?force=1', { method: 'DELETE' }),
+    transport.request('http://evil.example/api/requests', { method: 'POST', body: '{}' }),
     transport.request('/api/projects'),
+    transport.request('/api/boards', { body: 'x' }),
   ]
-  for (const r of refusals) await assert.rejects(r, (e) => e instanceof ApiError && e.code === 'IDE_READ_ONLY')
+  for (const r of refusals) await assert.rejects(r, (e) => e instanceof ApiError && e.code === 'INVALID_INPUT' && e.retryable === false)
   await assert.rejects(transport.request('/api/boards?project_id=proj-b'), (e) => e.name === 'AbortError')
-  assert.equal(sent.length, before)
+  await assert.rejects(transport.request('/api/projects/rescan?project_id=proj-b', { method: 'POST' }), (e) => e.name === 'AbortError')
+  assert.equal(sent.length, before, 'nothing posted to the host')
+})
+
+test('host origin is exposed only for a ready state and only as exact loopback', () => {
+  const { transport, deliver } = harness()
+  assert.equal(transport.apiOrigin(), undefined)
+  const state = (origin) => deliver({ type: 'state', generation: 9, status: 'ready', project_id: 'p', project_name: 'p', folder_name: 'p', origin })
+  state('http://127.0.0.1:41234')
+  assert.equal(transport.apiOrigin(), 'http://127.0.0.1:41234')
+  for (const [g, bad] of [
+    [10, 'vscode-webview://abc'],
+    [11, 'http://localhost:3100'],
+    [12, 'https://127.0.0.1:3100'],
+    [13, 'http://127.0.0.1:3100/'],
+    [14, 'http://127.0.0.1:99999'],
+    [15, 'http://127.0.0.1:3100@evil.example'],
+  ]) {
+    deliver({ type: 'state', generation: g, status: 'ready', project_id: 'p', project_name: 'p', folder_name: 'p', origin: bad })
+    assert.equal(transport.apiOrigin(), undefined, bad)
+  }
+  deliver({ type: 'state', generation: 20, status: 'loading', message: '' })
+  assert.equal(transport.apiOrigin(), undefined)
+})
+
+test('a write in flight is rejected when the host switches generation', async () => {
+  const { transport, ready } = harness()
+  ready(1, 'proj-a')
+  const pending = transport.request('/api/projects/rescan', { method: 'POST' })
+  ready(2, 'proj-b')
+  await assert.rejects(pending, (e) => e.name === 'AbortError')
 })
 
 test('stale replies and events are dropped after a generation change', async () => {

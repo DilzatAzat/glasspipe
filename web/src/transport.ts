@@ -15,7 +15,15 @@ export interface HostCapabilities {
 }
 
 export type IdeHostState =
-  | { generation: number; status: 'ready'; project_id: string; project_name: string; folder_name: string }
+  | {
+      generation: number
+      status: 'ready'
+      project_id: string
+      project_name: string
+      folder_name: string
+      /** Verified loopback origin of the daemon, for copyable HTTP/MCP snippets. */
+      origin?: string
+    }
   | {
       generation: number
       status: 'loading' | 'empty' | 'ambiguous' | 'untrusted' | 'unsupported' | 'error'
@@ -34,7 +42,20 @@ export interface Transport {
   selectFolder?(): void
   refreshHost?(): void
   subscribeHostState?(cb: (state: IdeHostState) => void): () => void
+  /**
+   * Origin to show in copyable HTTP/MCP snippets: the page origin in the browser, the host's
+   * verified loopback origin in the IDE (undefined until a project is bound).
+   */
+  apiOrigin(): string | undefined
 }
+
+/** Only an exact loopback http origin from the host is shown; anything else is ignored. */
+export const loopbackOrigin = (value: unknown) =>
+  typeof value === 'string' &&
+  /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.test(value) &&
+  Number(value.split(':')[2]) <= 65535
+    ? value
+    : undefined
 
 export class ApiError extends Error {
   readonly status: number
@@ -56,6 +77,7 @@ const baseUrl = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '').replace
 
 export const browserTransport: Transport = {
   baseUrl,
+  apiOrigin: () => (typeof window === 'undefined' ? undefined : window.location.origin),
   capabilities: {
     mode: 'browser',
     readonly: false,
@@ -133,6 +155,7 @@ export const browserTransport: Transport = {
 // which proxies a fixed set of GET routes for the project it bound itself.
 
 export type HostReadOp = 'boards' | 'file' | 'diff' | 'search' | 'activity' | 'requests' | 'runs' | 'run'
+export type HostMutateOp = 'createRequest' | 'updateRequest' | 'deleteRequest' | 'rescan' | 'deleteRun'
 
 interface VsCodeApi {
   postMessage(message: unknown): void
@@ -159,8 +182,8 @@ type HostMessage =
   | { type: 'event'; generation: number; project_id: string; event: BoardMessage }
   | { type: 'disconnected'; generation: number; project_id: string }
 
-const readOnly = () =>
-  new ApiError(403, { code: 'IDE_READ_ONLY', error: '侧边栏只读，请在浏览器中提要求或验收改动。' })
+const notAllowed = () =>
+  new ApiError(400, { code: 'INVALID_INPUT', error: '侧边栏不支持此操作。', retryable: false })
 const aborted = () => new DOMException('请求已取消', 'AbortError')
 
 /** Maps a same-origin API path to a whitelisted host read. Anything else is refused. */
@@ -203,6 +226,63 @@ export function hostRead(
     return null
   }
   return { op: 'run', args: { ...args, run_id: runId }, project: project[0] }
+}
+
+const segment = (pattern: RegExp, pathname: string) => {
+  const match = pattern.exec(pathname)
+  if (!match) return undefined
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return undefined
+  }
+}
+
+/** Maps a same-origin write to one of the five host mutations (§9). Anything else is refused. */
+export function hostMutate(
+  path: string,
+  method: string,
+  body: unknown,
+): {
+  op: HostMutateOp
+  args?: Record<string, string>
+  body?: Record<string, unknown>
+  project?: string
+} | null {
+  let url: URL
+  try {
+    url = new URL(path, 'http://host.invalid')
+  } catch {
+    return null
+  }
+  if (url.origin !== 'http://host.invalid') return null
+  const project = url.searchParams.getAll('project_id')
+  // Only the host's own project parameter may appear; nothing else rides on the URL.
+  if (project.length > 1 || [...url.searchParams.keys()].some((k) => k !== 'project_id')) return null
+  let parsed: Record<string, unknown> | undefined
+  if (body != null) {
+    if (typeof body !== 'string') return null
+    try {
+      parsed = JSON.parse(body)
+    } catch {
+      return null
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  }
+  const m = method.toUpperCase()
+  const p = url.pathname
+  const only = <T>(value: T) => ({ ...value, project: project[0] })
+  if (p === '/api/requests' && m === 'POST' && parsed)
+    return only({ op: 'createRequest' as const, body: parsed })
+  if (p === '/api/projects/rescan' && m === 'POST' && !parsed) return only({ op: 'rescan' as const })
+  const request = segment(/^\/api\/requests\/([^/]+)$/, p)
+  if (request && m === 'PATCH' && parsed)
+    return only({ op: 'updateRequest' as const, args: { request_id: request }, body: parsed })
+  if (request && m === 'DELETE' && !parsed)
+    return only({ op: 'deleteRequest' as const, args: { request_id: request } })
+  const run = segment(/^\/api\/runs\/([^/]+)$/, p)
+  if (run && m === 'DELETE' && !parsed) return only({ op: 'deleteRun' as const, args: { run_id: run } })
+  return null
 }
 
 export function createVscodeTransport(
@@ -263,22 +343,35 @@ export function createVscodeTransport(
     baseUrl: '',
     capabilities: {
       mode: 'ide',
-      readonly: true,
+      readonly: false,
       canSwitchProject: false,
       canOpenSource: true,
       canOpenInBrowser: true,
     },
     request<T>(path: string, init?: RequestInit): Promise<T> {
-      if ((init?.method ?? 'GET').toUpperCase() !== 'GET' || init?.body != null)
-        return Promise.reject(readOnly())
-      const read = hostRead(path)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const write = method !== 'GET'
+      let message: Record<string, unknown>
+      let project: string | undefined
+      if (!write) {
+        const read = init?.body == null ? hostRead(path) : null
+        if (!read) return Promise.reject(notAllowed())
+        message = { type: 'read', op: read.op, args: read.args }
+        project = read.project
+      } else {
+        const change = hostMutate(path, method, init?.body)
+        if (!change) return Promise.reject(notAllowed())
+        message = { type: 'mutate', op: change.op }
+        if (change.args) message.args = change.args
+        if (change.body) message.body = change.body
+        project = change.project
+      }
       const bound = ready()
-      if (!read) return Promise.reject(readOnly())
       if (!bound)
         return Promise.reject(
-          new ApiError(503, { code: 'HOST_NOT_READY', error: '编辑器尚未连接项目。', retryable: true }),
+          new ApiError(503, { code: 'HOST_NOT_READY', error: '编辑器尚未连接项目。', retryable: !write }),
         )
-      if (read.project !== undefined && read.project !== bound.project_id) return Promise.reject(aborted())
+      if (project !== undefined && project !== bound.project_id) return Promise.reject(aborted())
       const signal = init?.signal
       if (signal?.aborted) return Promise.reject(aborted())
       const id = `r${++sequence}`
@@ -298,7 +391,7 @@ export function createVscodeTransport(
             reject(e)
           },
         })
-        api.postMessage({ type: 'read', id, generation: bound.generation, op: read.op, args: read.args })
+        api.postMessage({ ...message, id, generation: bound.generation })
       })
     },
     subscribe(projectId, receive, disconnected) {
@@ -330,6 +423,9 @@ export function createVscodeTransport(
     },
     refreshHost() {
       api.postMessage({ type: 'refresh' })
+    },
+    apiOrigin() {
+      return loopbackOrigin(ready()?.origin)
     },
     subscribeHostState(cb) {
       watchers.add(cb)

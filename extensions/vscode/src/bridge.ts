@@ -12,6 +12,7 @@ import { guardSource, PathRejected, type GuardedSource } from './pathGuard'
  */
 
 export type HostReadOp = 'boards' | 'file' | 'diff' | 'search' | 'activity' | 'requests' | 'runs' | 'run'
+export type HostMutateOp = 'createRequest' | 'updateRequest' | 'deleteRequest' | 'rescan' | 'deleteRun'
 
 export interface ApiErrorBody {
   error: string
@@ -29,6 +30,12 @@ export interface BridgeBinding {
   port: number
   /** Verified loopback URL from the CLI. */
   url: string
+}
+
+/** Origin the sidebar may show in copyable HTTP/MCP snippets. Built from the port, never from input. */
+export const loopbackOrigin = (port: number) => {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid port')
+  return `http://127.0.0.1:${port}`
 }
 
 export type HostStatus = 'loading' | 'empty' | 'ambiguous' | 'untrusted' | 'unsupported' | 'error'
@@ -76,6 +83,44 @@ const OPS: Record<HostReadOp, { path: (args: Record<string, string>) => string; 
   run: { path: (a) => `/api/runs/${encodeURIComponent(a.run_id)}`, args: ['run_id'] },
 }
 const REQUIRED: Partial<Record<HostReadOp, string[]>> = { run: ['run_id'] }
+
+type MutateSpec = {
+  method: 'POST' | 'PATCH' | 'DELETE'
+  path: (args: Record<string, string>) => string
+  args: readonly string[]
+  /** Allowed body fields; null means the op takes no body. */
+  body: readonly string[] | null
+}
+/** §9: the only writes the sidebar may ask for. */
+const MUTATIONS: Record<HostMutateOp, MutateSpec> = {
+  createRequest: {
+    method: 'POST',
+    path: () => '/api/requests',
+    args: [],
+    body: ['board_id', 'node_id', 'error_case_index', 'scope_label', 'target_message', 'instruction'],
+  },
+  updateRequest: {
+    method: 'PATCH',
+    path: (a) => `/api/requests/${encodeURIComponent(a.request_id)}`,
+    args: ['request_id'],
+    body: ['state', 'instruction', 'expected_revision'],
+  },
+  deleteRequest: {
+    method: 'DELETE',
+    path: (a) => `/api/requests/${encodeURIComponent(a.request_id)}`,
+    args: ['request_id'],
+    body: null,
+  },
+  rescan: { method: 'POST', path: () => '/api/projects/rescan', args: [], body: null },
+  deleteRun: {
+    method: 'DELETE',
+    path: (a) => `/api/runs/${encodeURIComponent(a.run_id)}`,
+    args: ['run_id'],
+    body: null,
+  },
+}
+export const MAX_MUTATE_BODY = 64 * 1024
+const MAX_PATH_ID = 512
 const EVENT_TYPES = new Set(['snapshot', 'board_updated', 'activity_updated', 'requests_updated', 'runs_updated'])
 const MAX_ID = 64
 const MAX_ARG = 8192
@@ -85,9 +130,18 @@ const isGeneration = (v: unknown): v is number => typeof v === 'number' && Numbe
 const hasOnly = (m: Record<string, unknown>, keys: string[]) => Object.keys(m).every((k) => keys.includes(k))
 
 type Read = { id: string; generation: number; op: HostReadOp; args: Record<string, string> }
+type Mutate = {
+  id: string
+  generation: number
+  op: HostMutateOp
+  args: Record<string, string>
+  /** Serialized JSON body, already size-checked. */
+  body?: string
+}
 type Inbound =
   | { type: 'ready' }
   | ({ type: 'read' } & Read)
+  | ({ type: 'mutate' } & Mutate)
   | { type: 'subscribe' | 'unsubscribe'; generation: number }
   | { type: 'openSource'; path: string; line?: number }
   | { type: 'openInBrowser' | 'selectFolder' | 'refresh' }
@@ -137,9 +191,51 @@ export function parseMessage(raw: unknown): Inbound | Rejection {
       for (const key of REQUIRED[op] ?? []) if (!args[key]) return reject(`missing argument: ${key}`)
       return { type: 'read', id, generation, op, args }
     }
+    case 'mutate': {
+      const id = typeof m.id === 'string' && m.id.length > 0 && m.id.length <= MAX_ID ? m.id : undefined
+      const generation = isGeneration(m.generation) ? m.generation : undefined
+      const reject = (reason: string): Rejection => ({ reason, id, generation })
+      if (!id || generation === undefined || !hasOnly(m, ['type', 'id', 'generation', 'op', 'args', 'body']))
+        return reject('malformed mutate')
+      if (typeof m.op !== 'string' || !Object.hasOwn(MUTATIONS, m.op))
+        return reject(`mutation not allowed: ${String(m.op)}`)
+      const op = m.op as HostMutateOp
+      const spec = MUTATIONS[op]
+      if (m.args !== undefined && !isObject(m.args)) return reject('malformed args')
+      const args: Record<string, string> = {}
+      for (const [key, value] of Object.entries((m.args as Record<string, unknown>) ?? {})) {
+        if (key === 'project_id') return reject('project_id is injected by the host')
+        if (!spec.args.includes(key)) return reject(`argument not allowed: ${key}`)
+        if (typeof value !== 'string' || !value || value.length > MAX_PATH_ID || /[\x00-\x1f\x7f]/.test(value))
+          return reject(`malformed argument: ${key}`)
+        args[key] = value
+      }
+      for (const key of spec.args) if (!args[key]) return reject(`missing argument: ${key}`)
+      if (m.body === undefined) return { type: 'mutate', id, generation, op, args }
+      if (spec.body === null) return reject(`${op} takes no body`)
+      if (!isObject(m.body)) return reject('malformed body')
+      for (const key of Object.keys(m.body)) {
+        if (key === 'project_id') return reject('project_id is injected by the host')
+        if (!spec.body.includes(key)) return reject(`body field not allowed: ${key}`)
+      }
+      let body: string
+      try {
+        body = JSON.stringify(m.body)
+      } catch {
+        return reject('malformed body')
+      }
+      if (Buffer.byteLength(body, 'utf8') > MAX_MUTATE_BODY) return reject('body too large')
+      return { type: 'mutate', id, generation, op, args, body }
+    }
     default:
       return { reason: `message type not allowed: ${m.type}` }
   }
+}
+
+/** Loopback method and path for a whitelisted write, with the bound project injected. */
+export function mutatePath(op: HostMutateOp, args: Record<string, string>, projectId: string) {
+  const spec = MUTATIONS[op]
+  return { method: spec.method, path: `${spec.path(args)}?${new URLSearchParams({ project_id: projectId })}` }
 }
 
 /** Loopback path for a whitelisted read, with the bound project injected. */
@@ -209,6 +305,7 @@ export class Bridge {
       project_id: binding.project_id,
       project_name: binding.project_name,
       folder_name: binding.folder_name,
+      origin: loopbackOrigin(binding.port),
     })
   }
 
@@ -235,6 +332,8 @@ export class Bridge {
         return
       case 'read':
         return this.read(message)
+      case 'mutate':
+        return this.mutate(message)
       case 'subscribe':
         return this.subscribe(message.generation)
       case 'unsubscribe':
@@ -287,56 +386,83 @@ export class Bridge {
         generation: rejection.generation,
         ok: false,
         status: 400,
-        error: errorBody('INVALID_INPUT', '侧边栏只能读取当前项目。'),
+        error: errorBody('INVALID_INPUT', '侧边栏只能访问当前项目的固定操作。'),
       })
   }
 
-  private reply(read: Read, body: Record<string, unknown>) {
+  private reply(call: { id: string; generation: number }, body: Record<string, unknown>) {
     // Drop replies for an older generation: the webview has moved on.
-    if (this.disposed || read.generation !== this.generation || !this.binding) return
-    this.host.post({ type: 'reply', id: read.id, generation: read.generation, project_id: this.binding.project_id, ...body })
+    if (this.disposed || call.generation !== this.generation || !this.binding) return
+    this.host.post({ type: 'reply', id: call.id, generation: call.generation, project_id: this.binding.project_id, ...body })
   }
 
   private read(read: Read) {
     const binding = this.binding
     if (!binding || read.generation !== this.generation) return
-    if (this.inflight.has(read.id))
-      return this.reply(read, { ok: false, status: 400, error: errorBody('INVALID_INPUT', '重复的请求编号。') })
+    this.send(read, binding, { method: 'GET', path: readPath(read.op, read.args, binding.project_id), write: false })
+  }
+
+  private mutate(call: Mutate) {
+    const binding = this.binding
+    if (!binding || call.generation !== this.generation) return
+    const { method, path } = mutatePath(call.op, call.args, binding.project_id)
+    this.send(call, binding, { method, path, body: call.body, write: true })
+  }
+
+  /**
+   * One loopback request for the bound project. Writes are never retryable: if the outcome is
+   * unknown the user decides, after looking at the latest state.
+   */
+  private send(
+    call: { id: string; generation: number },
+    binding: BridgeBinding,
+    req: { method: string; path: string; body?: string; write: boolean },
+  ) {
+    if (this.inflight.has(call.id))
+      return this.reply(call, { ok: false, status: 400, error: errorBody('INVALID_INPUT', '重复的请求编号。') })
     if (this.inflight.size >= this.opts.maxPending)
-      return this.reply(read, {
+      return this.reply(call, {
         ok: false,
         status: 429,
+        // Rejected before sending, so even a write can be retried safely.
         error: errorBody('HOST_BUSY', '请求过多，请稍后重试。', { retryable: true }),
       })
-    const path = readPath(read.op, read.args, binding.project_id)
+    const retryable = !req.write
     const authority = `${this.opts.host}:${binding.port}`
+    const headers: Record<string, string> = { Host: authority, Accept: 'application/json' }
+    if (req.body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+      headers['Content-Length'] = String(Buffer.byteLength(req.body, 'utf8'))
+    }
     const request = http.request({
       host: this.opts.host,
       port: binding.port,
-      path,
-      method: 'GET',
+      path: req.path,
+      method: req.method,
       // No Origin header: the daemon treats it as a local client (§7.1.2).
-      headers: { Host: authority, Accept: 'application/json' },
+      headers,
       timeout: this.opts.requestTimeoutMs,
       agent: false,
     })
-    const generation = read.generation
-    this.inflight.set(read.id, { generation, request })
+    const generation = call.generation
+    this.inflight.set(call.id, { generation, request })
     let settled = false
     const done = (body: Record<string, unknown>) => {
       if (settled) return
       settled = true
-      if (this.inflight.get(read.id)?.request === request) this.inflight.delete(read.id)
-      this.reply(read, body)
+      if (this.inflight.get(call.id)?.request === request) this.inflight.delete(call.id)
+      this.reply(call, body)
     }
-    request.on('timeout', () => request.destroy(new Error('timeout')))
-    request.on('error', () =>
+    const networkError = (error: string) =>
       done({
         ok: false,
         status: 0,
-        error: errorBody('NETWORK_ERROR', '无法连接项目服务，请检查连接。', { retryable: true }),
-      }),
-    )
+        error: errorBody('NETWORK_ERROR', req.write ? `${error}写入结果未知，请刷新后核对，不会自动重试。` : error, {
+          retryable,
+        }),
+      })
+    request.on('timeout', () => request.destroy(new Error('timeout')))
+    request.on('error', () => networkError('无法连接项目服务，请检查连接。'))
     request.on('response', (response) => {
       const chunks: Buffer[] = []
       let size = 0
@@ -345,14 +471,16 @@ export class Bridge {
         if (size > this.opts.maxResponseBytes) {
           response.destroy()
           request.destroy()
-          done({ ok: false, status: 502, error: errorBody('INTERNAL', '项目服务返回内容过大。') })
+          done({
+            ok: false,
+            status: 502,
+            error: errorBody('INTERNAL', '项目服务返回内容过大。', req.write ? { retryable: false } : {}),
+          })
           return
         }
         chunks.push(chunk)
       })
-      response.on('error', () =>
-        done({ ok: false, status: 0, error: errorBody('NETWORK_ERROR', '项目服务连接中断。', { retryable: true }) }),
-      )
+      response.on('error', () => networkError('项目服务连接中断。'))
       response.on('end', () => {
         let data: unknown
         try {
@@ -366,16 +494,23 @@ export class Bridge {
           return done({
             ok: false,
             status,
-            error: body ? (data as unknown as ApiErrorBody) : errorBody('HTTP_ERROR', `请求失败 (${status})`),
+            // The daemon knows the outcome of its own errors (e.g. 409 revision conflict): pass them through.
+            error: body
+              ? (data as unknown as ApiErrorBody)
+              : errorBody('HTTP_ERROR', `请求失败 (${status})`, req.write ? { retryable: false } : {}),
           })
         }
         // Every project route echoes project_id; anything else is not our project.
         if (!isObject(data) || data.project_id !== binding.project_id)
-          return done({ ok: false, status: 409, error: errorBody('PROJECT_MISMATCH', '项目不匹配。') })
+          return done({
+            ok: false,
+            status: 409,
+            error: errorBody('PROJECT_MISMATCH', '项目不匹配。', req.write ? { retryable: false } : {}),
+          })
         done({ ok: true, data })
       })
     })
-    request.end()
+    request.end(req.body)
   }
 
   private subscribe(generation: number) {

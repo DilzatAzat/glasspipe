@@ -2,10 +2,9 @@
 // Renders the production web bundle (media/web) under the IDE host marker in real Chromium.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import http from 'node:http'
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -14,27 +13,7 @@ const { chromium } = require('playwright-core')
 const media = fileURLToPath(new URL('../media/web/', import.meta.url))
 const { renderPage } = require('../test-dist/html.cjs')
 
-/** Chromium from PLAYWRIGHT_CHROMIUM, playwright-core's own build, or any installed Playwright build. */
-function browserPath() {
-  if (process.env.PLAYWRIGHT_CHROMIUM) return process.env.PLAYWRIGHT_CHROMIUM
-  const own = chromium.executablePath()
-  if (existsSync(own)) return own
-  const cache = process.env.PLAYWRIGHT_BROWSERS_PATH || join(homedir(), process.platform === 'darwin' ? 'Library/Caches/ms-playwright' : '.cache/ms-playwright')
-  const builds = existsSync(cache) ? readdirSync(cache).filter((d) => /^chromium-\d+$/.test(d)).sort().reverse() : []
-  for (const d of builds)
-    for (const rel of [
-      'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-      'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-      'chrome-linux64/chrome',
-      'chrome-linux/chrome',
-      'chrome-win64/chrome.exe',
-      'chrome-win/chrome.exe',
-    ]) {
-      const p = join(cache, d, rel)
-      if (existsSync(p)) return p
-    }
-  throw new Error('No Chromium found: run `npx playwright-core install chromium` or set PLAYWRIGHT_CHROMIUM')
-}
+import { browserPath } from './chromium.mjs'
 
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.html': 'text/html' }
 const LONG = 'glasspipe-v13-vscode-long-project-name-that-keeps-going'

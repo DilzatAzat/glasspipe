@@ -30,19 +30,43 @@ export async function startDaemon() {
   const sockets = []
   const holds = new Set()
   let mismatch = false
+  let writeMode = 'ok'
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
-    const entry = { method: req.method, url: req.url, path: url.pathname, query: url.searchParams, headers: req.headers, closed: false }
+    const entry = { method: req.method, url: req.url, path: url.pathname, query: url.searchParams, headers: req.headers, closed: false, body: '' }
     requests.push(entry)
     res.on('close', () => (entry.closed = true))
-    req.on('close', () => (entry.closed = true))
     const project = url.searchParams.get('project_id')
     const send = (status, body) => {
       res.writeHead(status, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(body))
     }
     if (url.pathname === '/health') return send(200, { ok: true, service: 'glasspipe', state: 'ready' })
-    if (req.method !== 'GET') return send(405, { error: 'nope', code: 'METHOD_NOT_ALLOWED' })
+    if (req.method !== 'GET') {
+      req.setEncoding('utf8')
+      req.on('data', (c) => (entry.body += c))
+      req.on('end', () => {
+        if (!project) return send(400, { error: 'project required', code: 'PROJECT_REQUIRED' })
+        if (writeMode === 'drop') return req.socket.destroy()
+        if (writeMode === 'hold') return void holds.add(res)
+        let parsed
+        try {
+          parsed = entry.body ? JSON.parse(entry.body) : undefined
+        } catch {
+          return send(400, { error: 'bad json', code: 'INVALID_INPUT' })
+        }
+        if (parsed?.expected_revision === 1)
+          return send(409, { error: 'revision changed', code: 'REQUEST_REVISION_CONFLICT', project_id: project, retryable: false })
+        send(req.method === 'POST' && url.pathname === '/api/requests' ? 201 : 200, {
+          project_id: mismatch ? 'other-project' : project,
+          method: req.method,
+          route: url.pathname,
+          received: parsed ?? null,
+        })
+      })
+      return
+    }
+    req.on('close', () => (entry.closed = true))
     if (!project) return send(400, { error: 'project required', code: 'PROJECT_REQUIRED' })
     if (url.searchParams.get('path') === 'slow' || url.searchParams.get('q') === 'slow') {
       holds.add(res)
@@ -79,6 +103,10 @@ export async function startDaemon() {
     },
     setMismatch(v) {
       mismatch = v
+    },
+    /** 'ok' | 'hold' (never answer) | 'drop' (destroy the socket after reading the body). */
+    setWriteMode(v) {
+      writeMode = v
     },
     release() {
       for (const res of holds) if (!res.writableEnded) res.end(JSON.stringify({ project_id: 'late' }))
