@@ -160,6 +160,12 @@ const workScene = (W, H, opts = {}) =>
     viewportHeight: H,
     ...opts,
   });
+// Stable module card ids (P0-1): module:<run>:<board>:<node>, each part URI-encoded.
+const mid = (runId, boardId, nodeId, occ = 1) =>
+  `module:${encodeURIComponent(runId)}:${encodeURIComponent(boardId)}:${encodeURIComponent(nodeId)}${occ > 1 ? `#${occ}` : ''}`;
+const M0 = mid('run-1', 'live', 'canvas'),
+  M1 = mid('run-1', 'live', 'projects'),
+  M2 = mid('run-1', 'journey', 'mark-change');
 const view = (scene, W, H, color = false, sx, sy) => {
   const at = sx === undefined ? focusScroll(scene, W, H, 0, 0) : { scrollX: sx, scrollY: sy };
   return scene.render({ width: W, height: H, scrollX: at.scrollX, scrollY: at.scrollY, color });
@@ -420,7 +426,7 @@ const view = (scene, W, H, color = false, sx, sy) => {
   assert.ok(/╰┄+/.test(text), 'guard elbow');
   assert.ok(text.includes('┄▶') || /┄[^\n]*▶/.test(text), 'dashed guard into its card');
   // Semantic markers and state machine badges.
-  for (const mark of ['✓ AI 改完待确认', '! 待办已更新', '◇ 标给 AI 改', '↺ 首页', '◌', '+3']) assert.ok(text.includes(mark), `marker ${mark}`);
+  for (const mark of ['✓ AI 改完待确认', '! 待办已更新', '◇ 标给 AI 改', '↺ 首页', '◌', '+3', '3路']) assert.ok(text.includes(mark), `marker ${mark}`);
   const wider = plain(view(journeyScene(140, 30, 'open-map'), 140, 30, false, 0, 0)).join('\n');
   assert.ok(wider.includes('⟳'), 'inline marker');
   assert.ok(text.includes('还没有图') && text.includes('想改一处'), 'edge labels');
@@ -440,7 +446,7 @@ const view = (scene, W, H, color = false, sx, sy) => {
   const folded = journeyScene(140, 18, 'mark-change', ['mark-change']);
   const fIds = folded.cards.map((c) => c.id);
   assert.ok(!fIds.includes('done') && !fIds.includes('conflict') && !fIds.includes('demo-write'), 'children hidden');
-  assert.ok(plain(view(folded, 140, 18, false, 0, 0)).join('\n').includes('◇ 标给 AI 改 +3'), 'hidden count');
+  assert.ok(plain(view(folded, 140, 18, false, 0, 0)).join('\n').includes('◇ 标给 AI 改 ▸3'), 'hidden count');
   assert.equal(folded.cards.length, journey.nodes.length - 3);
   const keyFold = buildJourneyScene({ snapshot, board: journey, collapsedIds: new Set(['journey:mark-change']), viewportWidth: 140, viewportHeight: 18 });
   assert.equal(keyFold.cards.length, journey.nodes.length - 3, 'board:node keys fold too');
@@ -480,7 +486,7 @@ const view = (scene, W, H, color = false, sx, sy) => {
 {
   for (const [W, H] of [[140, 16], [180, 22], [120, 16], [100, 14], [80, 18], [60, 18], [48, 14]])
     for (const expanded of [false, true])
-      for (const focusedId of [undefined, 'run:run-0', 'phase:2', 'module:1', 'expand_spans'])
+      for (const focusedId of [undefined, 'run:run-0', 'phase:2', M1, 'expand_spans', 'module:999', 'phase:9'])
         bounded(view(workScene(W, H, { spansExpanded: expanded, focusedId }), W, H, true), W, H, `work ${W}x${H} ${expanded} ${focusedId}`);
   const scene = workScene(140, 16, { focusedId: 'phase:1' });
   const out = view(scene, 140, 16, false, 0, 0);
@@ -521,16 +527,16 @@ const view = (scene, W, H, color = false, sx, sy) => {
   assert.equal(cellAt(lines, p1.x, p1.y), '┏');
   // Cards mirror the hits and navigate spatially.
   const ids = scene.cards.map((c) => c.id);
-  for (const id of ['run:run-1', 'run:run-0', 'phase:0', 'phase:1', 'phase:2', 'module:0', 'module:2', 'expand_spans']) assert.ok(ids.includes(id), id);
+  for (const id of ['run:run-1', 'run:run-0', 'phase:0', 'phase:1', 'phase:2', M0, M1, M2, 'expand_spans']) assert.ok(ids.includes(id), id);
   assert.equal(scene.focusedId, 'phase:1');
   assert.equal(neighborOf(scene, 'phase:1', 'right'), 'phase:2');
   assert.equal(neighborOf(scene, 'phase:1', 'left'), 'phase:0');
-  assert.equal(neighborOf(scene, 'module:0', 'right'), 'module:1');
+  assert.equal(neighborOf(scene, M0, 'right'), M1);
   assert.ok(neighborOf(scene, 'phase:1', 'up').startsWith('run:'));
   assert.ok(/^(module:|expand_spans)/.test(neighborOf(scene, 'phase:1', 'down')));
-  assert.ok(neighborOf(scene, 'module:0', 'up').startsWith('phase:'));
+  assert.ok(neighborOf(scene, M0, 'up').startsWith('phase:'));
   // Narrow: pills wrap, hits stay inside the pane.
-  const narrow = view(workScene(60, 18, { focusedId: 'module:2' }), 60, 18, false, 0, 0);
+  const narrow = view(workScene(60, 18, { focusedId: M2 }), 60, 18, false, 0, 0);
   bounded(narrow, 60, 18, 'narrow work');
   assert.ok(narrow.hits.some((h) => h.target.kind === 'module' && h.target.index === 2));
   // No runs, no phases.
@@ -605,6 +611,396 @@ const view = (scene, W, H, color = false, sx, sy) => {
   console.log(show(view(journeyScene(140, 18, 'mark-change'), 140, 18, false, 0, 0)));
   console.log('\n工作白盒 140×10 预览');
   console.log(show(view(workScene(140, 10, { focusedId: 'phase:1' }), 140, 10, false, 0, 0)));
+}
+
+// ---- 6. Regressions from the T-1228-15 review -----------------------------------------------------
+{
+  const snap0 = (boards = {}, runs = [], extra = {}) => ({ ...snapshot, boards, runs, requests: [], live_activity: null, node_freshness: {}, ...extra });
+  const archOf = (nodes, edges) => ({ board_id: 'b', title: 'b', dimension: 'architecture', view_mode: 'architecture', nodes, edges });
+  const L1 = (id, layer, extra = {}) => ({ id, title: id, layer, ...extra });
+  const reachAll = (scene) => {
+    for (const start of scene.cards) {
+      const seen = new Set([start.id]);
+      const queue = [start.id];
+      while (queue.length) {
+        const id = queue.shift();
+        for (const dir of ['left', 'right', 'up', 'down']) {
+          const to = neighborOf(scene, id, dir);
+          if (to && !seen.has(to)) seen.add(to), queue.push(to);
+        }
+      }
+      assert.equal(seen.size, scene.cards.length, `all cards reachable from ${start.id}`);
+    }
+  };
+  /** Follows a drawn connector from (x, y) through line glyphs; returns the arrow it ends on. */
+  const DIRS = { '─': 'lr', '┄': 'lr', '│': 'ud', '┆': 'ud', '╭': 'dr', '╮': 'dl', '╰': 'ur', '╯': 'ul', '├': 'udr', '┤': 'udl', '┬': 'dlr', '┴': 'ulr', '┼': 'udlr', '└': 'ur', '┘': 'ul', '┌': 'dr', '┐': 'dl' };
+  const STEP = { u: [0, -1], d: [0, 1], l: [-1, 0], r: [1, 0] };
+  const BACK = { u: 'd', d: 'u', l: 'r', r: 'l' };
+  const trace = (lines, x, y, from) => {
+    for (let i = 0; i < 500; i++) {
+      let ch = cellAt(lines, x, y);
+      if ('▶◀▼▲'.includes(ch)) return { ch, x, y };
+      // An edge label sits on a horizontal run: carry on in the same direction across it.
+      if (!DIRS[ch] && (from === 'l' || from === 'r') && ch !== ' ') {
+        const dx = from === 'l' ? 1 : -1;
+        let k = 0;
+        while (k < 40 && !DIRS[cellAt(lines, x, y)] && cellAt(lines, x, y) !== ' ') {
+          x += dx;
+          k++;
+        }
+        ch = cellAt(lines, x, y);
+        if ('▶◀▼▲'.includes(ch)) return { ch, x, y };
+      }
+      const arms = DIRS[ch];
+      if (!arms) return { ch, x, y, broken: true };
+      // Straight through at junctions, otherwise the only other arm.
+      const straight = BACK[from];
+      const next = arms.includes(straight) && arms.length > 2 ? straight : [...arms].find((a) => a !== from);
+      if (!next) return { ch, x, y, broken: true };
+      x += STEP[next][0];
+      y += STEP[next][1];
+      from = BACK[next];
+    }
+    return { broken: true };
+  };
+
+  /**
+   * Every arrow reachable from (x, y), entered from side `from`, through cells whose arms
+   * connect (a horizontal label is crossed like a plain line). Returns "x,y" keys.
+   */
+  const reachableArrows = (lines, x0, y0, from0) => {
+    const arrows = new Set();
+    const seen = new Set();
+    const queue = [[x0, y0, from0]];
+    while (queue.length) {
+      let [x, y, from] = queue.shift();
+      const key = `${x},${y},${from}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let ch = cellAt(lines, x, y);
+      if ('▶◀▼▲'.includes(ch)) {
+        arrows.add(`${x},${y}`);
+        continue;
+      }
+      if (!DIRS[ch] && (from === 'l' || from === 'r') && ch !== ' ') {
+        // Label text on a horizontal run.
+        const dx = from === 'l' ? 1 : -1;
+        queue.push([x + dx, y, from]);
+        continue;
+      }
+      const arms = DIRS[ch];
+      if (!arms || !arms.includes(from)) continue;
+      for (const a of arms) if (a !== from) queue.push([x + STEP[a][0], y + STEP[a][1], BACK[a]]);
+    }
+    return arrows;
+  };
+
+  // P0-1: module cards keep their identity when the server reorders touched_modules.
+  {
+    const runA = { ...run, id: 'run:1/a' };
+    const reordered = { ...runA, touched_modules: [runA.touched_modules[1], runA.touched_modules[2], runA.touched_modules[0]] };
+    const focus = mid('run:1/a', 'live', 'canvas');
+    for (const r of [runA, reordered]) {
+      const sc = buildWorkScene({ snapshot, runs: [r, run2], selectedRunId: r.id, selectedPhaseIndex: 0, focusedId: focus, spansExpanded: false, viewportWidth: 140, viewportHeight: 16 });
+      assert.equal(sc.focusedId, focus, 'focus follows the same module');
+      const card = sc.cards.find((c) => c.id === focus);
+      const out = sc.render({ width: 140, height: 16, scrollX: 0, scrollY: 0, color: false });
+      const hit = out.hits.find((h) => h.x === card.x && h.y === card.y);
+      assert.deepEqual([hit.target.kind, hit.target.board_id, hit.target.node_id], ['module', 'live', 'canvas'], 'hit under the focused card is that module');
+      assert.equal(hit.target.index, r.touched_modules.findIndex((m) => m.node_id === 'canvas'), 'index is this frame’s position');
+      assert.ok(cellAt(plain(out), card.x, card.y) === '▸' && plain(out)[card.y].includes('网页端'), 'focus marker on that pill');
+    }
+    // Duplicate (board, node) in one run: second occurrence gets #2, ids stay unique.
+    const dup = { ...run, touched_modules: [...run.touched_modules, { ...run.touched_modules[0], span_count: 9 }] };
+    const dsc = buildWorkScene({ snapshot, runs: [dup], selectedRunId: 'run-1', selectedPhaseIndex: 0, spansExpanded: false, viewportWidth: 180, viewportHeight: 16 });
+    const mods = dsc.cards.filter((c) => c.id.startsWith('module:')).map((c) => c.id);
+    assert.deepEqual(mods, [M0, M1, M2, mid('run-1', 'live', 'canvas', 2)]);
+    assert.equal(new Set(dsc.cards.map((c) => c.id)).size, dsc.cards.length, 'card ids unique');
+    // Separators in ids are encoded, so `run:1/a` cannot be confused with another tuple.
+    assert.equal(mid('a:b', 'c', 'd'), 'module:a%3Ab:c:d');
+  }
+
+  // P1-1: a long edge that skips a column never makes the middle column unreachable.
+  {
+    // The review case: three layers, input A, B, C, only A → C. B sits between them.
+    {
+      const nodes = ['A', 'B', 'C'].map((id) => L1(id, { A: '1-ui', B: '2-api', C: '3-db' }[id]));
+      const sc = archScene(100, 14, 'A', archOf(nodes, [{ source: 'A', target: 'C' }]));
+      const by = new Map(sc.cards.map((c) => [c.id, c]));
+      assert.deepEqual([by.get('A').col, by.get('B').col, by.get('C').col], [0, 1, 2], 'three columns');
+      assert.equal(neighborOf(sc, 'A', 'right'), 'B', '→ steps into the adjacent column');
+      assert.equal(neighborOf(sc, 'C', 'left'), 'B', '← steps into the adjacent column');
+      reachAll(sc);
+    }
+    // Any input order and any edge that skips columns: ←/→ only ever move one column.
+    for (const order of [['A', 'B', 'C'], ['C', 'B', 'A'], ['B', 'A', 'C'], ['A', 'C', 'B']])
+      for (const edges of [[{ source: 'A', target: 'C' }], [{ source: 'C', target: 'A' }], [{ source: 'A', target: 'C' }, { source: 'B', target: 'C' }]]) {
+        const nodes = order.map((id) => L1(id, { A: '1-ui', B: '2-api', C: '3-db' }[id]));
+        const sc = archScene(100, 14, 'A', archOf(nodes, edges));
+        for (const c of sc.cards) {
+          const r = sc.cards.find((o) => o.id === c.neighbors.right);
+          const l = sc.cards.find((o) => o.id === c.neighbors.left);
+          if (r) assert.equal(r.col, c.col + 1, `${order} ${JSON.stringify(edges)}: ${c.id} → one column`);
+          if (l) assert.equal(l.col, c.col - 1, `${order} ${JSON.stringify(edges)}: ${c.id} ← one column`);
+          const hasRight = sc.cards.some((o) => o.col === c.col + 1);
+          assert.equal(!!r, hasRight, `${c.id} has → exactly when a column exists to the right`);
+        }
+        reachAll(sc);
+      }
+    // In the adjacent column, a connected card still wins over a nearer unconnected one.
+    const sc = archScene(140, 18, 'a', archOf([L1('a', '1'), L1('x', '2'), L1('y', '2')], [{ source: 'a', target: 'y' }]));
+    assert.equal(neighborOf(sc, 'a', 'right'), 'y');
+    reachAll(archScene(140, 18, 'canvas'));
+  }
+
+  // P1-2: back edges and same-column bypasses are continuous and point the right way.
+  {
+    // A ⇄ B at the same height: forward ▶ into B, return lane one row below the bottom
+    // borders, leaving A... B's bottom and entering A's bottom with ▲.
+    const ab = archScene(80, 10, 'A', archOf([L1('A', 'l1'), L1('B', 'l2')], [{ source: 'A', target: 'B', label: '调用' }, { source: 'B', target: 'A', label: '回调' }]));
+    const out = plain(view(ab, 80, 10, false, 0, 0));
+    const A = ab.cards.find((c) => c.id === 'A'),
+      B = ab.cards.find((c) => c.id === 'B');
+    assert.ok(A.col < B.col, 'A before B (cycle cut in input order)');
+    const bottomRow = A.y + A.height - 1;
+    assert.ok(out[bottomRow + 1].includes('▲') && out[bottomRow + 1].includes('│'), `ports on the row under the cards: ${out[bottomRow + 1]}`);
+    assert.ok(out[bottomRow + 2].includes('回调') && /╰─+回调─+╯/.test(out[bottomRow + 2]), `return lane below the ports: ${out[bottomRow + 2]}`);
+    const up = out[bottomRow + 1].indexOf('▲');
+    assert.ok(up > A.x && up < A.x + A.width, '▲ under A');
+    const leaveB = [...out[bottomRow + 1]].findIndex((ch, i) => ch === '│' && i > B.x && i < B.x + B.width);
+    assert.ok(leaveB > 0, 'leaves from under B');
+    // Walk down from the cell under B's bottom border (entered from above, i.e. from B).
+    const end = trace(out, leaveB, bottomRow + 2, 'u');
+    assert.deepEqual([end.ch, end.broken], ['▲', undefined], 'B → A traces continuously to ▲');
+    assert.equal(cellAt(out, B.x - 1, B.y + 1), '▶', 'forward edge still enters B with ▶');
+    // Back edge with cards below both ends: it goes round, never through a card.
+    const four = archScene(80, 14, 'B', archOf([L1('A', 'l1'), L1('a', 'l1'), L1('B', 'l2'), L1('b', 'l2')], [{ source: 'A', target: 'B' }, { source: 'a', target: 'b' }, { source: 'B', target: 'A', label: '回写' }]));
+    const f = plain(view(four, 80, 14, false, 0, 0));
+    for (const c of four.cards) {
+      for (let y = c.y + 1; y < c.y + c.height - 1; y++)
+        for (let x = c.x + 1; x < c.x + c.width - 1; x++) assert.ok(!'─│╭╮╰╯├┤┬┴┼'.includes(cellAt(f, x, y)) || cellAt(f, x, y) === ' ', `no line inside ${c.id}`);
+    }
+    assert.ok(f.join('\n').includes('回写'), 'back edge label kept');
+    const Bc = four.cards.find((c) => c.id === 'B'),
+      Ac = four.cards.find((c) => c.id === 'A');
+    const startX = [...f[Bc.y + Bc.height]].findIndex((ch, i) => ch === '╰' && i > Bc.x && i < Bc.x + Bc.width);
+    assert.ok(startX > 0, `B's bottom port: ${f[Bc.y + Bc.height]}`);
+    const e2 = trace(f, startX, Bc.y + Bc.height, 'u');
+    assert.equal(e2.ch, '◀', 'enters A from the side');
+    assert.deepEqual([e2.x, e2.y], [Ac.x + Ac.width, Ac.y + 1], 'arrow sits right of A, on its title row');
+    // Same-column deploy/guard: dashed side loop with its label; a plain call stays one arrow.
+    for (const kind of ['deploy', 'guard']) {
+      const sc = archScene(60, 10, 'A', archOf([L1('A', 'l1'), L1('B', 'l1')], [{ source: 'A', target: 'B', label: '部署', kind }]));
+      const t = plain(view(sc, 60, 10, false, 0, 0));
+      const text = t.join('\n');
+      assert.ok(text.includes('┆') && text.includes('┄') && text.includes('部署') && text.includes('◀'), `${kind} keeps dashes, label and arrow:\n${text}`);
+      const Bs = sc.cards.find((c) => c.id === 'B');
+      assert.equal(cellAt(t, Bs.x + Bs.width, Bs.y + 1), '◀');
+    }
+    const plainCall = plain(view(archScene(60, 10, 'A', archOf([L1('A', 'l1'), L1('B', 'l1')], [{ source: 'A', target: 'B' }])), 60, 10, false, 0, 0)).join('\n');
+    assert.ok(plainCall.includes('▼') && !plainCall.includes('┆'), 'plain neighbour call stays a single ▼');
+  }
+
+  // P1-3: merge edges survive, and folding one branch never hides a step another branch reaches.
+  {
+    const jb = (first) => {
+      const [p, q] = first === 'A' ? ['A', 'B'] : ['B', 'A'];
+      return {
+        board_id: 'j', title: 'j', dimension: 'journey', view_mode: 'tree',
+        nodes: [{ id: 'R', title: '入口' }, { id: 'A', title: '路径甲' }, { id: 'B', title: '路径乙' }, { id: 'C', title: '汇合结果', kind: 'outcome' }, { id: 'D', title: '甲独有' }],
+        edges: [{ source: 'R', target: p }, { source: 'R', target: q }, { source: p, target: 'C', label: `${p}到` }, { source: q, target: 'C', label: `${q}到` }, { source: 'A', target: 'D' }],
+      };
+    };
+    for (const first of ['A', 'B'])
+      for (const W of [100, 50]) {
+        const js = (fold) => buildJourneyScene({ snapshot: snap0(), board: jb(first), selectedId: 'R', collapsedIds: new Set(fold), viewportWidth: W, viewportHeight: 24 });
+        const ids = (sc) => sc.cards.map((c) => c.id).sort().join(',');
+        assert.equal(ids(js([])), 'A,B,C,D,R', `${first} ${W}: all visible`);
+        assert.equal(ids(js(['A'])), 'A,B,C,R', `${first} ${W}: fold A hides only D`);
+        assert.equal(ids(js(['B'])), 'A,B,C,D,R', `${first} ${W}: fold B hides nothing`);
+        assert.equal(ids(js(['A', 'B'])), 'A,B,R', `${first} ${W}: fold both hides C and D`);
+        const txt = (fold) => plain(view(js(fold), W, 24, false, 0, 0)).join('\n');
+        assert.ok(txt(['A']).includes('路径甲 ▸1'), `${first} ${W}: A counts only D`);
+        // `▸` with no number: folded, but its only child C is still reached through A.
+        assert.ok(/路径乙 +▸(?!\d)/.test(txt(['B'])), `${first} ${W}: B hides nothing reachable elsewhere`);
+        // Both folded: C and D are hidden; C is shared, so it is counted once (under whichever
+        // folded step comes first in tree order). The badges add up to 2, never 3.
+        const both = txt(['A', 'B']);
+        const counts = [...both.matchAll(/路径[甲乙] +▸(\d*)/g)].map((m) => Number(m[1] || 0));
+        assert.equal(counts.length, 2, `${first} ${W}: both folded steps show ▸`);
+        assert.equal(counts.reduce((a, b) => a + b, 0), 2, `${first} ${W}: C counted once (${counts})`);
+        const sc = js([]);
+        assert.ok(sc.render({ width: W, height: 24, scrollX: 0, scrollY: 0, color: false }).hits.some((h) => h.target.id === 'C'), 'C stays clickable');
+        if (W >= 64) {
+          // Both ways into C are drawn: two arrows end at C's left edge row, one per branch label.
+          const t = plain(view(sc, W, 24, false, 0, 0));
+          const C = sc.cards.find((c) => c.id === 'C');
+          assert.equal(cellAt(t, C.x - 1, C.y + 1), '▶');
+          assert.ok(t.join('\n').includes('A到') || t.join('\n').includes('B到'));
+          // A merge may join an existing trunk at a junction, so check connectivity: from
+          // each source's right port, C's arrow is reachable through connected line cells.
+          for (const src of ['A', 'B']) {
+            const S = sc.cards.find((c) => c.id === src);
+            const reached = reachableArrows(t, S.x + S.width, S.y + 1, 'l');
+            assert.ok(reached.has(`${C.x - 1},${C.y + 1}`), `${src} → C is connected to C's arrow`);
+          }
+        } else {
+          assert.ok(plain(view(sc, W, 24, false, 0, 0)).join('\n').includes('也来自'), 'narrow names the second way in');
+        }
+      }
+  }
+
+  // P1-4: the keyboard focus is visible on its own, in plain text and in color.
+  {
+    const base = { snapshot, runs: [run, run2], selectedRunId: 'run-1', selectedPhaseIndex: 1, spansExpanded: false, viewportWidth: 140, viewportHeight: 16 };
+    const frames = ['phase:1', 'run:run-1', 'run:run-0', 'phase:2', M1, 'expand_spans'].map((focusedId) => {
+      const sc = buildWorkScene({ ...base, focusedId });
+      return { focusedId, sc, out: view(sc, 140, 16, false, 0, 0), color: view(sc, 140, 16, true, 0, 0) };
+    });
+    // Every focus produces a different frame, in both modes.
+    assert.equal(new Set(frames.map((f) => f.out.lines.join('\n'))).size, frames.length, 'plain frames differ by focus');
+    assert.equal(new Set(frames.map((f) => f.color.lines.join('\n'))).size, frames.length, 'color frames differ by focus');
+    for (const f of frames) {
+      const card = f.sc.cards.find((c) => c.id === f.focusedId);
+      const lines = plain(f.out);
+      if (card.height === 1) {
+        assert.equal(cellAt(lines, card.x, card.y), '▸', `${f.focusedId} left marker`);
+        assert.equal(cellAt(lines, card.x + card.width - 1, card.y), '◂', `${f.focusedId} right marker`);
+      } else {
+        const corner = cellAt(lines, card.x, card.y);
+        assert.ok(corner === '┌' || (corner === '┏' && cellAt(lines, card.x + 1, card.y + 1) === '▸'), `${f.focusedId} phase focus frame`);
+      }
+      // Exactly one focus marker pair on the canvas.
+      assert.equal(lines.join('').split('◂').length - 1, card.height === 1 ? 1 : 0, `${f.focusedId} one ◂`);
+    }
+    // Shown run and phase are unchanged by focus (Enter/click switches, not arrows).
+    const onOther = frames.find((f) => f.focusedId === 'run:run-0');
+    const pl = plain(onOther.out);
+    assert.ok(pl[0].includes('▸ ✓ Codex') && pl[0].startsWith('[ ● Claude Code'), 'run-1 still shown, run-0 focused');
+    assert.ok(pl.join('\n').includes('┏━ ② 改造'), 'shown phase stays bold');
+    assert.ok(pl.join('\n').includes(run.macro_summary), 'headline is still the shown run');
+    // Width does not change with focus, so hit rects stay put.
+    const w = (f) => f.sc.cards.map((c) => `${c.id}:${c.x},${c.y},${c.width}`).join('|');
+    assert.equal(new Set(frames.map(w)).size, 1, 'focus never moves cards');
+  }
+
+  // P1-5: a focus id that no longer exists falls back to the shown phase or run.
+  {
+    const two = { ...run, phases: run.phases.slice(0, 2) };
+    const sc = buildWorkScene({ snapshot, runs: [two, run2], selectedRunId: 'run-1', selectedPhaseIndex: 2, focusedId: 'phase:2', spansExpanded: false, viewportWidth: 140, viewportHeight: 16 });
+    assert.equal(sc.focusedId, 'phase:1', 'clamped phase');
+    const gone = buildWorkScene({ snapshot, runs: [run, run2], selectedRunId: 'run-1', selectedPhaseIndex: 0, focusedId: mid('run-1', 'live', 'vanished'), spansExpanded: false, viewportWidth: 140, viewportHeight: 16 });
+    assert.equal(gone.focusedId, 'phase:0', 'vanished module → shown phase');
+    const noPhases = buildWorkScene({ snapshot, runs: [run, run2], selectedRunId: 'run-0', selectedPhaseIndex: 3, focusedId: M1, spansExpanded: false, viewportWidth: 140, viewportHeight: 16 });
+    assert.equal(noPhases.focusedId, 'run:run-0', 'no phases → shown run, not cards[0]');
+    assert.notEqual(noPhases.focusedId, noPhases.cards[0].id);
+    for (const bad of [undefined, '', 'module:0', 'node:x', 'phase:-1', 'phase:1.5', 'run:missing']) {
+      const s = buildWorkScene({ snapshot, runs: [run, run2], selectedRunId: 'run-1', selectedPhaseIndex: 2, focusedId: bad, spansExpanded: false, viewportWidth: 140, viewportHeight: 16 });
+      assert.equal(s.focusedId, 'phase:2', `fallback for ${bad}`);
+    }
+  }
+
+  // P2-1: on a shared trunk the selected edge keeps its own verb.
+  {
+    const board = archOf([L1('A', 'l1'), L1('B', 'l2'), L1('b', 'l2')], [{ source: 'A', target: 'B', label: '调用' }, { source: 'A', target: 'b', label: '部署', kind: 'deploy' }]);
+    for (const sel of ['b', 'B']) {
+      const sc = archScene(80, 12, sel, board);
+      const text = view(sc, 80, 12, true, 0, 0).lines.join('\n');
+      const verb = sel === 'b' ? '部署' : '调用';
+      assert.ok(text.includes(`\x1b[96m${verb}`), `${sel}: bright label is ${verb}`);
+      assert.ok(!text.includes(`\x1b[96m${sel === 'b' ? '调用' : '部署'}`), `${sel}: the other verb is not bright`);
+    }
+  }
+
+  // P2-2: labels are judged after cleaning; no false cuts, no half surrogate pairs.
+  {
+    const { labelText } = await import('../cli/dist/cli/tui/layout.js');
+    const w = BANNED[5];
+    assert.equal(labelText(`\x1b[31m${w}\x1b[0m`, 10), w, 'SGR-wrapped label kept whole');
+    assert.equal(labelText(`\x1b[31m${BANNED[0]}\x1b[0m`, 10), BANNED[0]);
+    assert.equal(labelText('开\t🚀', 10), '开 🚀');
+    assert.equal(labelText('  调用  ', 4), '调用');
+    for (let room = 2; room <= 12; room++) {
+      const t = labelText('开\t🚀发布到生产环境', room);
+      assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(t), `no lone high surrogate at ${room}: ${JSON.stringify(t)}`);
+      assert.ok(displayWidth(t) <= room, `fits ${room}`);
+    }
+    const board = archOf([L1('A', 'l1'), L1('B', 'l2')], [{ source: 'A', target: 'B', label: `\x1b[31m${w}\x1b[0m` }]);
+    assert.ok(plain(view(archScene(100, 10, 'A', board), 100, 10)).join('\n').includes(w), 'drawn verbatim on the edge');
+  }
+
+  // P2-3: ↑/↓ between bands stop at the nearest line first.
+  {
+    const sc = workScene(60, 24, {});
+    const lines = (ids) => ids.map((id) => sc.cards.find((c) => c.id === id).y);
+    const firstModuleLine = Math.min(...sc.cards.filter((c) => c.id.startsWith('module:') || c.id === 'expand_spans').map((c) => c.y));
+    for (const p of ['phase:0', 'phase:1', 'phase:2']) {
+      const down = neighborOf(sc, p, 'down');
+      assert.equal(lines([down])[0], firstModuleLine, `${p} ↓ lands on the first module line, not ${down}`);
+    }
+    const second = sc.cards.find((c) => c.y > firstModuleLine && (c.id.startsWith('module:') || c.id === 'expand_spans'));
+    assert.ok(second, 'fixture wraps to a second line at 60 cols');
+    assert.equal(lines([neighborOf(sc, second.id, 'up')])[0], firstModuleLine, 'second line ↑ goes to the first');
+    const phaseRow = sc.cards.find((c) => c.id === 'phase:0').y;
+    assert.equal(lines([neighborOf(sc, sc.cards.find((c) => c.y === firstModuleLine).id, 'up')])[0], phaseRow);
+  }
+
+  // P2-4: a guard-only parent keeps its own row; branch counts are not drill-down counts.
+  {
+    const g = { board_id: 'j', title: 'j', dimension: 'journey', view_mode: 'tree', nodes: [{ id: 'E', title: '入口' }, { id: 'S', title: '旁路' }], edges: [{ source: 'E', target: 'S', label: '跳过', kind: 'guard' }] };
+    const sc = buildJourneyScene({ snapshot: snap0(), board: g, selectedId: 'E', collapsedIds: new Set(), viewportWidth: 80, viewportHeight: 10 });
+    const t = plain(view(sc, 80, 10, false, 0, 0));
+    const E = sc.cards.find((c) => c.id === 'E'),
+      S = sc.cards.find((c) => c.id === 'S');
+    assert.ok(S.y > E.y, 'guard child below the parent row');
+    assert.ok(!t[E.y + 1].includes('┄'), 'nothing dashed on the parent row');
+    assert.ok(t.join('\n').includes('╰┄') && t.join('\n').includes('跳过'), 'dashed elbow from below');
+    assert.equal(cellAt(t, S.x - 1, S.y + 1), '▶');
+    const ftxt = plain(view(journeyScene(140, 18, 'mark-change'), 140, 18, false, 0, 0)).join('\n');
+    assert.ok(ftxt.includes('◇ 标给 AI 改 3路'), 'expanded branch shows ways out');
+    const ask = plain(view(journeyScene(140, 18, 'ask-map'), 140, 18, false, 0, 0)).join('\n');
+    assert.ok(/让 AI 画图 +\+3/.test(ask) || ask.includes('+3'), 'drill-down count stays +N');
+    assert.ok(!/\+\d路|▸\+/.test(ftxt), 'no mixed badges');
+  }
+
+  // P2-5: expanded steps show cleaned, wrapped input and output summaries.
+  {
+    const sp = { ...run, spans: [{ tool_name: 'Read', title: '读类型', status: 'ok', input_summary: `原始输入\t${'很长的路径/'.repeat(12)}\x1b[31m红\x1b[0m`, output_summary: '原始输出：87 行' }] };
+    const closed = plain(view(buildWorkScene({ snapshot, runs: [sp], selectedRunId: 'run-1', selectedPhaseIndex: 0, spansExpanded: false, viewportWidth: 60, viewportHeight: 30 }), 60, 30, false, 0, 0)).join('\n');
+    assert.ok(!closed.includes('原始输入') && !closed.includes('原始输出'), 'hidden while collapsed');
+    const sc = buildWorkScene({ snapshot, runs: [sp], selectedRunId: 'run-1', selectedPhaseIndex: 0, spansExpanded: true, viewportWidth: 60, viewportHeight: 30 });
+    const out = view(sc, 60, 30, false, 0, 0);
+    bounded(out, 60, 30, 'span summaries');
+    const open = plain(out);
+    const inputLines = open.filter((l) => l.includes('很长的路径'));
+    assert.ok(inputLines.length >= 2, 'long input wraps');
+    assert.ok(open.join('\n').includes('输入 原始输入 很长') && open.join('\n').includes('输出 原始输出：87 行'), 'both summaries');
+    assert.ok(open.join('\n').includes('红') && !out.lines.join('').includes('\x1b[31m'), 'SGR stripped, text kept');
+  }
+
+  // P2-6: color and plain output end at the same column.
+  {
+    const b = new CellBuffer(8, 2);
+    b.text(0, 0, '中 a ', 'edge');
+    b.text(0, 1, '[ ok ]  ', 'pillActive');
+    const p = b.render({ width: 8, height: 2, scrollX: 0, scrollY: 0, color: false });
+    const c = b.render({ width: 8, height: 2, scrollX: 0, scrollY: 0, color: true });
+    assert.deepEqual(c.map(stripAnsi), p, 'same visible text');
+    assert.deepEqual(p, ['中 a', '[ ok ]']);
+    for (const l of c) assert.ok(l.endsWith('\x1b[0m'), 'style closed');
+    // Pill truncated at the window edge.
+    const q = new CellBuffer(12, 1);
+    q.text(0, 0, '[ 中文胶囊 ]', 'pill');
+    for (const w of [3, 4, 5, 6, 7, 12])
+      assert.equal(stripAnsi(q.render({ width: w, height: 1, scrollX: 0, scrollY: 0, color: true })[0]), q.render({ width: w, height: 1, scrollX: 0, scrollY: 0, color: false })[0], `pill at ${w}`);
+  }
+
+  // Everything above, at Layout A and narrow sizes, still bounded.
+  for (const [W, H] of [[140, 18], [100, 14], [60, 24], [48, 14]]) {
+    bounded(view(archScene(W, H, 'B', archOf([L1('A', 'l1'), L1('a', 'l1'), L1('B', 'l2'), L1('b', 'l2')], [{ source: 'B', target: 'A', label: '回写' }, { source: 'A', target: 'a', kind: 'guard', label: '旁路' }])), W, H, true), W, H, `p1-2 ${W}x${H}`);
+    bounded(view(workScene(W, H, { focusedId: M1, spansExpanded: true }), W, H, true), W, H, `work ${W}x${H}`);
+  }
+  pass('T-1228-15 regressions: stable module ids, column reachability, back/same-column routes, merges and folding, work focus, label ownership and cleaning, band navigation, guard rows, span summaries, trailing spaces');
 }
 
 console.log(`\n${passed} groups passed`);

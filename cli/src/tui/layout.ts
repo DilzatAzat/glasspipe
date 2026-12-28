@@ -9,7 +9,7 @@ import type {
   RenderedViewport,
   WorkSceneInput,
 } from './canvasTypes.js';
-import { CellBuffer, drawBox, fitText, glyphFor, textWidth, type BoxStyle, type Tone } from './canvas.js';
+import { CellBuffer, cleanText, drawBox, fitText, glyphFor, textWidth, type BoxStyle, type Tone } from './canvas.js';
 import type { Board, Run, Snapshot, Step, View } from './model.js';
 
 /**
@@ -160,8 +160,10 @@ interface Route {
   dashed: boolean;
   active: boolean;
   label?: string;
-  /** Arrow direction when the route is a single cell. */
+  /** Arrow direction for the last cell (needed when the last move is not toward the card). */
   head?: 'r' | 'l' | 'u' | 'd';
+  /** Which side of the first cell faces the source card (default: behind the first move). */
+  tail?: 'r' | 'l' | 'u' | 'd';
 }
 
 function rasterize(points: Point[]): Point[] {
@@ -200,11 +202,11 @@ function paintRoute(buf: CellBuffer, route: Route) {
   for (let i = 0; i < cells.length - 1; i++) {
     let arms = dirOf(cells[i], cells[i + 1]);
     // The first cell continues the line out of the card it leaves.
-    arms += i ? dirOf(cells[i], cells[i - 1]) : opposite[arms];
+    arms += i ? dirOf(cells[i], cells[i - 1]) : (route.tail ?? opposite[arms]);
     buf.line(cells[i][0], cells[i][1], glyphFor(arms, route.dashed), tone);
   }
   const last = cells[cells.length - 1];
-  buf.put(last[0], last[1], ARROW[dirOf(cells[cells.length - 2], last)], tone, 1);
+  buf.put(last[0], last[1], ARROW[route.head ?? dirOf(cells[cells.length - 2], last)], tone, 1);
 }
 
 /** Writes the edge label on the longest straight horizontal run that is still a plain line. */
@@ -222,16 +224,9 @@ function paintLabel(buf: CellBuffer, route: Route) {
     if (!best || len > best.len) best = { x: x0, y: ay, len };
   }
   if (!best || best.len < 4) return;
-  const full = route.label.trim();
-  let text = fitText(full, best.len - 2);
-  if (text !== full) {
-    // A cut label must keep at least three cells of real text, without a dangling space.
-    const kept = text.slice(0, -1).trimEnd();
-    if (textWidth(kept) < 3) return;
-    text = kept + '…';
-  }
+  const text = labelText(route.label, best.len - 2);
+  if (!text) return;
   const w = textWidth(text);
-  if (w < 2) return;
   const start = best.x + Math.floor((best.len - w) / 2);
   for (let i = -1; i <= w; i++) {
     const ch = buf.get(start + i, best.y);
@@ -240,11 +235,114 @@ function paintLabel(buf: CellBuffer, route: Route) {
   buf.text(start, best.y, text, route.active ? 'labelActive' : 'label');
 }
 
+/**
+ * Label as it will be shown in `room` cells: cleaned first (SGR, tabs, controls removed),
+ * and only marked `…` when the cleaned text really does not fit. A cut label keeps at
+ * least three cells of real text and never ends on half a surrogate pair or a space.
+ */
+export function labelText(raw: string | undefined, room: number) {
+  const full = cleanText(raw ?? '').trim();
+  if (!full || room < 2) return '';
+  if (textWidth(full) <= room) return full;
+  const cut = fitText(full, room);
+  const kept = cut.slice(0, -1).trimEnd();
+  if (textWidth(kept) < 3) return '';
+  return kept + '…';
+}
+
+/** Horizontal cells each route covers, used to keep labels off shared trunk segments. */
+function horizontalCells(route: Route) {
+  const set = new Set<string>();
+  const cells = rasterize(route.points);
+  for (let i = 1; i < cells.length; i++)
+    if (cells[i][1] === cells[i - 1][1]) {
+      set.add(`${cells[i - 1][0]},${cells[i - 1][1]}`);
+      set.add(`${cells[i][0]},${cells[i][1]}`);
+    }
+  return set;
+}
+
+/**
+ * Picks each label's segment from the cells only that route uses. When the only room left
+ * is shared, the highlighted route gets it, so a dim edge's verb never sits on the bright path.
+ */
+function paintLabels(buf: CellBuffer, routes: Route[]) {
+  const owners = new Map<string, Route[]>();
+  for (const r of routes) for (const k of horizontalCells(r)) owners.set(k, [...(owners.get(k) ?? []), r]);
+  // Highlighted labels claim space first.
+  const ordered = [...routes.filter((r) => r.active), ...routes.filter((r) => !r.active)];
+  const taken = new Set<string>();
+  for (const r of ordered) {
+    if (!r.label?.trim()) continue;
+    const mine = (x: number, y: number) => {
+      const k = `${x},${y}`;
+      const who = owners.get(k) ?? [];
+      return !taken.has(k) && (who.length === 1 || (r.active && who.every((o) => o === r || !o.active)));
+    };
+    let best: { x: number; y: number; len: number } | undefined;
+    for (let i = 1; i < r.points.length; i++) {
+      const [ax, ay] = r.points[i - 1];
+      const [bx, by] = r.points[i];
+      if (ay !== by) continue;
+      // Longest run of cells this route owns, one plain cell kept at each end.
+      let runStart = -1;
+      for (let x = Math.min(ax, bx) + 1; x <= Math.max(ax, bx); x++) {
+        const ok = x < Math.max(ax, bx) && mine(x, ay);
+        if (ok && runStart < 0) runStart = x;
+        if ((!ok || x === Math.max(ax, bx)) && runStart >= 0) {
+          const end = ok ? x : x - 1;
+          const len = end - runStart - 1;
+          if (!best || len > best.len) best = { x: runStart + 1, y: ay, len };
+          runStart = -1;
+        }
+      }
+    }
+    const text = best && best.len >= 2 ? labelText(r.label, best.len) : '';
+    if (best && text) {
+      const w = textWidth(text);
+      const start = best.x + Math.floor((best.len - w) / 2);
+      let clear = true;
+      for (let i = 0; i < w && clear; i++) {
+        const ch = buf.get(start + i, best.y);
+        if (ch !== '─' && ch !== '┄') clear = false;
+      }
+      if (clear) {
+        buf.text(start, best.y, text, r.active ? 'labelActive' : 'label');
+        for (let i = -1; i <= w; i++) taken.add(`${start + i},${best.y}`);
+        continue;
+      }
+    }
+    // No horizontal room (e.g. a bypass that runs down the side of a column): write the
+    // label beside the middle of its longest vertical leg, on empty cells only.
+    sideLabel(buf, r);
+  }
+}
+
+function sideLabel(buf: CellBuffer, r: Route) {
+  let leg: { x: number; y0: number; y1: number } | undefined;
+  for (let i = 1; i < r.points.length; i++) {
+    const [ax, ay] = r.points[i - 1];
+    const [bx, by] = r.points[i];
+    if (ax !== bx) continue;
+    const y0 = Math.min(ay, by) + 1,
+      y1 = Math.max(ay, by) - 1;
+    if (y1 >= y0 && (!leg || y1 - y0 > leg.y1 - leg.y0)) leg = { x: ax, y0, y1 };
+  }
+  if (!leg) return;
+  const y = Math.floor((leg.y0 + leg.y1) / 2);
+  const x = leg.x + 2;
+  let room = 0;
+  while (x + room < buf.width && buf.isEmpty(x + room, y) && room < 14) room++;
+  // Keep one empty cell after the label so it never touches the next column's lines.
+  const text = labelText(r.label, room - 1);
+  if (text) buf.text(x, y, text, r.active ? 'labelActive' : 'label');
+}
+
 function paintRoutes(buf: CellBuffer, routes: Route[]) {
   // Dim edges first so highlighted ones win at shared trunks and junctions.
   const ordered = [...routes.filter((r) => !r.active), ...routes.filter((r) => r.active)];
   for (const r of ordered) paintRoute(buf, r);
-  for (const r of ordered) paintLabel(buf, r);
+  paintLabels(buf, ordered);
 }
 
 const extent = (routes: Route[]) =>
@@ -297,6 +395,14 @@ function nearest(cards: CanvasCard[], from: CanvasCard, dir: NavDir, pool = card
   return best;
 }
 
+/** Card in `pool` whose vertical center is closest to `from`'s. */
+function closestY(from: CanvasCard, pool: CanvasCard[]) {
+  let best: CanvasCard | undefined;
+  for (const c of pool)
+    if (!best || Math.abs(centerY(c) - centerY(from)) < Math.abs(centerY(best) - centerY(from))) best = c;
+  return best;
+}
+
 function fillSpatial(cards: CanvasCard[]) {
   for (const c of cards)
     for (const dir of ['left', 'right', 'up', 'down'] as const) {
@@ -308,20 +414,35 @@ function fillSpatial(cards: CanvasCard[]) {
 
 // ---- Architecture -------------------------------------------------------------------------------
 
-/** Longest-path rank from the sources; cycles are cut where they are first met. */
+/**
+ * Longest-path rank from the sources. Cycles are cut deterministically: a depth-first walk
+ * in input order marks every edge into a node still on the walk's stack as a back edge, and
+ * ranks follow only the remaining (acyclic) edges. So in A ⇄ B, listed A first, A ranks
+ * before B and B → A is the return edge.
+ */
 function ranks(nodes: Step[], edges: Board['edges']) {
+  const outgoing = new Map<string, Board['edges']>();
+  for (const e of edges) outgoing.set(e.source, [...(outgoing.get(e.source) ?? []), e]);
+  const state = new Map<string, 1 | 2>();
+  const back = new Set<Board['edges'][number]>();
+  const visit = (id: string) => {
+    state.set(id, 1);
+    for (const e of outgoing.get(id) ?? []) {
+      const s = state.get(e.target);
+      if (s === 1) back.add(e);
+      else if (!s) visit(e.target);
+    }
+    state.set(id, 2);
+  };
+  for (const n of nodes) if (!state.has(n.id)) visit(n.id);
   const incoming = new Map<string, string[]>();
-  for (const e of edges) incoming.set(e.target, [...(incoming.get(e.target) ?? []), e.source]);
+  for (const e of edges) if (!back.has(e)) incoming.set(e.target, [...(incoming.get(e.target) ?? []), e.source]);
   const memo = new Map<string, number>();
-  const visiting = new Set<string>();
   const rank = (id: string): number => {
     const known = memo.get(id);
     if (known !== undefined) return known;
-    if (visiting.has(id)) return 0;
-    visiting.add(id);
     let r = 0;
     for (const src of incoming.get(id) ?? []) r = Math.max(r, rank(src) + 1);
-    visiting.delete(id);
     memo.set(id, r);
     return r;
   };
@@ -431,8 +552,17 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
     for (let ci = from; ci <= to; ci++) if (cardRows(ci).some(([a, b]) => y >= a && y <= b)) return false;
     return true;
   };
+  // Return lanes run below every card (first lane one row under the lowest bottom border),
+  // so a back edge never passes through a card and is never erased when cards are painted.
   let backLane = 0,
     loop = 0;
+  // Vertical channels just right of each column, shared by back edges and same-column bypasses.
+  const sideUsed = new Map<number, number>();
+  const sideX = (ci: number) => {
+    const k = sideUsed.get(ci) ?? 0;
+    sideUsed.set(ci, k + 1);
+    return colX[ci] + widths[ci] + 1 + Math.min(k, Math.max(0, gap - 4));
+  };
   const routes: Route[] = edges.map((e) => {
     const S = cardOf.get(e.source)!,
       T = cardOf.get(e.target)!;
@@ -470,22 +600,46 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
         (c) => c.col === S.col && c !== S && c !== T && c.y > Math.min(S.y, T.y) && c.y < Math.max(S.y, T.y),
       );
       const cx = S.x + Math.floor(S.width / 2);
-      if (!between && T.y > S.y) {
-        route.points = [[cx, T.y - 1]];
-        route.head = 'd';
-      } else if (!between) {
-        route.points = [[cx, S.y - 1]];
-        route.head = 'u';
+      const adjacent = !between && Math.abs(T.y - S.y) === S.height + vgap;
+      // A plain call between neighbours is one arrow in the gap; anything that needs a dashed
+      // line or a label goes round the side so the meaning stays visible.
+      if (adjacent && !route.dashed && !route.label?.trim()) {
+        route.points = [[cx, T.y > S.y ? T.y - 1 : S.y - 1]];
+        route.head = T.y > S.y ? 'd' : 'u';
       } else {
-        const rx = S.x + S.width + 2 + loop++ % 3;
+        const rx = sideX(S.col) + (loop++ % 2);
         route.points = [[S.x + S.width, sy], [rx, sy], [rx, ty], [T.x + T.width, ty]];
       }
     } else {
-      // Backward edge: drop below every card, run left, rise into the source of the flow.
-      const by = bottom + backLane++;
-      const sx = S.x + Math.floor(S.width / 2),
-        tx = T.x + Math.floor(T.width / 2);
-      route.points = [[sx, S.y + S.height], [sx, by], [tx, by], [tx, T.y + T.height]];
+      // Backward edge, on a lane one row below the lowest bottom port. Each end uses its
+      // card's bottom port when nothing sits under it in the column; otherwise it goes out
+      // (or in) through the free channel right of the column, so no card is crossed.
+      // Both ends use the cards' bottom ports, so they never meet a forward edge on a side.
+      // With a card below, the leg runs along the one-row gap under the card to the free
+      // channel right of the column, then down to the lane.
+      const lane = bottom + 1 + backLane++;
+      const hasBelow = (c: CanvasCard) => cards.some((o) => o.col === c.col && o.y > c.y);
+      const sx = S.x + Math.floor(S.width / 2) + 1,
+        tx = T.x + Math.floor(T.width / 2) - 1;
+      const gs = S.y + S.height,
+        gt = T.y + T.height;
+      const out: Point[] = hasBelow(S)
+        ? (() => {
+            const rx = sideX(S.col);
+            return [[sx, gs], [rx, gs], [rx, lane]];
+          })()
+        : [[sx, gs], [sx, lane]];
+      // Entering a card that has another card below it: come up the side channel and turn
+      // into the card's right edge with `◀`, since its bottom port faces that other card.
+      const into: Point[] = hasBelow(T)
+        ? (() => {
+            const rx = sideX(T.col);
+            return [[rx, lane], [rx, ty], [T.x + T.width, ty]];
+          })()
+        : [[tx, lane], [tx, gt]];
+      route.points = [...out, ...into];
+      route.tail = 'u';
+      route.head = hasBelow(T) ? 'l' : 'u';
     }
     return route;
   });
@@ -523,21 +677,16 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
     const i = col.indexOf(card);
     if (i > 0) card.neighbors.up = col[i - 1].id;
     if (i + 1 < col.length) card.neighbors.down = col[i + 1].id;
-    const pick = (ids: string[], dir: 1 | -1) => {
-      const cands = ids.map((id) => cardOf.get(id)!).filter((c) => (c.col - card.col) * dir > 0);
-      cands.sort(
-        (a, b) =>
-          Math.abs(a.col - card.col) - Math.abs(b.col - card.col) ||
-          Math.abs(centerY(a) - centerY(card)) - Math.abs(centerY(b) - centerY(card)),
-      );
-      return cands[0];
+    // ←/→ always step into the adjacent column, so no column can be skipped over by a long
+    // edge. Inside that column, a connected card wins, otherwise the nearest one.
+    const step = (dir: 1 | -1, linked: string[]) => {
+      const next = byCol[card.col + dir];
+      if (!next?.length) return undefined;
+      const peers = next.filter((c) => linked.includes(c.id));
+      return nearest(cards, card, dir > 0 ? 'right' : 'left', peers.length ? peers : next) ?? closestY(card, peers.length ? peers : next);
     };
-    const right =
-      pick(edges.filter((e) => e.source === card.id).map((e) => e.target), 1) ??
-      nearest(cards, card, 'right', byCol.slice(card.col + 1).find((c) => c.length) ?? []);
-    const left =
-      pick(edges.filter((e) => e.target === card.id).map((e) => e.source), -1) ??
-      nearest(cards, card, 'left', [...byCol.slice(0, card.col)].reverse().find((c) => c.length) ?? []);
+    const right = step(1, edges.filter((e) => e.source === card.id).map((e) => e.target));
+    const left = step(-1, edges.filter((e) => e.target === card.id).map((e) => e.source));
     if (right) card.neighbors.right = right.id;
     if (left) card.neighbors.left = left.id;
   }
@@ -571,6 +720,50 @@ interface TreeNode {
   card?: CanvasCard;
 }
 
+/**
+ * Routes for merge edges (a second way into a step that already has a tree parent). Each
+ * runs from the source's right edge through the gap left of the target's column and enters
+ * with `▶`. A merge whose path would cross another card is not drawn; its count lands in
+ * `blocked` so the target card can show `汇入N` instead.
+ */
+function planMerges(merges: Board['edges'], all: TreeNode[], selected: string, blocked: Map<string, number>) {
+  const cards = all.map((t) => t.card!);
+  const byId = new Map(all.map((t) => [t.node.id, t.card!]));
+  const overlaps = (x0: number, x1: number, y0: number, y1: number, skip: CanvasCard[]) =>
+    cards.some(
+      (c) =>
+        !skip.includes(c) &&
+        x0 <= c.x + c.width - 1 &&
+        x1 >= c.x &&
+        y0 <= c.y + c.height - 1 &&
+        y1 >= c.y,
+    );
+  const routes: Route[] = [];
+  merges.forEach((e, k) => {
+    const S = byId.get(e.source),
+      T = byId.get(e.target);
+    if (!S || !T) return;
+    const sy = S.y + 1,
+      ty = T.y + 1;
+    const chan = T.x - 2 - (k % 2);
+    const clear =
+      T.x > S.x + S.width + 3 &&
+      !overlaps(S.x + S.width, chan, sy, sy, [S, T]) &&
+      !overlaps(chan, chan, Math.min(sy, ty), Math.max(sy, ty), [S, T]);
+    if (!clear) {
+      blocked.set(e.target, (blocked.get(e.target) ?? 0) + 1);
+      return;
+    }
+    routes.push({
+      points: [[S.x + S.width, sy], [chan, sy], [chan, ty], [T.x - 1, ty]],
+      dashed: e.kind === 'guard',
+      active: e.source === selected || e.target === selected,
+      label: e.label,
+    });
+  });
+  return routes;
+}
+
 export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
   const { snapshot: s, board } = input;
   const VW = Math.max(1, input.viewportWidth);
@@ -582,47 +775,93 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
   const collapsed = (n: Step) =>
     input.collapsedIds.has(n.id) || input.collapsedIds.has(`${board.board_id}:${n.id}`);
 
-  // Tree: normal edges first, guard bypasses after them; each node is placed once.
+  // Outgoing edges: normal ones first, guard bypasses after them.
   const out = new Map<string, Board['edges']>();
   for (const e of edges) out.set(e.source, [...(out.get(e.source) ?? []), e]);
   for (const [k, list] of out)
     out.set(k, [...list.filter((e) => e.kind !== 'guard'), ...list.filter((e) => e.kind === 'guard')]);
   const hasIncoming = new Set(edges.map((e) => e.target));
+
+  // 1. Starting points: real roots, then one node per cycle-only component.
+  const starts: Step[] = nodes.filter((n) => !hasIncoming.has(n.id));
+  {
+    const seen = new Set<string>();
+    const reach = (id: string) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      for (const e of out.get(id) ?? []) reach(e.target);
+    };
+    starts.forEach((n) => reach(n.id));
+    for (const n of nodes)
+      if (!seen.has(n.id)) {
+        starts.push(n);
+        reach(n.id);
+      }
+  }
+  // 2. Visible set: everything reachable from a start through nodes that are not collapsed.
+  //    A step stays visible as long as any open path leads to it (merge edges included).
+  const visible = new Set<string>();
+  const openWalk = (id: string) => {
+    if (visible.has(id)) return;
+    visible.add(id);
+    if (collapsed(byId.get(id)!)) return;
+    for (const e of out.get(id) ?? []) openWalk(e.target);
+  };
+  starts.forEach((n) => openWalk(n.id));
+  // 3. Spanning tree over the visible set: each node keeps its first parent (in BFS order,
+  //    normal edges before guards); other visible-to-visible edges are drawn as merges.
   const placed = new Set<string>();
-  const countAll = (id: string, seen = new Set<string>()): number => {
-    let n = 0;
-    for (const e of out.get(id) ?? []) {
-      if (seen.has(e.target) || placed.has(e.target)) continue;
-      seen.add(e.target);
-      n += 1 + countAll(e.target, seen);
+  const merges: Board['edges'] = [];
+  const roots: TreeNode[] = [];
+  const queue: TreeNode[] = [];
+  for (const n of starts) {
+    if (!visible.has(n.id) || placed.has(n.id)) continue;
+    placed.add(n.id);
+    const t: TreeNode = { node: n, depth: 0, children: [], hidden: 0, slot: 0 };
+    roots.push(t);
+    queue.push(t);
+  }
+  const branches = new Map<string, number>();
+  while (queue.length) {
+    const t = queue.shift()!;
+    const list = out.get(t.node.id) ?? [];
+    branches.set(t.node.id, list.length);
+    if (collapsed(t.node)) continue;
+    for (const e of list) {
+      if (!visible.has(e.target)) continue;
+      if (placed.has(e.target)) {
+        merges.push(e);
+        continue;
+      }
+      placed.add(e.target);
+      const child: TreeNode = { node: byId.get(e.target)!, depth: t.depth + 1, children: [], hidden: 0, parent: t, slot: 0 };
+      t.children.push({ tree: child, label: e.label, guard: e.kind === 'guard' });
+      queue.push(child);
     }
+  }
+  // 4. Hidden count: descendants of a collapsed step that no open path reaches. A step
+  //    hidden behind several collapsed steps is counted once, under the first in tree order.
+  const counted = new Set<string>();
+  const hiddenBelow = (id: string) => {
+    let n = 0;
+    const go = (from: string) => {
+      for (const e of out.get(from) ?? [])
+        if (!visible.has(e.target) && !counted.has(e.target)) {
+          counted.add(e.target);
+          n++;
+          go(e.target);
+        }
+    };
+    go(id);
     return n;
   };
-  const build = (node: Step, depth: number, parent?: TreeNode): TreeNode => {
-    placed.add(node.id);
-    const t: TreeNode = { node, depth, children: [], hidden: 0, parent, slot: 0 };
-    if (collapsed(node)) {
-      t.hidden = countAll(node.id);
-      // Hidden descendants stay out of the orphan pass below.
-      const mark = (id: string) => {
-        for (const e of out.get(id) ?? [])
-          if (!placed.has(e.target)) {
-            placed.add(e.target);
-            mark(e.target);
-          }
-      };
-      mark(node.id);
-      return t;
-    }
-    for (const e of out.get(node.id) ?? []) {
-      if (placed.has(e.target)) continue;
-      t.children.push({ tree: build(byId.get(e.target)!, depth + 1, t), label: e.label, guard: e.kind === 'guard' });
-    }
-    return t;
+  const walkAll = (t: TreeNode, f: (t: TreeNode) => void) => {
+    f(t);
+    t.children.forEach((c) => walkAll(c.tree, f));
   };
-  const roots: TreeNode[] = [];
-  for (const n of nodes) if (!hasIncoming.has(n.id) && !placed.has(n.id)) roots.push(build(n, 0));
-  for (const n of nodes) if (!placed.has(n.id)) roots.push(build(n, 0));
+  roots.forEach((r) => walkAll(r, (t) => (t.hidden = collapsed(t.node) ? hiddenBelow(t.node.id) : 0)));
+  // Merges the wide layout cannot draw without crossing a card; their target says `汇入N`.
+  const blockedMerges = new Map<string, number>();
   const all: TreeNode[] = [];
   const walk = (t: TreeNode) => {
     all.push(t);
@@ -630,11 +869,19 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
   };
   roots.forEach(walk);
   const selected = input.selectedId && all.some((t) => t.node.id === input.selectedId) ? input.selectedId : all[0].node.id;
+  // Branch steps show how many ways they go (`◇2`); collapsed steps show what is folded away
+  // (`▸3`). Neither looks like the blue drill-down count (`+N`) from a child board.
   const badgesOf = (t: TreeNode) => {
     const list = nodeBadges(s, board, t.node);
     const effect = effectBadge(t.node);
     if (effect) list.push(effect);
-    if (t.hidden) list.push({ text: `+${t.hidden}`, tone: 'branch' });
+    const ways = branches.get(t.node.id) ?? 0;
+    // Collapsed: `▸N` counts only steps no open path still reaches (`▸` alone when every
+    // child stays visible through another branch). Expanded: `N路` = number of ways out.
+    if (collapsed(t.node) && ways) list.push({ text: t.hidden ? `▸${t.hidden}` : '▸', tone: 'branch' });
+    else if (ways > 1) list.push({ text: `${ways}路`, tone: 'branch' });
+    const blocked = blockedMerges.get(t.node.id);
+    if (blocked) list.push({ text: `汇入${blocked}`, tone: 'branch' });
     return list;
   };
   const contentOf = (t: TreeNode) => {
@@ -668,12 +915,19 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
       const indent = Math.min(t.depth, 4) * 2;
       if (t.parent) {
         const link = t.parent.children.find((c) => c.tree === t)!;
+        // Other ways into this step (merges) are named on the same link line: `▼ 已提交 · 也来自 B`.
+        const also = merges
+          .filter((e) => e.target === t.node.id)
+          .map((e) => label(byId.get(e.source)!));
         links.push({
           x: indent + 1,
           y,
           guard: link.guard,
-          active: t.node.id === selected || t.parent.node.id === selected,
-          text: link.label,
+          active:
+            t.node.id === selected ||
+            t.parent.node.id === selected ||
+            merges.some((e) => e.target === t.node.id && e.source === selected),
+          text: [link.label, also.length ? `也来自 ${also.join('、')}` : ''].filter(Boolean).join(' · ') || undefined,
         });
         y += 1;
       } else if (i) y += 1;
@@ -706,16 +960,21 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
     return makeScene('journey', buf, cards, hits, selected);
   }
 
-  // Wide: left-to-right tree. Each leaf takes one slot; a parent sits on its first child's row.
+  // Wide: left-to-right tree. Each leaf takes one slot; a parent sits on its first normal
+  // child's row. A parent whose only children are guards keeps a row of its own, and the
+  // guards leave from below it through a dashed elbow.
   let slot = 0;
   const assign = (t: TreeNode) => {
     if (!t.children.length) {
       t.slot = slot++;
       return;
     }
+    // Children are ordered normal-first, so only a guard-only parent lacks a normal first child.
+    const guardOnly = t.children.every((c) => c.guard);
+    if (guardOnly) t.slot = slot++;
     t.children.forEach((c, i) => {
       assign(c.tree);
-      if (!i) t.slot = c.tree.slot;
+      if (!i && !guardOnly) t.slot = c.tree.slot;
     });
   };
   roots.forEach(assign);
@@ -777,11 +1036,19 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
       const tone: Tone = activeParent || c.tree.node.id === selected ? 'edgeActive' : 'edge';
       for (let y = from + 1; y < to; y++) buf.line(trunk, y, c.guard ? '┆' : '│', tone);
     });
-    t.children.forEach((c, i) => {
+    // The trunk meets the parent row only when some child sits on it (a normal first child).
+    const reachesParentRow = first <= py;
+    if (!reachesParentRow) {
+      // Guard-only parent: a dashed drop from the card's right edge down to the first guard.
+      const tone: Tone = activeParent ? 'edgeActive' : 'edge';
+      buf.line(trunk, py, '╮', tone);
+      for (let y = py + 1; y < first; y++) buf.line(trunk, y, '┆', tone);
+    }
+    t.children.forEach((c) => {
       const y = rowOf(c.tree);
       const tone: Tone = activeParent || c.tree.node.id === selected ? 'edgeActive' : 'edge';
       let arms = 'r';
-      if (y > first) arms += 'u';
+      if (y > first || (!reachesParentRow && y === first)) arms += 'u';
       if (y < last) arms += 'd';
       if (y === py) arms += 'l';
       let glyph = glyphFor(arms);
@@ -791,10 +1058,14 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
       for (let x = trunk + 1; x < tx - 1; x++) buf.line(x, y, c.guard ? '┄' : '─', tone);
       buf.put(tx - 1, y, '▶', tone, 1);
       labels.push({ points: [[trunk, y], [tx - 1, y]], dashed: c.guard, active: tone === 'edgeActive', label: c.label });
-      void i;
     });
-    void last;
   }
+  // Merge edges: a second way into a step that already has a parent. They run from the
+  // source's right edge to a channel just left of the target, then in with `▶`.
+  // Drawn only when the path is free of other cards; otherwise the target shows `汇入N`
+  // (computed before the cards are painted, see blockedMerges).
+  const mergeRoutes = planMerges(merges, all, selected, blockedMerges);
+  for (const r of mergeRoutes) paintRoute(buf, r);
   for (const r of labels) paintLabel(buf, r);
   for (const t of all) {
     const c = t.card!;
@@ -847,11 +1118,18 @@ const STATUS: Record<string, Badge> = {
 const statusOf = (st: string): Badge => STATUS[st] ?? { text: '·', tone: 'muted' };
 const circled = (i: number) => (i < 20 ? String.fromCodePoint(0x2460 + i) : `${i + 1}.`);
 
-/** Card ids in the work scene: `run:<id>`, `phase:<i>`, `module:<i>` and `expand_spans`. */
+/**
+ * Card ids in the work scene. Modules are keyed by identity, not position, so a focused
+ * module stays the same module when the server reorders `touched_modules`:
+ * `module:<run>:<board>:<node>` (each part URI-encoded), with `#<n>` from the second
+ * occurrence of the same (board, node) within one run.
+ */
 export const workCardId = {
   run: (id: string) => `run:${id}`,
   phase: (i: number) => `phase:${i}`,
-  module: (i: number) => `module:${i}`,
+  module: (runId: string, boardId: string, nodeId: string, occurrence = 1) =>
+    `module:${encodeURIComponent(runId)}:${encodeURIComponent(boardId)}:${encodeURIComponent(nodeId)}` +
+    (occurrence > 1 ? `#${occurrence}` : ''),
   expand: 'expand_spans',
 } as const;
 
@@ -861,9 +1139,35 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
   const runs: Run[] = input.runs;
   if (!runs.length)
     return messageScene('work', VW, VH, '尚无运行记录', '在项目中启动 Claude Code 或 Codex，工作阶段会在这里更新');
+  // What is shown (the selected run and phase) is separate from what the keyboard is on
+  // (focusedId). Moving onto another run pill only focuses it; Enter or a click shows it.
   const run = runs.find((r) => r.id === input.selectedRunId) ?? runs[0];
   const phases = run.phases ?? [];
   const modules = run.touched_modules ?? [];
+  const spans = run.spans ?? [];
+  const selPhase = clamp(input.selectedPhaseIndex, 0, Math.max(0, phases.length - 1));
+  const wrapW = Math.max(24, VW);
+
+  // 1. Every card id and its target, before anything is drawn, so focus can be resolved.
+  type Slot = { id: string; target: HitTarget };
+  const runSlots: Slot[] = runs.map((r) => ({ id: workCardId.run(r.id), target: { kind: 'run', id: r.id } }));
+  const phaseSlots: Slot[] = phases.map((_, i) => ({ id: workCardId.phase(i), target: { kind: 'phase', index: i } }));
+  const seen = new Map<string, number>();
+  const moduleSlots: Slot[] = modules.map((m, i) => {
+    const key = `${m.board_id}\u0000${m.node_id}`;
+    const occ = (seen.get(key) ?? 0) + 1;
+    seen.set(key, occ);
+    return {
+      id: workCardId.module(run.id, m.board_id, m.node_id, occ),
+      target: { kind: 'module', board_id: m.board_id, node_id: m.node_id, index: i },
+    };
+  });
+  const ids = new Set([...runSlots, ...phaseSlots, ...moduleSlots].map((x) => x.id).concat(workCardId.expand));
+  // 2. Effective focus: the requested card if it still exists; otherwise the shown phase
+  //    (clamped), otherwise the shown run. Never an arbitrary first card.
+  const fallback = phases.length ? workCardId.phase(selPhase) : workCardId.run(run.id);
+  const focused = input.focusedId && ids.has(input.focusedId) ? input.focusedId : fallback;
+
   const cards: CanvasCard[] = [];
   const hits: WorldHit[] = [];
   type Draw = (buf: CellBuffer) => void;
@@ -872,8 +1176,27 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
     cards.push({ id, x, y, width, height, col, row, neighbors: {} });
     hits.push({ x, y, width, height, target });
   };
-  const wrapW = Math.max(24, VW);
   let maxX = 0;
+
+  /**
+   * A one-line pill. Shown items use the filled style; the keyboard focus gets `▸ … ◂` in
+   * place of the brackets (same width), so focus is visible in plain text too and the two
+   * can sit on different pills.
+   */
+  const pill = (buf: CellBuffer, x: number, y: number, w: number, text: string, opts: { shown: boolean; focus: boolean; tone: Tone; lead?: Badge }) => {
+    const frame: Tone = opts.focus ? 'selected' : opts.shown ? 'pillActive' : 'muted';
+    const body: Tone = opts.shown ? 'pillActive' : opts.tone;
+    buf.text(x, y, opts.focus ? '▸' : '[', frame);
+    let cx = x + 1;
+    buf.put(cx++, y, ' ', opts.shown ? 'pillActive' : undefined, 1);
+    if (opts.lead) {
+      cx += buf.text(cx, y, opts.lead.text, opts.shown ? 'pillActive' : opts.lead.tone);
+      buf.put(cx++, y, ' ', opts.shown ? 'pillActive' : undefined, 1);
+    }
+    cx += buf.text(cx, y, text, body, x + w - 2 - cx);
+    while (cx < x + w - 1) buf.put(cx++, y, ' ', opts.shown ? 'pillActive' : undefined, 1);
+    buf.text(x + w - 1, y, opts.focus ? '◂' : ']', frame);
+  };
 
   // Run selector pills, wrapped to the viewport width.
   let x = 0,
@@ -881,50 +1204,46 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
   runs.forEach((r, i) => {
     const st = statusOf(r.status);
     const text = fitText(`${r.harness} · ${r.title}`, 30);
-    const w = textWidth(text) + 4 + 2;
+    const w = textWidth(text) + textWidth(st.text) + 5;
     if (x && x + w > wrapW) {
       x = 0;
       y++;
     }
     const px = x,
       py = y,
-      active = r.id === run.id;
-    draws.push((buf) => {
-      buf.text(px, py, '[', active ? 'pillActive' : 'muted');
-      buf.text(px + 1, py, ` ${st.text} `, active ? 'pillActive' : st.tone);
-      buf.text(px + 4, py, text, active ? 'pillActive' : 'pill');
-      buf.text(px + 4 + textWidth(text), py, ' ]', active ? 'pillActive' : 'muted');
-    });
-    add(workCardId.run(r.id), px, py, w, 1, { kind: 'run', id: r.id }, i, 0);
+      id = runSlots[i].id;
+    draws.push((buf) => pill(buf, px, py, w, text, { shown: r.id === run.id, focus: id === focused, tone: 'pill', lead: st }));
+    add(id, px, py, w, 1, runSlots[i].target, i, 0);
     x += w + 1;
     maxX = Math.max(maxX, x);
   });
 
-  // Horizontal phase track: boxed phases joined by `──▶`.
+  // Horizontal phase track: boxed phases joined by `──▶`. The shown phase is bold; the
+  // keyboard focus, when it is on a different phase, gets a dashed frame of the same size.
   y += 2;
   const trackY = y;
-  const selPhase = clamp(input.selectedPhaseIndex, 0, Math.max(0, phases.length - 1));
-  if (!phases.length) {
-    draws.push((buf) => buf.text(0, trackY + 1, '等待首个工作阶段', 'muted'));
-  }
+  if (!phases.length) draws.push((buf) => buf.text(0, trackY + 1, '等待首个工作阶段', 'muted'));
   x = 0;
   phases.forEach((p, i) => {
     const st = statusOf(p.status);
     const title = `${circled(i)} ${PHASE_NAMES[p.kind] ?? p.title} ${st.text}`;
-    // Border corner + `─ ` + title + ` ─` + corner.
     const tw = textWidth(title) + 6;
     const w = clamp(textWidth(p.summary || '') + 4, tw, Math.max(tw, 26));
     const px = x,
-      active = i === selPhase;
+      shown = i === selPhase,
+      focus = phaseSlots[i].id === focused;
     draws.push((buf) => {
-      drawBox(buf, px, trackY, w, 3, active ? 'bold' : 'round', active ? 'selected' : 'border');
-      // Title sits in the top border: `╭─ ① 调研 ✓ ─╮`.
+      const style: BoxStyle = shown ? 'bold' : focus ? 'dashed' : 'round';
+      const tone: Tone = shown || focus ? 'selected' : 'border';
+      drawBox(buf, px, trackY, w, 3, style, tone);
       const name = `${circled(i)} ${PHASE_NAMES[p.kind] ?? p.title}`;
       buf.put(px + 2, trackY, ' ', undefined, 1);
-      const used = buf.text(px + 3, trackY, name, active ? 'title' : undefined);
+      const used = buf.text(px + 3, trackY, name, shown || focus ? 'title' : undefined);
       buf.put(px + 3 + used, trackY, ' ', undefined, 1);
       buf.text(px + 4 + used, trackY, st.text, st.tone);
       buf.put(px + 4 + used + textWidth(st.text), trackY, ' ', undefined, 1);
+      // Focus on the shown phase: `▸` marks it inside the bold box.
+      if (focus) buf.put(px + 1, trackY + 1, '▸', 'selected', 1);
       const summary = p.summary || p.title;
       if (summary) buf.text(px + 2, trackY + 1, fitText(summary, w - 4), 'muted', w - 4);
       if (i + 1 < phases.length) {
@@ -933,15 +1252,15 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
         buf.put(px + w + 2, trackY + 1, '▶', 'edge', 1);
       }
     });
-    add(workCardId.phase(i), px, trackY, w, 3, { kind: 'phase', index: i }, i, 1);
+    add(phaseSlots[i].id, px, trackY, w, 3, phaseSlots[i].target, i, 1);
     x += w + 3;
     maxX = Math.max(maxX, x - 3);
   });
 
   // Conclusion headline.
   y = trackY + 4;
-  const headline = run.macro_summary || run.title;
   const headY = y;
+  const headline = run.macro_summary || run.title;
   draws.push((buf) => buf.text(0, headY, fitText(headline, wrapW), 'title', wrapW));
 
   // Touched modules (jump to the map card) and the raw step toggle, wrapped.
@@ -950,7 +1269,7 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
   const leadY = y;
   draws.push((buf) => buf.text(0, leadY, lead, 'muted'));
   x = textWidth(lead) + 2;
-  const pillCards: { id: string; text: string; x: number; y: number; w: number; target: HitTarget; tone: Tone }[] = [];
+  const pills: { slot: Slot; text: string; x: number; y: number; w: number; tone: Tone }[] = [];
   modules.forEach((m, i) => {
     const text = `${fitText(m.title, 20)} · ${m.span_count} 步`;
     const w = textWidth(text) + 4;
@@ -958,88 +1277,107 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
       x = 2;
       y++;
     }
-    pillCards.push({
-      id: workCardId.module(i),
-      text,
-      x,
-      y,
-      w,
-      target: { kind: 'module', board_id: m.board_id, node_id: m.node_id, index: i },
-      tone: 'pill',
-    });
+    pills.push({ slot: moduleSlots[i], text, x, y, w, tone: 'pill' });
     x += w + 1;
   });
-  const spans = run.spans ?? [];
   const toggle = input.spansExpanded ? `▾ 收起 ${spans.length} 条明细` : `▸ 查看 ${spans.length} 条明细`;
-  const tw = textWidth(toggle) + 4;
-  if (x + tw > wrapW) {
+  const toggleW = textWidth(toggle) + 4;
+  if (x + toggleW > wrapW) {
     x = 2;
     y++;
   }
-  pillCards.push({ id: workCardId.expand, text: toggle, x, y, w: tw, target: { kind: 'expand_spans' }, tone: 'drill' });
-  const focused = input.focusedId && (input.focusedId === workCardId.expand || /^(run|phase|module):/.test(input.focusedId))
-    ? input.focusedId
-    : phases.length
-      ? workCardId.phase(selPhase)
-      : workCardId.run(run.id);
-  pillCards.forEach((p, i) => {
-    draws.push((buf) => {
-      const active = p.id === focused;
-      buf.text(p.x, p.y, '[', active ? 'pillActive' : 'muted');
-      buf.text(p.x + 1, p.y, ` ${p.text} `, active ? 'pillActive' : p.tone);
-      buf.text(p.x + p.w - 1, p.y, ']', active ? 'pillActive' : 'muted');
-    });
-    add(p.id, p.x, p.y, p.w, 1, p.target, i, 2 + p.y - leadY);
+  pills.push({ slot: { id: workCardId.expand, target: { kind: 'expand_spans' } }, text: toggle, x, y, w: toggleW, tone: 'drill' });
+  pills.forEach((p, i) => {
+    draws.push((buf) => pill(buf, p.x, p.y, p.w, p.text, { shown: false, focus: p.slot.id === focused, tone: p.tone }));
+    add(p.slot.id, p.x, p.y, p.w, 1, p.slot.target, i, 2 + p.y - leadY);
     maxX = Math.max(maxX, p.x + p.w);
   });
   y += 1;
 
-  // Raw steps, only when expanded.
+  // Raw steps, only when expanded: one line per step, then its input / output summaries
+  // (cleaned, wrapped to the width), indented under it.
   if (input.spansExpanded) {
+    const inner = Math.max(8, wrapW - 6);
     for (const sp of spans) {
       const st = statusOf(sp.status);
       const sy = y++;
       draws.push((buf) => {
         buf.text(2, sy, st.text, st.tone);
-        const rest = `${sp.tool_name} · ${sp.title}`;
-        buf.text(4, sy, fitText(rest, wrapW - 4), undefined, wrapW - 4);
+        buf.text(4, sy, fitText(`${sp.tool_name} · ${sp.title}`, wrapW - 4), undefined, wrapW - 4);
       });
+      for (const [tag, value] of [['输入', sp.input_summary], ['输出', sp.output_summary]] as const) {
+        const text = cleanText(value ?? '').trim();
+        if (!text) continue;
+        wrapCells(`${tag} ${text}`, inner).forEach((line) => {
+          const ly = y++;
+          draws.push((buf) => buf.text(6, ly, line, 'muted', inner));
+        });
+      }
     }
   }
 
   const buf = new CellBuffer(Math.max(VW, maxX), Math.max(1, y));
   for (const d of draws) d(buf);
+
   // Bands top to bottom: runs, phases, modules + toggle. ←/→ walk a band in reading order
-  // (wrapping lines included); ↑/↓ jump to the nearest card of the next band that has any.
+  // (wrapping lines included). ↑/↓ go to the nearest line above/below (inside the band, or
+  // the closest line of the next band), then to the card on that line nearest in x.
   const band = (c: CanvasCard) => (c.id.startsWith('run:') ? 0 : c.id.startsWith('phase:') ? 1 : 2);
   const bands = [0, 1, 2].map((b) => cards.filter((c) => band(c) === b).sort((a, z) => a.y - z.y || a.x - z.x));
-  const closest = (from: CanvasCard, pool: CanvasCard[]) =>
-    pool.reduce<CanvasCard | undefined>(
-      (best, c) =>
-        !best || Math.abs(centerX(c) - centerX(from)) + Math.abs(c.y - from.y) * 2 <
-          Math.abs(centerX(best) - centerX(from)) + Math.abs(best.y - from.y) * 2
-          ? c
-          : best,
+  const nearestX = (from: CanvasCard, line: CanvasCard[]) =>
+    line.reduce<CanvasCard | undefined>(
+      (best, c) => (!best || Math.abs(centerX(c) - centerX(from)) < Math.abs(centerX(best) - centerX(from)) ? c : best),
       undefined,
     );
+  const lineAt = (list: CanvasCard[], y0: number) => list.filter((o) => o.y === y0);
   for (const c of cards) {
     const b = band(c);
     const list = bands[b];
     const i = list.indexOf(c);
     if (i > 0) c.neighbors.left = list[i - 1].id;
     if (i + 1 < list.length) c.neighbors.right = list[i + 1].id;
-    // Within a wrapped band, ↑/↓ first move between its own lines.
-    const above = list.filter((o) => o.y < c.y);
-    const below = list.filter((o) => o.y > c.y);
-    const upPool = above.length ? above.filter((o) => o.y === Math.max(...above.map((a) => a.y))) : bands.slice(0, b).reverse().find((x) => x.length);
-    const downPool = below.length ? below.filter((o) => o.y === Math.min(...below.map((a) => a.y))) : bands.slice(b + 1).find((x) => x.length);
-    const up = upPool && closest(c, upPool);
-    const down = downPool && closest(c, downPool);
+    let aboveY = -Infinity,
+      belowY = Infinity;
+    for (const o of list) {
+      if (o.y < c.y && o.y > aboveY) aboveY = o.y;
+      if (o.y > c.y && o.y < belowY) belowY = o.y;
+    }
+    let upLine = aboveY > -Infinity ? lineAt(list, aboveY) : undefined;
+    let downLine = belowY < Infinity ? lineAt(list, belowY) : undefined;
+    if (!upLine) {
+      const prev = bands.slice(0, b).reverse().find((x) => x.length);
+      if (prev) upLine = lineAt(prev, Math.max(...prev.map((o) => o.y)));
+    }
+    if (!downLine) {
+      const next = bands.slice(b + 1).find((x) => x.length);
+      if (next) downLine = lineAt(next, Math.min(...next.map((o) => o.y)));
+    }
+    const up = upLine && nearestX(c, upLine);
+    const down = downLine && nearestX(c, downLine);
     if (up) c.neighbors.up = up.id;
     if (down) c.neighbors.down = down.id;
   }
-  const focusedId = cards.some((c) => c.id === focused) ? focused : cards[0]?.id;
-  return makeScene('work', buf, cards, hits, focusedId);
+  return makeScene('work', buf, cards, hits, focused);
+}
+
+/** Wraps cleaned text to `max` display cells per line, never splitting a grapheme. */
+function wrapCells(text: string, max: number) {
+  const lines: string[] = [];
+  let cur = '',
+    used = 0;
+  for (const { segment } of new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(text)) {
+    const w = textWidth(segment);
+    if (!w) continue;
+    if (used + w > max && cur) {
+      lines.push(cur);
+      cur = '';
+      used = 0;
+    }
+    cur += segment;
+    used += w;
+  }
+  if (cur) lines.push(cur);
+  return lines;
 }
 
 // ---- Camera & navigation ------------------------------------------------------------------------

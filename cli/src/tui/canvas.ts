@@ -187,42 +187,34 @@ export class CellBuffer {
     const lines: string[] = [];
     for (let j = 0; j < height; j++) {
       const row = this.rows[opts.scrollY + j];
-      let out = '',
-        open: Tone | undefined;
-      const style = (tone: Tone | undefined) => {
-        if (!opts.color || tone === open) return;
-        out += open ? '\x1b[0m' : '';
-        if (tone) out += `\x1b[${SGR[tone]}m`;
-        open = tone;
-      };
+      // Visible cells first, then trim trailing blanks once: color and plain output end at
+      // the same column, whatever style the trailing spaces had.
+      const cells: { ch: string; tone?: Tone }[] = [];
       for (let i = 0; i < width; ) {
         const cell = row?.[opts.scrollX + i];
-        if (!cell) {
-          style(undefined);
-          out += BLANK;
+        if (!cell || 'cont' in cell || (cell.width === 2 && i + 1 >= width)) {
+          // Empty, left half cut off by the window, or right half would overflow it.
+          cells.push({ ch: BLANK });
           i++;
           continue;
         }
-        if ('cont' in cell) {
-          // Left half is outside the window: show a space in its place.
-          style(undefined);
-          out += BLANK;
-          i++;
-          continue;
-        }
-        if (cell.width === 2 && i + 1 >= width) {
-          // Right half would fall outside the window.
-          style(undefined);
-          out += BLANK;
-          i++;
-          continue;
-        }
-        style(cell.tone);
-        out += cell.ch;
+        cells.push({ ch: cell.ch, tone: cell.tone });
         i += cell.width;
       }
-      style(undefined);
-      lines.push(out.replace(/ +$/, ''));
+      while (cells.length && cells[cells.length - 1].ch === BLANK) cells.pop();
+      let out = '',
+        open: Tone | undefined;
+      for (const c of cells) {
+        const tone = c.ch === BLANK && !opts.color ? undefined : c.tone;
+        if (opts.color && tone !== open) {
+          if (open) out += '\x1b[0m';
+          if (tone) out += `\x1b[${SGR[tone]}m`;
+          open = tone;
+        }
+        out += c.ch;
+      }
+      if (opts.color && open) out += '\x1b[0m';
+      lines.push(out);
     }
     return lines;
   }
