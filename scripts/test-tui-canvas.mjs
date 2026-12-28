@@ -1110,4 +1110,54 @@ const view = (scene, W, H, color = false, sx, sy) => {
   pass('Layout A WORK: six complete boxes at 140, selected detail/summary only when useful');
 }
 
+// ---- 8. Independent fan-outs in the same column -------------------------------------------------
+{
+  const fixture = (owners) => ({
+    ...arch,
+    nodes: [
+      ...[...new Set(owners)].sort().map((i) => n(`s${i}`, `源${i}`, 'gateway')),
+      ...owners.map((_, i) => n(`t${i}`, `目标${i}`, 'core')),
+    ],
+    edges: owners.map((owner, i) => ({ source: `s${owner}`, target: `t${i}`, label: `分支 ${i}` })),
+  });
+  const check = (board, width, step) => {
+    const sc = archScene(width, 18, 's0', board);
+    const lines = plain(view(sc, sc.worldWidth, sc.worldHeight, false, 0, 0));
+    const sources = sc.cards.filter((c) => c.col === 0);
+    const left = sources[0].x + sources[0].width;
+    const right = sc.cards.find((c) => c.col === 1).x;
+    const trunks = new Map();
+    for (const source of sources) {
+      const edges = board.edges.filter((e) => e.source === source.id);
+      const targets = edges.map((e) => sc.cards.find((c) => c.id === e.target));
+      // A non-branch row just inside the farthest elbow identifies this source's vertical leg.
+      const far = targets.reduce((a, b) => Math.abs(a.y - source.y) > Math.abs(b.y - source.y) ? a : b);
+      const y = far.y + 1 + Math.sign(source.y - far.y);
+      const xs = [];
+      for (let x = left + 2; x <= right - 4; x++) if (cellAt(lines, x, y) === '│') xs.push(x);
+      assert.equal(xs.length, 1, `${source.id}: expected one outer leg on ${lines[y]}`);
+      trunks.set(source.id, xs[0]);
+      if (width < 110) continue;
+      for (const [i, target] of targets.entries()) {
+        const row = lines[target.y + 1];
+        assert.match(cellAt(lines, xs[0], target.y + 1), /^[╭╰├┼]$/, `branch on ${source.id}'s own trunk`);
+        assert.ok(row.includes(`─${edges[i].label}─`), `label clear of trunk and border: ${row}`);
+        assert.equal(cellAt(lines, right - 1, target.y + 1), '▶');
+      }
+    }
+    const xs = [...trunks.values()].sort((a, b) => a - b);
+    assert.deepEqual(xs, sources.map((_, i) => left + 2 + i * step), `${width}: separate source trunks`);
+    if (width >= 110) {
+      // Source 1 faces target 5, but they belong to different fans. Their elbows must not join.
+      const y = sources.find((c) => c.id === 's1').y + 1;
+      assert.equal(cellAt(lines, xs[0] + 1, y), ' ', `unrelated branches joined: ${lines[y]}`);
+    }
+  };
+  const pair = fixture([1, 1, 0, 0, 0, 0]);
+  for (const width of [110, 140, 160]) check(pair, width, 2);
+  check(pair, 31, 1);
+  check(fixture([0, 0, 1, 1, 2, 2]), 31, 1);
+  pass('ARCH: interleaved fan-outs keep distinct source trunks and clean branch labels');
+}
+
 console.log(`\n${passed} groups passed`);

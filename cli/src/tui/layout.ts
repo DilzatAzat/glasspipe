@@ -500,6 +500,33 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
     else for (let ci = 1; ci < columns.length; ci++) sweep(ci, -1);
   }
 
+  // Only adjacent edges compete for fan-out branches. A shared target takes precedence:
+  // keep its trunk near the target, leaving the long labelled legs on the source side.
+  const incoming = new Map<string, number>();
+  const outgoing = new Map<string, number>();
+  for (const e of edges) {
+    if (colOf.get(e.target)! !== colOf.get(e.source)! + 1) continue;
+    incoming.set(e.target, (incoming.get(e.target) ?? 0) + 1);
+    outgoing.set(e.source, (outgoing.get(e.source) ?? 0) + 1);
+  }
+  const fanOut = (e: Board['edges'][number]) =>
+    colOf.get(e.target)! === colOf.get(e.source)! + 1 && (outgoing.get(e.source) ?? 0) > 1 && incoming.get(e.target) === 1;
+  const fanOutSources = new Set<string>();
+  const channelTargets = new Set<string>();
+  for (const e of edges) {
+    if (fanOut(e)) fanOutSources.add(e.source);
+    else if (colOf.get(e.source)! < colOf.get(e.target)!) channelTargets.add(e.target);
+  }
+  const lanes = columns.slice(0, -1).map((col, ci) => {
+    // Put the smaller fans inside: an outer fan can turn into a target on an inner
+    // source's row without running along that source's outgoing line.
+    const sources = col.nodes
+      .filter((n) => fanOutSources.has(n.id))
+      .sort((a, b) => outgoing.get(a.id)! - outgoing.get(b.id)!);
+    const targets = columns[ci + 1].nodes.filter((n) => channelTargets.has(n.id));
+    return { sources, targets };
+  });
+
   // Sizes: generous gaps (room for edge labels) on the wide strip, tighter when narrow.
   const content = (n: Step) => {
     const b = nodeBadges(s, board, n);
@@ -509,7 +536,10 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
     clamp(Math.max(...c.nodes.map(content), textWidth(c.title ?? '')) + 4, 12, 26),
   );
   let gap = 14;
-  const total = () => widths.reduce((a, b) => a + b, 0) + gap * (columns.length - 1);
+  // [source end + 2, target x - 4] has gap - 5 slots. Only widen the affected
+  // gutter if even single-cell spacing would force two sources onto the same trunk.
+  const gapAt = (ci: number) => Math.max(gap, lanes[ci].sources.length + 5);
+  const total = () => widths.reduce((a, b) => a + b, 0) + lanes.reduce((sum, _, ci) => sum + gapAt(ci), 0);
   for (const g of [12, 10, 8, 7]) if (total() > VW) gap = g;
   while (total() > VW && widths.some((w) => w > 12)) widths[widths.indexOf(Math.max(...widths))]--;
   if (columns.length > 1 && total() < VW) {
@@ -528,8 +558,19 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
   const top = columns.some((c) => c.title) ? 1 : 0;
   const cardH = top + tallest * 4 + (tallest - 1) <= VH ? 4 : 3;
   const vgap = 1;
-  const colX: number[] = [];
-  columns.forEach((_, i) => colX.push(i ? colX[i - 1] + widths[i - 1] + gap : 0));
+  const colX = [0];
+  const fanOutIndex = new Map<string, number>();
+  const channelIndex = new Map<string, number>();
+  lanes.forEach(({ sources, targets }, ci) => {
+    const space = gapAt(ci);
+    colX.push(colX[ci] + widths[ci] + space);
+    // Allocate from opposite ends, reserving at least the target-side channel at T.x - 3.
+    const slots = space - 4;
+    const step = 2 * sources.length - 1 + Math.max(1, targets.length) <= slots ? 2 : 1;
+    sources.forEach((n, i) => fanOutIndex.set(n.id, i * step));
+    const used = sources.length ? (sources.length - 1) * step + 1 : 0;
+    targets.forEach((n, i) => channelIndex.set(n.id, Math.min(i, slots - used - 1)));
+  });
   const stackH = (n: number) => n * cardH + (n - 1) * vgap;
 
   const cards: CanvasCard[] = [];
@@ -553,23 +594,6 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
   });
   const selected = input.selectedId && cardOf.has(input.selectedId) ? input.selectedId : columns[0].nodes[0].id;
 
-  // Only adjacent edges compete for fan-out branches. A shared target takes precedence:
-  // keep its trunk near the target, leaving the long labelled legs on the source side.
-  const incoming = new Map<string, number>();
-  const outgoing = new Map<string, number>();
-  for (const e of edges) {
-    if (colOf.get(e.target)! !== colOf.get(e.source)! + 1) continue;
-    incoming.set(e.target, (incoming.get(e.target) ?? 0) + 1);
-    outgoing.set(e.source, (outgoing.get(e.source) ?? 0) + 1);
-  }
-  const fanOut = (e: Board['edges'][number]) =>
-    colOf.get(e.target)! === colOf.get(e.source)! + 1 && (outgoing.get(e.source) ?? 0) > 1 && incoming.get(e.target) === 1;
-  const channelIndex = new Map<string, number>();
-  columns.forEach((col, ci) => {
-    let k = 0;
-    for (const n of col.nodes)
-      if (edges.some((e) => e.target === n.id && colOf.get(e.source)! < ci && !fanOut(e))) channelIndex.set(n.id, k++);
-  });
   const cardRows = (ci: number) =>
     cards.filter((c) => c.col === ci).map((c) => [c.y, c.y + c.height - 1] as const);
   const bottom = Math.max(...cards.map((c) => c.y + c.height));
@@ -600,8 +624,7 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
     const sy = S.y + 1,
       ty = T.y + 1;
     if (S.col < T.col) {
-      const room = Math.max(0, gap - 5);
-      const chan = fanOut(e) ? S.x + S.width + 2 : T.x - 3 - Math.min(channelIndex.get(T.id) ?? 0, room);
+      const chan = fanOut(e) ? S.x + S.width + 2 + fanOutIndex.get(S.id)! : T.x - 3 - channelIndex.get(T.id)!;
       if (T.col - S.col === 1 || free(sy, S.col + 1, T.col - 1)) {
         route.points = [[S.x + S.width, sy], [chan, sy], [chan, ty], [T.x - 1, ty]];
       } else {
