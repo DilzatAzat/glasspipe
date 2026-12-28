@@ -150,9 +150,10 @@ export const browserTransport: Transport = {
   },
 }
 
-// ---- IDE webview host (docs/CONTRACT.md §7.4.2) ----
-// The webview never talks to the daemon. Every read goes to the extension host,
-// which proxies a fixed set of GET routes for the project it bound itself.
+// ---- IDE webview host (docs/CONTRACT.md §7.4.2, §9) ----
+// The webview never talks to the daemon. Every request goes to the extension host, which
+// proxies a fixed set of GET reads and exactly five writes (§9.1: createRequest,
+// updateRequest, deleteRequest, rescan, deleteRun) for the project it bound itself.
 
 export type HostReadOp = 'boards' | 'file' | 'diff' | 'search' | 'activity' | 'requests' | 'runs' | 'run'
 export type HostMutateOp = 'createRequest' | 'updateRequest' | 'deleteRequest' | 'rescan' | 'deleteRun'

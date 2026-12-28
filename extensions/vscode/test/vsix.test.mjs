@@ -115,10 +115,12 @@ test('§9: the packaged sidebar bundle is the read-write build and the README no
   const js = [...zip.keys()].filter((n) => /^extension\/media\/web\/assets\/.+\.js$/.test(n))
   assert.equal(js.length, 1)
   const bundle = zip.get(js[0])().toString('utf8')
-  for (const op of ['createRequest', 'updateRequest', 'deleteRequest', 'rescan', 'deleteRun']) assert.ok(bundle.includes(op), op)
+  // §9.1: the same five writes on both sides of the bridge.
+  const ops = ['createRequest', 'updateRequest', 'deleteRequest', 'rescan', 'deleteRun']
+  for (const op of ops) assert.ok(bundle.includes(op), `web ${op}`)
   assert.ok(!bundle.includes('IDE_READ_ONLY'), 'read-only refusal removed')
   const extension = zip.get('extension/dist/extension.cjs')().toString('utf8')
-  for (const op of ['createRequest', 'updateRequest', 'deleteRequest', 'deleteRun']) assert.ok(extension.includes(op), `host ${op}`)
+  for (const op of ops) assert.ok(extension.includes(op), `host ${op}`)
   const readme = zip.get('extension/readme.md')().toString('utf8')
   assert.ok(!readme.includes('侧边栏只读'), 'README read-only wording removed')
   assert.ok(readme.includes('确认通过') && readme.includes('还要再改'))

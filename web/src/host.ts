@@ -9,7 +9,10 @@ export const useHost = () => useContext(HostContext)
  * Origin for copyable HTTP/MCP snippets. In the IDE this is the daemon's verified loopback
  * origin from the host, never the webview's own `vscode-webview://` origin.
  */
-export function useApiOrigin(transport: Transport = useHost()) {
+export function useApiOrigin(override?: Transport) {
+  // Always call useHost first so the hook order never depends on whether an override is passed.
+  const context = useHost()
+  const transport = override ?? context
   const [origin, setOrigin] = useState(() => transport.apiOrigin())
   useEffect(() => {
     setOrigin(transport.apiOrigin())

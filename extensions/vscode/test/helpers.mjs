@@ -31,6 +31,7 @@ export async function startDaemon() {
   const holds = new Set()
   let mismatch = false
   let writeMode = 'ok'
+  let writeError
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
     const entry = { method: req.method, url: req.url, path: url.pathname, query: url.searchParams, headers: req.headers, closed: false, body: '' }
@@ -49,6 +50,8 @@ export async function startDaemon() {
         if (!project) return send(400, { error: 'project required', code: 'PROJECT_REQUIRED' })
         if (writeMode === 'drop') return req.socket.destroy()
         if (writeMode === 'hold') return void holds.add(res)
+        // Fixed error reply: { status, body } where body may name any project or none.
+        if (writeError) return send(writeError.status, writeError.body)
         let parsed
         try {
           parsed = entry.body ? JSON.parse(entry.body) : undefined
@@ -107,6 +110,10 @@ export async function startDaemon() {
     /** 'ok' | 'hold' (never answer) | 'drop' (destroy the socket after reading the body). */
     setWriteMode(v) {
       writeMode = v
+    },
+    /** Answer every write with this { status, body } until cleared with undefined. */
+    setWriteError(v) {
+      writeError = v
     },
     release() {
       for (const res of holds) if (!res.writableEnded) res.end(JSON.stringify({ project_id: 'late' }))

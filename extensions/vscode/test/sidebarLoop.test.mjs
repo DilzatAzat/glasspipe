@@ -48,6 +48,13 @@ function fixture() {
     created_at: now,
     updated_at: now,
   }
+  const second = {
+    ...review,
+    id: 'R-3',
+    instruction: '统一错误提示文案',
+    revision: 5,
+    created_at: new Date(Date.now() - 1000).toISOString(),
+  }
   const run = {
     id: 'run-1',
     project_id: PROJECT,
@@ -88,7 +95,7 @@ function fixture() {
     node_freshness: {},
     cold_start: null,
     live_activity: null,
-    requests: [review],
+    requests: [review, second],
     runs: [run],
   }
 }
@@ -160,10 +167,15 @@ async function startDaemon() {
 }
 
 // The webview page: a relay between acquireVsCodeApi and the Node-side bridge.
-async function startHost(daemon) {
+async function startHost(daemon, { withoutOrigin = false } = {}) {
   const clients = new Set()
   const bridge = new Bridge({
     post: (m) => {
+      // An older host (or one that could not verify the port) sends no origin.
+      if (withoutOrigin && m?.type === 'state') {
+        m = { ...m }
+        delete m.origin
+      }
       for (const c of clients) c.write(`data: ${JSON.stringify(m)}\n\n`)
     },
     openSource() {},
@@ -259,9 +271,9 @@ test('IDE sidebar: request, review, rescan and run deletion all go through the h
   const rescan = page.getByRole('button', { name: '重新扫描代码线索' })
   assert.ok(await rescan.isVisible(), '重新扫描代码线索 visible')
   await rescan.click()
-  await page.waitForFunction(() => !document.querySelector('.popover.more'), null, { timeout: 5000 }).catch(() => {})
   await waitWrite(daemon, (w) => w.path === '/api/projects/rescan')
-  await page.keyboard.press('Escape')
+  // A successful rescan closes the menu; a failure would leave it open with the error.
+  await page.waitForFunction(() => !document.querySelector('.popover.more'), null, { timeout: 5000 })
 
   // Drawer: 提要求 → IntentComposer → 标记给 AI creates a request.
   await page.locator('.canvas button', { hasText: '登录校验' }).first().click()
@@ -290,9 +302,21 @@ test('IDE sidebar: request, review, rescan and run deletion all go through the h
   assert.ok(await drawer.getByRole('button', { name: '还要再改' }).isVisible(), '还要再改 visible')
   await drawer.locator('.diff, pre, code').filter({ hasText: '+new' }).first().waitFor({ timeout: 5000 })
   await drawer.getByRole('button', { name: '确认通过' }).click()
-  const approved = await waitWrite(daemon, (w) => w.method === 'PATCH')
-  assert.equal(approved.path, '/api/requests/R-1')
+  const approved = await waitWrite(daemon, (w) => w.method === 'PATCH' && w.path === '/api/requests/R-1')
   assert.deepEqual(approved.body, { state: 'done', expected_revision: 3 })
+
+  // 还要再改 → 确认退回 reopens the other review with the note appended.
+  // Still in review mode: pick the other pending item from the review selector.
+  await drawer.getByLabel('选择对比待办').selectOption('R-3')
+  await drawer.getByRole('button', { name: '还要再改' }).click()
+  await drawer.getByLabel('补充意见').fill('错误码也要显示')
+  await drawer.getByRole('button', { name: '确认退回' }).click()
+  const reopened = await waitWrite(daemon, (w) => w.method === 'PATCH' && w.path === '/api/requests/R-3')
+  assert.deepEqual(reopened.body, {
+    state: 'open',
+    instruction: '统一错误提示文案\n补充：错误码也要显示',
+    expected_revision: 5,
+  })
   await drawer.getByRole('button', { name: '关闭详情' }).click()
 
   // Work records: 删除工作记录 on a non-session run.
@@ -305,7 +329,7 @@ test('IDE sidebar: request, review, rescan and run deletion all go through the h
   const writes = daemon.writes()
   assert.deepEqual(
     writes.map((w) => `${w.method} ${w.path}`),
-    ['POST /api/projects/rescan', 'POST /api/requests', 'PATCH /api/requests/R-1', 'DELETE /api/runs/run-1'],
+    ['POST /api/projects/rescan', 'POST /api/requests', 'PATCH /api/requests/R-1', 'PATCH /api/requests/R-3', 'DELETE /api/runs/run-1'],
   )
   assert.ok(daemon.log.every((e) => e.project === PROJECT && e.origin === undefined), 'bound project, no Origin header')
   assert.deepEqual(external, [], 'webview made no requests of its own')
@@ -347,6 +371,41 @@ test('IDE sidebar: copyable Welcome / HarnessView snippets use the verified loop
   const harness = await page.locator('.harness-empty').innerText()
   assert.ok(harness.includes(`${origin}/api/runs?project_id=${PROJECT}`), harness)
   assert.ok(!harness.includes('vscode-webview'), 'HarnessView shows no webview origin')
+})
+
+test('IDE sidebar without a verified origin: no guessed address in any copyable text', async (t) => {
+  const daemon = await startDaemon()
+  const host = await startHost(daemon, { withoutOrigin: true })
+  const browser = await chromium.launch({ executablePath: browserPath() })
+  t.after(async () => {
+    await browser.close()
+    host.bridge.dispose()
+    host.server.closeAllConnections?.()
+    host.server.close()
+    daemon.server.close()
+  })
+  const context = await browser.newContext({ viewport: { width: 420, height: 900 } })
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: host.url })
+  const page = await context.newPage()
+  await page.goto(host.url)
+  await page.locator('header .project strong').waitFor({ timeout: 10000 })
+  // 提要求 → 复制: the prompt keeps the MCP check but drops the HTTP line.
+  await page.locator('.canvas button', { hasText: '登录校验' }).first().click()
+  const drawer = page.locator('.drawer')
+  await drawer.getByRole('button', { name: '提要求' }).click()
+  await drawer.getByLabel('修改要求').fill('检查提示')
+  await drawer.getByRole('button', { name: /复制/ }).first().click()
+  const copied = await page.evaluate(() => navigator.clipboard.readText())
+  assert.ok(copied.includes('get_cold_start_context'), copied)
+  for (const bad of ['若使用 HTTP', 'undefined', 'vscode-webview://', 'http://'])
+    assert.ok(!copied.includes(bad), `copied prompt has ${bad}: ${copied}`)
+  await drawer.getByRole('button', { name: '关闭详情' }).click()
+  // Writes still work without an origin: it only feeds copyable snippets.
+  await page.getByRole('button', { name: '更多' }).click()
+  await page.getByRole('button', { name: '重新扫描代码线索' }).click()
+  await waitWrite(daemon, (w) => w.path === '/api/projects/rescan')
+  const text = await page.locator('body').innerText()
+  assert.ok(!text.includes('vscode-webview') && !text.includes('undefined/'), 'page shows no guessed origin')
 })
 
 async function waitWrite(daemon, match, timeout = 5000) {

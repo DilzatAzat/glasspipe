@@ -27,4 +27,3 @@ export function browserPath() {
     }
   throw new Error('No Chromium found: run `npx playwright-core install chromium` or set PLAYWRIGHT_CHROMIUM')
 }
-

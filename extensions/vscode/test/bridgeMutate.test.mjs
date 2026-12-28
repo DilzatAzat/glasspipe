@@ -128,6 +128,66 @@ test('cross-project response to a write is refused with 409 PROJECT_MISMATCH', a
   assert.deepEqual([r.ok, r.status, r.error.code, r.error.retryable], [false, 409, 'PROJECT_MISMATCH', false])
 })
 
+test('P1-1: non-2xx replies are mapped by project: foreign → 409 PROJECT_MISMATCH, own or none → passed through', async (t) => {
+  const daemon = await startDaemon()
+  t.after(() => daemon.close())
+  const { bridge, bind, reply } = setup(daemon, 'proj-a')
+  bind()
+  const g = bridge.currentGeneration
+  const cases = [
+    // Another project's error body: never shown as if it were about our project.
+    [{ status: 409, body: { error: 'revision changed', code: 'REQUEST_REVISION_CONFLICT', project_id: 'proj-b' } }, [409, 'PROJECT_MISMATCH', false]],
+    [{ status: 404, body: { error: 'unknown', code: 'PROJECT_UNKNOWN', project_id: 'proj-b', retryable: true } }, [409, 'PROJECT_MISMATCH', false]],
+    [{ status: 503, body: { error: 'offline', code: 'PROJECT_OFFLINE', project_id: 'proj-b' } }, [409, 'PROJECT_MISMATCH', false]],
+    // Our own project's conflict passes through untouched.
+    [{ status: 409, body: { error: 'revision changed', code: 'REQUEST_REVISION_CONFLICT', project_id: 'proj-a' } }, [409, 'REQUEST_REVISION_CONFLICT', undefined]],
+    // Plain service errors may omit project_id (server/src/server.ts) and pass through.
+    [{ status: 503, body: { error: 'draining', code: 'DAEMON_DRAINING', retryable: true } }, [503, 'DAEMON_DRAINING', true]],
+    [{ status: 400, body: { error: 'bad', code: 'INVALID_INPUT' } }, [400, 'INVALID_INPUT', undefined]],
+  ]
+  for (const [i, [response, [status, code, retryable]]] of cases.entries()) {
+    daemon.setWriteError(response)
+    const before = daemon.requests.length
+    bridge.handle({ type: 'mutate', id: `e${i}`, generation: g, op: 'updateRequest', args: { request_id: 'R-1' }, body: { state: 'done', expected_revision: 3 } })
+    const r = await reply(`e${i}`)
+    assert.deepEqual([r.ok, r.status, r.error.code, r.error.retryable], [false, status, code, retryable], JSON.stringify(response))
+    assert.equal(r.project_id, 'proj-a')
+    await sleep(20)
+    assert.equal(daemon.requests.length, before + 1, `${code}: sent once, never retried`)
+  }
+  daemon.setWriteError(undefined)
+  // Reads follow the same rule: another project's error body is a mismatch, not its error.
+  daemon.setMismatch(false)
+  bridge.handle({ type: 'read', id: 'r404', generation: g, op: 'file', args: { path: 'missing.ts' } })
+  const own = await reply('r404')
+  assert.deepEqual([own.status, own.error.code], [404, 'NOT_FOUND'])
+})
+
+test('P2-1: createRequest and updateRequest without a body are refused with zero requests', async (t) => {
+  const daemon = await startDaemon()
+  t.after(() => daemon.close())
+  const { bridge, bind, reply } = setup(daemon)
+  bind()
+  const g = bridge.currentGeneration
+  bridge.handle({ type: 'mutate', id: 'c', generation: g, op: 'createRequest' })
+  bridge.handle({ type: 'mutate', id: 'u', generation: g, op: 'updateRequest', args: { request_id: 'R-1' } })
+  for (const id of ['c', 'u']) {
+    const r = await reply(id)
+    assert.deepEqual([r.ok, r.status, r.error.code], [false, 400, 'INVALID_INPUT'], id)
+  }
+  assert.equal(parseMessage({ type: 'mutate', id: 'x', generation: 1, op: 'createRequest' }).reason, 'createRequest needs a body')
+  assert.equal(parseMessage({ type: 'mutate', id: 'x', generation: 1, op: 'updateRequest', args: { request_id: 'R' } }).reason, 'updateRequest needs a body')
+  // Ops that take no body still accept its absence.
+  for (const m of [
+    { op: 'rescan' },
+    { op: 'deleteRun', args: { run_id: 'r' } },
+    { op: 'deleteRequest', args: { request_id: 'R' } },
+  ])
+    assert.equal(parseMessage({ type: 'mutate', id: 'x', generation: 1, ...m }).type, 'mutate', m.op)
+  await sleep(40)
+  assert.equal(daemon.requests.length, 0)
+})
+
 test('switching generation drops the reply to an in-flight write and aborts it', async (t) => {
   const daemon = await startDaemon()
   t.after(() => daemon.close())
@@ -140,6 +200,8 @@ test('switching generation drops the reply to an in-flight write and aborts it',
   assert.equal(bridge.openResources.requests, 1)
   bind('proj-b')
   await waitFor(() => bridge.openResources.requests === 0, { label: 'in-flight write released' })
+  // The old HTTP request must be torn down for real, not just forgotten by the bridge.
+  await waitFor(() => held.closed === true, { label: 'old write connection aborted' })
   daemon.release()
   await sleep(60)
   assert.equal(replies().filter((r) => r.id === 'old').length, 0, 'stale write reply dropped')

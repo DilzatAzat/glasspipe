@@ -3,12 +3,13 @@ import WebSocket from 'ws'
 import { guardSource, PathRejected, type GuardedSource } from './pathGuard'
 
 /**
- * Webview ↔ extension bridge (docs/CONTRACT.md §7.4.2).
+ * Webview ↔ extension bridge (docs/CONTRACT.md §7.4.2, §9).
  *
- * The webview can only ask for a fixed set of read-only GET routes. The host injects
- * the project it bound itself, tags everything with a generation, and drops stale
- * replies and events. Disposing releases this window's sockets and requests only;
- * the shared daemon is never stopped from here.
+ * The webview can ask for a fixed set of GET reads and exactly five writes (§9.1:
+ * createRequest, updateRequest, deleteRequest, rescan, deleteRun). The host injects
+ * the project it bound itself, tags everything with a generation, drops stale replies
+ * and events, and never retries a write whose outcome is unknown. Disposing releases
+ * this window's sockets and requests only; the shared daemon is never stopped from here.
  */
 
 export type HostReadOp = 'boards' | 'file' | 'diff' | 'search' | 'activity' | 'requests' | 'runs' | 'run'
@@ -90,6 +91,8 @@ type MutateSpec = {
   args: readonly string[]
   /** Allowed body fields; null means the op takes no body. */
   body: readonly string[] | null
+  /** The op needs a JSON object body; omitting it is refused before anything is sent. */
+  requiresBody?: boolean
 }
 /** §9: the only writes the sidebar may ask for. */
 const MUTATIONS: Record<HostMutateOp, MutateSpec> = {
@@ -98,12 +101,14 @@ const MUTATIONS: Record<HostMutateOp, MutateSpec> = {
     path: () => '/api/requests',
     args: [],
     body: ['board_id', 'node_id', 'error_case_index', 'scope_label', 'target_message', 'instruction'],
+    requiresBody: true,
   },
   updateRequest: {
     method: 'PATCH',
     path: (a) => `/api/requests/${encodeURIComponent(a.request_id)}`,
     args: ['request_id'],
     body: ['state', 'instruction', 'expected_revision'],
+    requiresBody: true,
   },
   deleteRequest: {
     method: 'DELETE',
@@ -211,7 +216,10 @@ export function parseMessage(raw: unknown): Inbound | Rejection {
         args[key] = value
       }
       for (const key of spec.args) if (!args[key]) return reject(`missing argument: ${key}`)
-      if (m.body === undefined) return { type: 'mutate', id, generation, op, args }
+      if (m.body === undefined) {
+        if (spec.requiresBody) return reject(`${op} needs a body`)
+        return { type: 'mutate', id, generation, op, args }
+      }
       if (spec.body === null) return reject(`${op} takes no body`)
       if (!isObject(m.body)) return reject('malformed body')
       for (const key of Object.keys(m.body)) {
@@ -489,6 +497,15 @@ export class Bridge {
           data = undefined
         }
         const status = response.statusCode ?? 0
+        const mismatch = () =>
+          done({
+            ok: false,
+            status: 409,
+            error: errorBody('PROJECT_MISMATCH', '项目不匹配。', req.write ? { retryable: false } : {}),
+          })
+        // Any reply that names another project, success or error, is not about our project (§9.1).
+        if (isObject(data) && typeof data.project_id === 'string' && data.project_id !== binding.project_id)
+          return mismatch()
         if (status < 200 || status >= 300) {
           const body = isObject(data) && typeof data.code === 'string' && typeof data.error === 'string'
           return done({
@@ -500,13 +517,8 @@ export class Bridge {
               : errorBody('HTTP_ERROR', `请求失败 (${status})`, req.write ? { retryable: false } : {}),
           })
         }
-        // Every project route echoes project_id; anything else is not our project.
-        if (!isObject(data) || data.project_id !== binding.project_id)
-          return done({
-            ok: false,
-            status: 409,
-            error: errorBody('PROJECT_MISMATCH', '项目不匹配。', req.write ? { retryable: false } : {}),
-          })
+        // Every project route echoes project_id on success; plain errors may omit it.
+        if (!isObject(data) || data.project_id !== binding.project_id) return mismatch()
         done({ ok: true, data })
       })
     })
