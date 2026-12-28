@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -45,7 +46,6 @@ function bounds(rows, w, h) {
   assert.equal(rows.length, h);
   for (const row of rows) {
     assert(displayWidth(row) <= w, `${displayWidth(row)} > ${w}: ${row}`);
-    assert.doesNotMatch(stripAnsi(row), banned);
     assert.doesNotMatch(stripAnsi(row), /[\x00-\x1f\x7f-\x9f]/);
   }
 }
@@ -59,7 +59,124 @@ function frames(state, expected) {
   ]) {
     const rows = render(state, w, h, true);
     bounds(rows, w, h);
-    if (expected) assert.match(stripAnsi(rows.join('\n')), expected);
+    // These fixtures contain neutral project text: check the TUI's own copy, not user content.
+    const text = stripAnsi(rows.join('\n'));
+    assert.doesNotMatch(text, banned);
+    if (expected) assert.match(text, expected);
+  }
+}
+
+// Project content is evidence: preserve the literals even when UI copy must not use them.
+async function originalText(snapshot, api) {
+  const terms = banned.source.split('|');
+  const content = terms.map((term) => `const msg = "${term}";`);
+  const changes = terms.flatMap((term) => [`-旧 ${term}`, `+新 ${term}`]);
+  const data = structuredClone(snapshot);
+  data.boards.journey.nodes[0].error_cases = terms.map((message) => ({ condition: '原文', message }));
+  data.runs[0].spans[0].output_summary = '输出：找不到锚点';
+  const state = new State(data, {
+    ...api,
+    file: async () => ({
+      kind: 'file',
+      content: [...content, '\t\x1b[31m文本\x1b[0m\u202e'].join('\n'),
+      start_line: 1,
+    }),
+    diff: async () => ({ stats: { additions: 7, deletions: 7 }, diff: changes.join('\n') }),
+  });
+  const check = async (key, expected) => {
+    await press(state, key);
+    for (const [w, h, color] of [
+      [56, 24, false],
+      [128, 36, true],
+    ]) {
+      const rows = render(state, w, h, color);
+      bounds(rows, w, h);
+      const lines = rows.map(stripAnsi);
+      for (const value of expected)
+        assert(
+          lines.some((line) => line.endsWith(value)),
+          value,
+        );
+    }
+  };
+  await check('e', ['输出：找不到锚点']);
+  await press(state, '2');
+  await check(
+    'd',
+    terms.map((term) => `原文 · ${term}`),
+  );
+  await check('v', [...content, '│   文本 ']);
+  await check('g', changes);
+  pass('verbatim source, both diff sides, error messages and span output; terminal controls removed');
+}
+
+async function clientLimits(snapshot) {
+  const baseline = { ...snapshot, stream_id: 'repaired', seq: 0 };
+  let response = baseline;
+  let reads = 0;
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/boards') {
+      reads++;
+      return res.end(JSON.stringify(response));
+    }
+    // Valid JSON at exactly 32 MiB and one UTF-8 byte over, without a Content-Length.
+    const body = JSON.stringify({ project_id: snapshot.project_id, hits: [], label: '中文' });
+    const space = Buffer.alloc(65536, 32);
+    let remaining = 32 * 1024 * 1024 + Number(url.searchParams.get('q')) - Buffer.byteLength(body);
+    while (remaining >= space.length) {
+      res.write(space);
+      remaining -= space.length;
+    }
+    res.write(space.subarray(0, remaining));
+    res.end(body);
+  });
+  const wss = new WS.WebSocketServer({ server });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const client = new Client(server.address().port, snapshot.project_id);
+  const seen = [],
+    status = [];
+  const feed = new LiveFeed(
+    client,
+    snapshot,
+    (s) => seen.push(s),
+    (ready) => status.push(ready),
+  );
+  const broken = (board) => ({ ...baseline.boards, live: board });
+  try {
+    const connected = once(wss, 'connection');
+    feed.start();
+    const [ws] = await connected;
+    for (const [seq, type, board] of [
+      [0, 'snapshot', { edges: [] }],
+      [1, 'board_updated', { nodes: [], edges: {} }],
+      [2, 'snapshot', null],
+    ]) {
+      response = { ...baseline, seq };
+      ws.send(JSON.stringify({ ...response, type, boards: broken(board) }));
+      await until('valid replacement snapshot', () => seen.length === seq + 1);
+      assert.deepEqual(seen.at(-1), { ...response, type: 'snapshot' });
+      assert.equal(reads, seq + 1);
+    }
+    ws.send(JSON.stringify({ ...baseline, seq: 3, type: 'requests_updated', requests: [] }));
+    await until('next delta on same socket', () => seen.at(-1)?.seq === 3);
+    assert.deepEqual(status, [true]);
+    assert.equal(reads, 3);
+    feed.close();
+    response = { ...baseline, boards: broken({ nodes: {}, edges: [] }) };
+    await assert.rejects(client.boards(), /快照不完整/);
+    pass('malformed first snapshot, board delta and later snapshot repaired by GET; bad HTTP board rejected');
+    assert.equal((await client.search('0')).label, '中文');
+    await assert.rejects(client.search('1'), /32 MB/);
+    pass('chunked HTTP response limit: 32 MiB accepted, one UTF-8 byte over rejected');
+  } finally {
+    feed.close();
+    client.close();
+    for (const ws of wss.clients) ws.terminate();
+    wss.close();
+    server.closeAllConnections();
+    server.close();
   }
 }
 
@@ -109,6 +226,17 @@ async function units() {
   ]);
   pass('CJK / emoji / ANSI / graphemes / split UTF-8 / split arrows / Esc / Ctrl-C / paste');
 
+  const events = [];
+  const controls = new Input((key) => events.push(key));
+  controls.push(Buffer.from('\x1b[<0;10;5M\x1b[<0;10;5m\x1b[>1;2:3c\x1b[=2 $x\x1bx\x1ba\x1b中'));
+  controls.push(Buffer.from('\x1b]11;rgb:ffff/0000/aaaa\x07\x1bPqax\x07'));
+  for (const byte of Buffer.from('\x1b[<35;1;2M\x1b]0;title x\x1b\\\x1bP1$rxy\x1b\\'))
+    controls.push(Buffer.from([byte]));
+  controls.push(Buffer.from('j\x1b[A\x1b[6~'));
+  assert.deepEqual(events, [{ text: 'j' }, 'up', 'pageDown']);
+  controls.dispose();
+  pass('SGR mouse, private CSI, OSC/DCS (BEL and split ST) and Meta chords emit no commands');
+
   const node = {
     id: 'login',
     title: '用户登录',
@@ -120,7 +248,7 @@ async function units() {
     ],
     error_cases: [
       { condition: '未填写', message: '请输入用户名' },
-      { condition: '错误', message: '密码错误' },
+      { condition: '错误', code: 'E401', message: '密码错误' },
     ],
   };
   const journey = {
@@ -168,7 +296,7 @@ async function units() {
   };
   const snapshot = {
     project_id: 'abc',
-    project_name: '测试🧑‍💻项目\x1b[2J锚点',
+    project_name: '测试🧑‍💻项目\x1b[2J',
     boards: { journey, live, form },
     runs: [run],
     node_freshness: {},
@@ -207,6 +335,8 @@ async function units() {
     updateRequest: async (m, state) => writes.push([m.revision, state]),
     rescan: async () => writes.push('R'),
   };
+  await originalText(snapshot, api);
+  await clientLimits(snapshot);
   const state = new State(snapshot, api);
   state.connected = true;
   assert.equal(state.view, 'work');
@@ -222,6 +352,7 @@ async function units() {
   await press(state, 'enter');
   assert.equal(state.view, 'journey');
   frames(state, /近期编辑/);
+  for (const width of [48, 56, 79]) assert.match(render(state, width, 24).at(-1), /q 退出$/);
   const tree = render(state, 56, 24).join('\n');
   for (const hint of ['AI 待确认', '↺ 回到首页', '⟳ 原地生效', '静默忽略', '规划中'])
     assert(tree.includes(hint), hint);
@@ -246,6 +377,13 @@ async function units() {
   const diff = render(state, 56, 24, true).join('\n');
   assert.match(diff, /\x1b\[32m\+新/);
   assert.match(diff, /\x1b\[31m-旧/);
+  const commands = new Input((key) => {
+    void state.handle(key);
+  });
+  commands.push(Buffer.from('\x1bx'));
+  commands.dispose();
+  assert.equal(state.panel.kind, 'diff');
+  assert.equal(writes.length, 0);
   state.update({ ...snapshot, requests: [{ ...snapshot.requests[0], revision: 5 }] });
   await press(state, 'x');
   assert.deepEqual(writes.pop(), [4, 'open']);
@@ -254,15 +392,39 @@ async function units() {
   await press(state, 'tab');
   await state.handle({ text: '请改成中文' });
   frames(state, /密码错误/);
+  frames(state, /范围：只改这条 E401 提示/);
   await press(state, 'enter');
   assert.deepEqual(writes.pop(), {
     board_id: 'journey',
     node_id: 'login',
     instruction: '请改成中文',
     error_case_index: 1,
-    scope_label: '提示 2',
+    scope_label: '只改这条 E401 提示',
     target_message: '密码错误',
   });
+  async function checkScope(label, tabs = 0) {
+    await press(state, 'r');
+    for (let i = 0; i < tabs; i++) await press(state, 'tab');
+    frames(state, new RegExp(`范围：${label}`));
+    await state.handle({ text: '调整' });
+    await press(state, 'enter');
+    assert.deepEqual(writes.pop(), {
+      board_id: 'journey',
+      node_id: state.row.node.id,
+      scope_label: label,
+      instruction: '调整',
+    });
+  }
+  await checkScope('全部 2 条提示', 3);
+  await press(state, 'down');
+  await checkScope('整个步骤');
+  state.update({ ...snapshot, node_freshness: { 'journey:home': { state: 'planned' } } });
+  await checkScope('实现该规划模块');
+  state.update(snapshot);
+  await press(state, 'down');
+  await press(state, 'down');
+  await checkScope('实现该规划模块');
+  await press(state, '2');
   await press(state, 'r');
   await press(state, 'tab');
   await state.handle({ text: '更正' });
@@ -358,6 +520,28 @@ async function units() {
   );
   feed.close();
   pass('duplicate / out-of-order / foreign frames ignored, retired stream and late gap GET discarded');
+
+  // A second frame can arrive while a damaged board is being reloaded. Do not
+  // briefly publish the stale replacement or start overlapping downloads.
+  const pending = [],
+    repaired = [];
+  const racing = new LiveFeed(
+    { project: snapshot.project_id, boards: () => new Promise((resolve) => pending.push(resolve)) },
+    snapshot,
+    (s) => repaired.push(s.seq),
+    () => {},
+  );
+  racing.accept({ ...snapshot, type: 'board_updated', seq: 8, boards: { journey: { edges: [] } } });
+  racing.accept({ ...snapshot, type: 'requests_updated', seq: 9 });
+  assert.equal(pending.length, 1);
+  pending.shift()({ ...snapshot, seq: 8 });
+  await until('newer recovery watermark', () => pending.length === 1);
+  assert.deepEqual(repaired, []);
+  pending.shift()({ ...snapshot, seq: 9 });
+  await until('caught up with newer frame', () => repaired.length > 0);
+  assert.deepEqual(repaired, [9]);
+  racing.close();
+  pass('concurrent updates during board repair coalesce; only the latest snapshot is published');
 
   const wss = new WS.WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(wss, 'listening');
@@ -455,7 +639,7 @@ for action in ['q','ctrl-c','SIGTERM','SIGINT']:
         assert b'\x1b[?1049h\x1b[?25l' in buf
         assert not termios.tcgetattr(slave)[3] & termios.ICANON
         if action=='q':
-            for key, label in [('d','请输入用户名'),('v','新版本'),('g','旧版本'),('r测试中文','测试中文'),('\x1b','真实流程')]:
+            for key, label in [('d','请输入用户名'),('v','新版本任务包'),('g','旧版本锚点'),('r测试中文','测试中文'),('\x1b','真实流程')]:
                 buf.clear()
                 os.write(master,key.encode())
                 wait_for(label.encode())
@@ -524,10 +708,10 @@ async function integration() {
     mkdirSync(repo);
     git('init', '-q');
     const path = '入口 文件.ts';
-    writeFileSync(join(repo, path), '// 文件\nexport const login = "旧版本";\n');
+    writeFileSync(join(repo, path), '// 文件\nexport const login = "旧版本锚点";\n');
     git('add', '--', path);
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'initial');
-    writeFileSync(join(repo, path), '// 文件\nexport const login = "新版本";\n');
+    writeFileSync(join(repo, path), '// 文件\nexport const login = "新版本任务包";\n');
     const before = tree(repo);
     assert.match(cli(['tui', repo], 2), /--once/);
     for (const bad of [
@@ -590,7 +774,7 @@ async function integration() {
           id: 'login',
           title: '登录账户',
           anchors: [{ path, symbol: 'login' }],
-          error_cases: [{ condition: '未填写', message: '请输入用户名' }],
+          error_cases: [{ condition: '未填写', code: 'E400', message: '请输入用户名' }],
         },
       ],
       edges: [],
@@ -605,7 +789,7 @@ async function integration() {
     assert((await api.search('登录账户')).hits.some((h) => h.node_id === 'login'));
     const { request: created } = await api.createRequest({
       ...target,
-      scope_label: '提示 1',
+      scope_label: '只改这条 E400 提示',
       error_case_index: 0,
       target_message: '请输入用户名',
       instruction: '改进提示',
@@ -692,6 +876,7 @@ async function integration() {
     assert.match(out, /真实流程/);
     assert.match(out, /登录账户/);
     assert.doesNotMatch(out, /\x1b/);
+    assert.doesNotMatch(out, banned);
     bounds(out.slice(0, -1).split('\n'), 80, 28);
     assert.match(cli(['tui', '--once', '--view', 'arch'], 0, repo), /▸3 系统架构/);
     tty(env, bin, repo);

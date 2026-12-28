@@ -27,7 +27,7 @@ export interface Step {
   assignee?: string;
   trace?: { stage: string; title: string; detail?: string }[];
   anchors?: Source[];
-  error_cases?: { condition: string; message: string }[];
+  error_cases?: { condition: string; code?: string; message: string }[];
 }
 export interface Board {
   board_id: string;
@@ -193,12 +193,15 @@ export function marks(s: Snapshot, board: Board, node: Step) {
     (r) => r.board_id === board.board_id && r.node_id === node.id && r.state !== 'done',
   );
 }
+export function planned(s: Snapshot, b: Board, n: Step) {
+  return n.planned || s.node_freshness[nodeKey(b, n)]?.state === 'planned';
+}
 export function badges(s: Snapshot, b: Board, n: Step) {
   const key = nodeKey(b, n);
   const live = s.live_activity?.node_matches[key];
   const tasks = marks(s, b, n);
   return [
-    n.planned || s.node_freshness[key]?.state === 'planned' ? '规划中' : '',
+    planned(s, b, n) ? '规划中' : '',
     n.state_effect === 'return'
       ? `↺ 回到${n.return_target || '上一步'}`
       : n.state_effect === 'inline'

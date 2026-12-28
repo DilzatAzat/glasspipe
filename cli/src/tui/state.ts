@@ -7,6 +7,7 @@ import {
   mapRows,
   marks,
   nodeKey,
+  planned,
   root,
   views,
   workRows,
@@ -80,6 +81,17 @@ export class State {
   get review() {
     const reviews = this.reviews;
     return reviews.find((r) => r.id === this.reviewId) ?? reviews[0];
+  }
+  // Scope 0 covers the whole step; Tab cycles through individual messages and back.
+  get scopeLabel() {
+    const p = this.panel;
+    if (p?.kind !== 'compose') return '';
+    const { board, node } = p.target;
+    const cases = node.error_cases ?? [];
+    const single = cases[p.scope - 1];
+    if (single) return `只改这条 ${single.code || ''} 提示`;
+    if (cases.length > 1) return `全部 ${cases.length} 条提示`;
+    return planned(this.data, board, node) ? '实现该规划模块' : '整个步骤';
   }
   get editing() {
     return this.panel?.kind === 'compose' || (this.panel?.kind === 'search' && !this.panel.hits);
@@ -268,7 +280,12 @@ export class State {
         const { board, node } = p.target;
         const error = node.error_cases?.[p.scope - 1];
         const current = this.row?.node?.error_cases?.[p.scope - 1];
-        if (error && (error.message !== current?.message || error.condition !== current.condition)) {
+        if (
+          error &&
+          (error.message !== current?.message ||
+            error.condition !== current.condition ||
+            error.code !== current.code)
+        ) {
           this.notice = '提示已变化，请重新选择范围或按 Esc 重新编辑';
           return;
         }
@@ -278,7 +295,7 @@ export class State {
               board_id: board.board_id,
               node_id: node.id,
               instruction: p.text.trim(),
-              scope_label: error ? `提示 ${p.scope}` : '整个步骤',
+              scope_label: this.scopeLabel,
               ...(error && { error_case_index: p.scope - 1, target_message: error.message }),
             }),
           '已提交修改要求',

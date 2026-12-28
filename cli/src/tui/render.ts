@@ -14,14 +14,7 @@ const line = (text: string, tone?: string): Line => ({ text, tone });
 function clean(s: string) {
   return stripAnsi(s)
     .replace(/\t/g, '  ')
-    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ')
-    .replace(/锚\u70b9/g, '代码位置')
-    .replace(/处待\u6838对/g, '处需复查')
-    .replace(/定位\u5931效/g, '位置已变化')
-    .replace(/扫描\u53d1现/g, '识别到')
-    .replace(/分支\u7eed接/g, '后续分支')
-    .replace(/任务\u5305/g, '工作项')
-    .replace(/存为\u5907忘/g, '记录');
+    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ');
 }
 const fit = (s: string, width: number) => truncateWidth(clean(s), width);
 const wrap = (s: string, width: number, tone?: string) =>
@@ -147,9 +140,9 @@ function secondary(s: State, width: number, height: number) {
     if (p.kind === 'compose') {
       const n = p.target.node;
       body.push(line(n.title, cyan), line('Tab 切换范围 · Enter 提交 · Esc 取消', dim));
-      body.push(
-        ...wrap(`范围：${n.error_cases?.[p.scope - 1]?.message ?? '整个步骤'}`, width, gold).slice(0, 3),
-      );
+      const selectedCase = n.error_cases?.[p.scope - 1];
+      body.push(...wrap(`范围：${s.scopeLabel}`, width, gold));
+      if (selectedCase) body.push(...wrap(selectedCase.message, width).slice(0, 3));
     } else if (p.hits) {
       const count = Math.max(1, height - 3);
       const start = clamp(p.index - Math.floor(count / 2), p.hits.length - count);
@@ -248,7 +241,7 @@ export function render(s: State, cols: number, rows: number, color = false): str
     paint(
       line(
         cols < 80 && !s.panel
-          ? `d 详情 v 源码 g 差异${s.data.is_demo ? '' : ' r 提要求'} / 搜索 ? 帮助 q 退`
+          ? `d详情 v源码 g差异${s.data.is_demo ? '' : ' r提要求'} /搜索 ?帮助 q 退出`
           : footer,
         cyan,
       ),

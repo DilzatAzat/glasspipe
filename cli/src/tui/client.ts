@@ -1,7 +1,9 @@
 import { request } from 'node:http';
 import WebSocket from 'ws';
-import { host, origin } from '../control.js';
+import { CliError, host, origin } from '../control.js';
 import type { Snapshot, Source, Draft, Diff, Hit, Mark, Preview } from './model.js';
+
+const maxResponseBytes = 32 * 1024 * 1024;
 
 export class ApiError extends Error {
   constructor(
@@ -40,15 +42,21 @@ export class Client {
           headers: { Host: `${host}:${this.port}`, ...(body && { 'Content-Type': 'application/json' }) },
         },
         (res) => {
-          let raw = '';
-          res.setEncoding('utf8');
-          res.on('data', (chunk) => {
-            raw += chunk;
+          const chunks: Buffer[] = [];
+          let size = 0;
+          res.on('data', (chunk: Buffer) => {
+            size += chunk.length;
+            if (size > maxResponseBytes) {
+              reject(new CliError(7, '项目服务响应超过 32 MB，已停止读取。'));
+              res.destroy();
+              return;
+            }
+            chunks.push(chunk);
           });
           res.once('error', reject);
           res.once('end', () => {
             try {
-              const data = JSON.parse(raw);
+              const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
               const status = res.statusCode ?? 0;
               if (status < 200 || status >= 300)
                 throw new ApiError(status, data.code, data.error || `HTTP ${status}`);
@@ -66,7 +74,7 @@ export class Client {
   }
   async boards() {
     const data = await this.json<Snapshot>('/api/boards');
-    if (!snapshot(data)) throw new Error('项目快照不完整');
+    if (!snapshot(data)) throw new CliError(7, '项目快照不完整');
     return data;
   }
   file(source: Source) {
@@ -101,7 +109,7 @@ export class Client {
 
 type Frame = Partial<Snapshot> & { type?: string; activity?: Snapshot['live_activity'] };
 const stream = (s: Frame) => JSON.stringify([s.instance_id, s.stream_id]);
-const clock = (s: Frame) =>
+const clock = (s: Frame): s is Frame & { seq: number } =>
   typeof s.instance_id === 'string' &&
   !!s.instance_id &&
   typeof s.stream_id === 'string' &&
@@ -109,8 +117,18 @@ const clock = (s: Frame) =>
   Number.isSafeInteger(s.seq) &&
   s.seq! >= 0;
 function snapshot(s: Frame): s is Snapshot {
-  return clock(s) && !!s.boards && !!s.node_freshness && Array.isArray(s.runs) && Array.isArray(s.requests);
+  return (
+    clock(s) &&
+    !!s.boards &&
+    typeof s.boards === 'object' &&
+    !Array.isArray(s.boards) &&
+    Object.values(s.boards).every((b) => Array.isArray(b?.nodes) && Array.isArray(b?.edges)) &&
+    !!s.node_freshness &&
+    Array.isArray(s.runs) &&
+    Array.isArray(s.requests)
+  );
 }
+type Gap = { stream: string; seq: number };
 const updates = new Set(['board_updated', 'activity_updated', 'requests_updated', 'runs_updated']);
 
 // Only a full socket snapshot can move us to a different stream. A slow GET cannot
@@ -120,8 +138,8 @@ export class LiveFeed {
   private retry?: NodeJS.Timeout;
   private attempts = 0;
   private retired = new Set<string>();
-  private gap = 0;
-  private epoch = 0;
+  private gap?: Gap;
+  private onBaseline?: () => void;
   private stopped = false;
   private cleanup?: () => void;
   constructor(
@@ -134,24 +152,28 @@ export class LiveFeed {
   accept(frame: Frame) {
     if (this.stopped || frame.project_id !== this.client.project || !clock(frame)) return;
     const prev = this.current;
-    if (stream(frame) !== stream(prev)) {
-      if (frame.type !== 'snapshot' || !snapshot(frame) || this.retired.has(stream(frame))) return;
-      this.retired.add(stream(prev));
-      this.epoch++;
-      this.gap = 0;
-    } else if (frame.seq! <= prev.seq) return;
+    const key = stream(frame);
+    const changed = key !== stream(prev);
+    if (this.retired.has(key)) return;
+    if (!changed && frame.seq <= prev.seq && !this.onBaseline) return;
     if (frame.type === 'snapshot') {
-      if (!snapshot(frame)) return;
+      if (!snapshot(frame)) return this.rehydrate(key, frame.seq);
+      this.onBaseline?.();
+      if (changed) {
+        this.retired.add(stream(prev));
+        if (this.gap?.stream !== key) this.gap = undefined;
+      } else if (frame.seq <= prev.seq) return;
       this.current = frame;
     } else {
       if (!updates.has(frame.type ?? '')) return;
-      if (frame.seq !== prev.seq + 1) {
-        const first = !this.gap;
-        this.gap = Math.max(this.gap, frame.seq!);
-        if (first) void this.recover();
+      if (changed || this.onBaseline) {
+        // While repairing the first snapshot, remember any newer watermark.
+        if (this.gap?.stream === key) this.rehydrate(key, frame.seq);
         return;
       }
-      this.current = {
+      if (frame.seq !== prev.seq + 1 || (frame.type === 'board_updated' && !frame.boards))
+        return this.rehydrate(key, frame.seq);
+      const next = {
         ...prev,
         ...frame,
         live_activity:
@@ -161,25 +183,40 @@ export class LiveFeed {
               : frame.live_activity
             : frame.activity,
       };
+      if (!snapshot(next)) return this.rehydrate(key, frame.seq);
+      this.current = next;
     }
-    if (this.current.seq >= this.gap) this.gap = 0;
+    if (this.gap?.stream === key && this.current.seq >= this.gap.seq) this.gap = undefined;
     this.publish(this.current);
   }
 
-  private async recover() {
-    const epoch = this.epoch;
+  // Missing and malformed frames both require a full snapshot, never a partial
+  // merge. The gap object also identifies the subscription owning the pending GET.
+  private rehydrate(key: string, seq: number) {
+    if (this.gap?.stream === key) {
+      this.gap.seq = Math.max(this.gap.seq, seq);
+      return;
+    }
+    this.gap = { stream: key, seq };
+    void this.recover(this.gap);
+  }
+
+  private async recover(gap: Gap) {
     try {
-      while (this.gap && epoch === this.epoch) {
-        const goal = this.gap;
+      while (this.gap === gap) {
+        const goal = gap.seq;
         const next = await this.client.boards();
-        if (epoch !== this.epoch || !this.gap) return;
-        if (stream(next) !== stream(this.current) || next.seq < goal) break;
+        if (this.gap !== gap) return;
+        if (stream(next) !== gap.stream || next.seq < goal || !snapshot(next)) break;
+        if (next.seq < gap.seq) continue;
+        this.gap = undefined;
         this.accept({ ...next, type: 'snapshot' });
+        return;
       }
     } catch {
       /* Reconnect and request a new baseline. Never replay a mutation. */
     }
-    if (epoch === this.epoch && this.gap) this.socket?.terminate();
+    if (this.gap === gap) this.socket?.terminate();
   }
 
   start() {
@@ -189,17 +226,26 @@ export class LiveFeed {
       perMessageDeflate: false,
       headers: { Host: `${host}:${this.client.port}` },
     }));
-    let ready = false,
-      beat: NodeJS.Timeout | undefined,
-      pong: NodeJS.Timeout | undefined;
+    let beat: NodeJS.Timeout | undefined, pong: NodeJS.Timeout | undefined;
     const first = setTimeout(() => ws.terminate(), 10000);
     this.cleanup = () => {
-      this.epoch++;
-      this.gap = 0;
+      this.gap = undefined;
+      this.onBaseline = undefined;
       this.socket = undefined;
       clearTimeout(first);
       clearTimeout(pong);
       clearInterval(beat);
+    };
+    this.onBaseline = () => {
+      this.onBaseline = undefined;
+      clearTimeout(first);
+      this.attempts = 0;
+      beat = setInterval(() => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send('{"type":"ping"}');
+        pong = setTimeout(() => ws.terminate(), 8000);
+      }, 15000);
+      this.online(true);
     };
     ws.on('message', (raw) => {
       if (ws !== this.socket) return;
@@ -214,18 +260,6 @@ export class LiveFeed {
         return;
       }
       if (frame?.project_id !== this.client.project) return;
-      if (!ready) {
-        if (frame.type !== 'snapshot' || !snapshot(frame) || this.retired.has(stream(frame))) return;
-        clearTimeout(first);
-        ready = true;
-        this.attempts = 0;
-        beat = setInterval(() => {
-          if (ws.readyState !== WebSocket.OPEN) return;
-          ws.send('{"type":"ping"}');
-          pong = setTimeout(() => ws.terminate(), 8000);
-        }, 15000);
-        this.online(true);
-      }
       this.accept(frame);
     });
     ws.on('error', () => ws.terminate());
@@ -238,7 +272,7 @@ export class LiveFeed {
   }
   close() {
     this.stopped = true;
-    this.epoch++;
+    this.gap = undefined;
     clearTimeout(this.retry);
     const ws = this.socket;
     this.cleanup?.();

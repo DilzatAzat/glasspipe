@@ -33,6 +33,7 @@ export class Input {
   private decoder = new StringDecoder('utf8');
   private pending = '';
   private pasting = false;
+  private inString = false;
   private timer?: NodeJS.Timeout;
   constructor(private emit: (key: Key) => void) {}
 
@@ -51,16 +52,49 @@ export class Input {
         this.pasting = false;
         continue;
       }
-      if (this.pending[0] === '\x1b') {
-        if (/^\x1b(?:[O\[][0-9;?]*)?$/.test(this.pending)) {
-          this.timer = setTimeout(() => this.flush(), 45);
+      // OSC and DCS replies may span reads. Discard the payload as it arrives,
+      // keeping only a possible split ST (ESC followed by a backslash).
+      if (this.inString) {
+        const end = /[\x07\x9c\x03]|\x1b\\/.exec(this.pending);
+        if (!end) {
+          this.pending = this.pending.endsWith('\x1b') ? '\x1b' : '';
           return;
         }
-        const code = /^\x1b[O\[]([0-9;?]*[ -~])/.exec(this.pending);
-        this.pending = this.pending.slice(code?.[0].length ?? 1);
-        if (!code) this.emit('esc');
-        else if (code[1] === '200~') this.pasting = true;
-        else if (special[code[1]]) this.emit(special[code[1]]);
+        this.pending = this.pending.slice(end.index + end[0].length);
+        this.inString = false;
+        if (end[0] === '\x03') this.emit('ctrl-c');
+        continue;
+      }
+      if (this.pending === '\x1b') {
+        this.timer = setTimeout(() => this.flush(), 45);
+        return;
+      }
+      const stringStart = /^(?:\x1b[P\]]|[\x90\x9d])/.exec(this.pending);
+      if (stringStart) {
+        this.pending = this.pending.slice(stringStart[0].length);
+        this.inString = true;
+        continue;
+      }
+      // Consume a whole ECMA-48 sequence, including private parameters and
+      // intermediates. Only dispatch exact known keys (also accept SS3 arrows).
+      const csi = /^(?:\x1b[O\[]|\x9b)([\x30-\x3f]*[\x20-\x2f]*)([\x40-\x7e])?/.exec(this.pending);
+      if (csi) {
+        if (!csi[2] && csi[0].length === this.pending.length) return;
+        this.pending = this.pending.slice(csi[0].length);
+        if (!csi[2]) continue;
+        const code = csi[1] + csi[2];
+        if (code === '200~') this.pasting = true;
+        else if (special[code]) this.emit(special[code]);
+        continue;
+      }
+      if (this.pending[0] === '\x1b') {
+        // A printable Meta chord is one unsupported key, not Esc plus a command.
+        const next = String.fromCodePoint(this.pending.codePointAt(1)!);
+        if (next >= ' ' && next !== '\x7f') this.pending = this.pending.slice(1 + next.length);
+        else {
+          this.pending = this.pending.slice(1);
+          this.emit('esc');
+        }
         continue;
       }
       const char = String.fromCodePoint(this.pending.codePointAt(0)!);
