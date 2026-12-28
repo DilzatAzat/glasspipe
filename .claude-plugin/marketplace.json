@@ -1,0 +1,22 @@
+{
+  "name": "glasspipe-tools",
+  "owner": {
+    "name": "Glasspipe"
+  },
+  "metadata": {
+    "description": "Map user journeys and system architecture to source code, trace agent runs, and act on changes marked in Glasspipe."
+  },
+  "plugins": [
+    {
+      "name": "glasspipe",
+      "source": "./plugins/claude/glasspipe",
+      "version": "1.3.0",
+      "description": "Map user journeys and system architecture to source code, trace agent runs, and act on changes marked in Glasspipe.",
+      "author": {
+        "name": "Glasspipe"
+      },
+      "repository": "https://github.com/DilzatAzat/glasspipe",
+      "license": "MIT"
+    }
+  ]
+}

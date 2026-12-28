@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "glasspipe": {
+      "command": "glasspipe",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

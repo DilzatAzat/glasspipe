@@ -1,0 +1,17 @@
+{
+  "name": "glasspipe-tools",
+  "plugins": [
+    {
+      "name": "glasspipe",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex/glasspipe"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
