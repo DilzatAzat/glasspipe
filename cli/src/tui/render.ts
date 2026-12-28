@@ -16,53 +16,17 @@ function clean(s: string) {
     .replace(/\t/g, '  ')
     .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ');
 }
+// The canvas may style cells with SGR, but never let other terminal commands
+// (including a stray newline in a label) cross the output boundary.
+function canvasLine(value: string, width: number, color: boolean) {
+  const plain = color ? value.replace(/\x1b\[[0-9;:]*m/g, '') : value;
+  if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(plain)) return fit(value, width);
+  return value;
+}
 const fit = (s: string, width: number) => truncateWidth(clean(s), width);
 const wrap = (s: string, width: number, tone?: string) =>
   wrapWidth(clean(s), width).map((t) => line(t, tone));
 const clamp = (n: number, end: number) => Math.max(0, Math.min(n, end));
-
-function primary(state: State, width: number, height: number) {
-  const { rows, data, board, view } = state;
-  const out: Line[] = [];
-  const heading =
-    view === 'work'
-      ? `运行记录  ${data.runs.length}`
-      : state.stack.length
-        ? state.stack.map((loc) => data.boards[loc.board].title).join(' › ')
-        : board?.title || labels[view];
-  const head = [line(heading, cyan)];
-  if (!rows.length)
-    return [
-      ...head,
-      line(''),
-      line(view === 'work' ? '尚无运行记录' : `还没有${labels[view]}图`),
-      ...wrap(
-        view === 'work'
-          ? '在项目中启动 Claude Code 或 Codex，工作阶段将在这里更新。'
-          : '在 AI 对话里请它用 Glasspipe 为当前项目画图。已有的代码线索可以按 / 搜索。',
-        width,
-        dim,
-      ),
-    ];
-  const layers = rows.flatMap((r) => (r.group ? [r.group] : []));
-  if (layers.length > 1) head.push(line(layers.join(' → '), dim));
-  let focus = 0;
-  for (const [i, row] of rows.entries()) {
-    if (row.group) out.push(line(`─ ${row.group}`, cyan));
-    const active = i === state.index;
-    if (active) focus = out.length;
-    out.push(line((active ? '› ' : '  ') + row.label, active ? selected : undefined));
-    if (row.run && row.key === row.run.id && row.run === state.row?.run) {
-      const run = row.run;
-      out.push(...wrap(track(run), width, cyan).slice(0, 3));
-      out.push(...wrap(run.macro_summary || run.title, width).slice(0, 3));
-      out.push(line(`涉及模块  ${run.touched_modules?.length ?? 0}    e 查看明细`, dim));
-    }
-  }
-  const room = Math.max(0, height - head.length);
-  const start = clamp(focus - Math.floor(room / 3), out.length - room);
-  return [...head, ...out.slice(start, start + room)];
-}
 
 function detail(s: State, width: number): Line[] {
   const { row, data } = s;
@@ -103,8 +67,18 @@ function detail(s: State, width: number): Line[] {
     return result;
   }
   if (run) {
-    const result = [...wrap(run.macro_summary || run.title, width, cyan), line('')];
+    const result = [...wrap(run.macro_summary || run.title, width, cyan), ...wrap(track(run), width)];
+    const phase = run.phases?.[s.selectedPhaseIndex];
+    if (phase) result.push(...wrap(`${phase.title} · ${phase.summary}`, width, gold));
+    if (s.spansExpanded) {
+      result.push(line('原始步骤 · e 收起', cyan));
+      for (const span of run.spans ?? []) {
+        result.push(...wrap(`${status(span.status)} ${span.tool_name} · ${span.title}`, width, cyan));
+        for (const v of [span.input_summary, span.output_summary]) if (v) result.push(...wrap(v, width));
+      }
+    }
     for (const p of run.phases ?? []) {
+      if (p === phase) continue;
       result.push(...wrap(`${status(p.status)} ${p.title}`, width, cyan), ...wrap(p.summary, width));
     }
     result.push(line('涉及模块', cyan));
@@ -116,9 +90,12 @@ function detail(s: State, width: number): Line[] {
 
 const help = [
   '1 工作白盒   2 用户全流程   3 系统架构',
-  'Tab 切换视图    j/k 或 ↓/↑ 移动',
-  'Enter / l / → 下钻、跳转模块或查看详情',
-  'h / ← 折叠或返回   Esc 先关闭面板再返回',
+  'Tab 切换视图    ←↑↓→ / hjkl 选卡片',
+  'HJKL 平移画布    空格 / z 折叠或展开分支',
+  'Enter 下钻、跳转模块或查看详情',
+  'Esc 关闭浮层或返回上级    Shift + 滚轮横移',
+  '单击选中，再点进入；点击浮层外关闭',
+  '按住 Shift / Option 拖动可选择文字',
   'd 详情与黑盒透视    e 展开或收起原始步骤',
   'v 源码    g git diff    [ / ] 切换文件',
   'j/k 滚动面板    PgUp/PgDn 翻页',
@@ -127,7 +104,7 @@ const help = [
   '/ 全局搜索    Enter 查找或跳转    退格编辑',
   'R 重新扫描    ? 帮助    q / Ctrl-C 退出',
 ];
-function secondary(s: State, width: number, height: number) {
+function modalLines(s: State, width: number, height: number) {
   const p = s.panel;
   let title = '详情',
     body: Line[] = [];
@@ -160,12 +137,6 @@ function secondary(s: State, width: number, height: number) {
       ];
     } else body.push(line(p.loading ? '正在查找…' : '输入关键字，按 Enter 查找', dim));
     body.push(...input.slice(-Math.max(1, height - body.length - 1)));
-  } else if (p?.kind === 'spans') {
-    title = '原始步骤 · e 收起';
-    for (const span of s.row?.run?.spans ?? []) {
-      body.push(...wrap(`${status(span.status)} ${span.tool_name} · ${span.title}`, width, cyan));
-      for (const v of [span.input_summary, span.output_summary]) if (v) body.push(...wrap(v, width));
-    }
   } else if (p?.kind === 'file' || p?.kind === 'diff') {
     title = `${p.kind === 'file' ? '源码' : 'git diff'}  ${p.index + 1}/${p.sources.length}  ${p.sources[p.index].path}`;
     if (!p.data) body.push(line(s.notice || '正在读取…', dim));
@@ -176,9 +147,16 @@ function secondary(s: State, width: number, height: number) {
         f.content.split('\n').forEach((value, i) => {
           const n = f.start_line + i,
             focus = f.focus_line === n;
-          body.push(
-            line(`${focus ? '>' : ' '} ${String(n).padStart(4)} │ ${value}`, focus ? cyan : undefined),
-          );
+          // Count wrapped display rows before the focus, not source line numbers.
+          if (focus && p.focusWidth !== width) {
+            s.scroll = Math.max(0, body.length - Math.min(4, Math.floor(height / 2)));
+            p.focusWidth = width;
+          }
+          const prefix = `${focus ? '>' : ' '} ${String(n).padStart(4)} │ `;
+          const indent = displayWidth(prefix);
+          const pieces = wrap(value, Math.max(1, width - indent));
+          for (const [j, piece] of pieces.entries())
+            body.push(line((j ? ' '.repeat(indent) : prefix) + piece.text, focus ? cyan : undefined));
         });
       if (f.truncated) body.push(line('已显示部分内容', dim));
     } else {
@@ -205,48 +183,165 @@ function secondary(s: State, width: number, height: number) {
   return [line(counter + title, cyan), ...body.slice(start, start + room)];
 }
 
-export function render(s: State, cols: number, rows: number, color = false): string[] {
-  const paint = (item: Line | undefined, width: number, pad = false) => {
-    const text = fit(item?.text || '', width);
-    const value = pad ? text + ' '.repeat(width - displayWidth(text)) : text;
-    return color && item?.tone ? `\x1b[${item.tone}m${value}\x1b[0m` : value;
-  };
-  const wide = cols >= 96,
-    left = Math.floor((cols - 3) / 2),
-    height = Math.max(0, rows - 5);
-  const a = primary(s, wide ? left : cols, height);
-  const b = wide || s.panel ? secondary(s, wide ? cols - left - 3 : cols, height) : [];
+function paint(value: string, tone: string | undefined, color: boolean) {
+  return color && tone ? `\x1b[${tone}m${value}\x1b[0m` : value;
+}
+function pad(value: string, width: number, fill = ' ') {
+  const text = fit(value, width);
+  return text + fill.repeat(Math.max(0, width - displayWidth(text)));
+}
+
+function header(s: State, width: number, color: boolean) {
   const statusText = s.data.is_demo ? '示例只读' : !color ? '快照' : s.connected ? '● 实时' : '○ 重连中';
-  const brand = `Glasspipe  ${statusText}  │  `;
-  const out = [
-    paint(line(brand + s.data.project_name, cyan), cols),
-    paint(line(views.map((v, i) => `${v === s.view ? '▸' : ' '}${i + 1} ${labels[v]}`).join('  ')), cols),
-    paint(line('─'.repeat(cols), dim), cols),
-  ];
-  for (let i = 0; i < height; i++)
-    out.push(
-      wide
-        ? paint(a[i], left, true) + paint(line(' │ ', dim), 3) + paint(b[i], cols - left - 3)
-        : paint((s.panel ? b : a)[i], cols),
-    );
-  const footer = s.editing
+  const short = { work: '工作', journey: '流程', arch: '架构' };
+  const tabs = views.map((view, i) => {
+    const name = width < 40 ? '' : width < 64 && view !== s.view ? short[view] : labels[view];
+    return `${view === s.view ? '▸' : ' '}[${i + 1}${name ? ' ' + name : ''}]`;
+  });
+  const space = Math.max(0, width - displayWidth(tabs.join('')));
+  const brand = space >= 18 ? 'Glasspipe │ ' : space >= 10 ? 'GP │ ' : '';
+  const room = space - displayWidth(brand + statusText) - 1;
+  const prefix = pad(brand + (room > 0 ? fit(s.data.project_name, room) + ' ' : '') + statusText, space);
+  let text = paint(prefix, cyan, color),
+    x = space;
+  s.tabs = [];
+  for (const [i, tab] of tabs.entries()) {
+    const visible = fit(tab, width - x);
+    const size = displayWidth(visible);
+    s.tabs.push({ x, y: 0, width: size, height: 1, view: views[i] });
+    text += paint(visible, views[i] === s.view ? selected : dim, color);
+    x += size;
+  }
+  return text;
+}
+
+function context(s: State, width: number, arrows: string) {
+  s.backButton = undefined;
+  let text: string;
+  if (s.stack.length > 1) {
+    s.backButton = { x: 0, y: 1, width: 2, height: 1 };
+    text = '← ' + s.stack.map((loc) => s.data.boards[loc.board].title).join(' › ');
+  } else if (s.view === 'work') {
+    const run = s.row?.run;
+    text = run
+      ? `${track(run)}  ·  涉及模块 ${run.touched_modules?.length ?? 0}  ·  ${run.title}  ·  e ${s.spansExpanded ? '收起' : '展开'}步骤`
+      : '工作白盒';
+  } else {
+    const layers = s.rows.flatMap((row) => (row.group ? [row.group] : []));
+    text = `${s.board?.title || labels[s.view]}  ·  ${s.rows.length} ${s.view === 'arch' ? '模块' : '步骤'}`;
+    if (layers.length) text += '  ·  ' + layers.join(' → ');
+  }
+  const right = fit(arrows, width);
+  return pad(text, width - displayWidth(right)) + right;
+}
+
+function footer(s: State, width: number, color: boolean) {
+  if (s.notice) return paint(fit(s.notice, width), gold, color);
+  const preview = s.previewRun;
+  if (preview && !s.panel)
+    return paint(fit(`Enter 切换到 ${preview.harness} · ${preview.title}`, width), cyan, color);
+  const { node, board, run } = s.row ?? {};
+  let summary = '';
+  if (node && board)
+    summary = [
+      node.title,
+      badges(s.data, board, node),
+      node.current_task || node.detail?.summary || node.spec?.responsibility,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  else if (run) {
+    const phase = run.phases?.[s.selectedPhaseIndex];
+    summary = [
+      `${status(run.status)} ${run.macro_summary || run.title}`,
+      phase?.summary,
+      run.touched_modules?.[0]?.title,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  }
+  const hints = s.editing
     ? 'Enter 确定  Esc 取消'
     : !s.data.is_demo && s.panel?.kind === 'diff' && s.panel.review
-      ? 'a 确认通过  x 还要再改   [ ] 切文件   Esc 返回'
+      ? 'a 确认通过  x 还要再改  [ ] 切文件  Esc 返回'
       : s.panel
-        ? '↑↓ 滚动  Esc 返回  ? 帮助  q 退出'
-        : `↑↓ 移动  Enter 进入  d 详情  v 源码  g 差异${s.data.is_demo ? '' : '  r 提要求'}  / 搜索  ? 帮助  q 退出`;
-  out.push(
-    paint(line(s.notice || '─'.repeat(cols), s.notice ? gold : dim), cols),
-    paint(
-      line(
-        cols < 80 && !s.panel
-          ? `d详情 v源码 g差异${s.data.is_demo ? '' : ' r提要求'} /搜索 ?帮助 q 退出`
-          : footer,
-        cyan,
-      ),
-      cols,
-    ),
-  );
+        ? '↑↓ 滚动  Esc 返回  q 退出'
+        : width >= 124
+          ? `←↑↓→ 选卡片  Enter 详情/下钻  v 源码  g 差异${s.data.is_demo ? '' : '  r 提要求'}  / 搜索  ? 帮助  q 退出`
+          : width >= 88
+            ? `Enter 进入  v 源码  g 差异${s.data.is_demo ? '' : '  r 提要求'}  ? 帮助  q 退出`
+            : width >= 72
+              ? '←↑↓→ 选卡片  Enter 进入  ? 帮助  q 退出'
+              : '? 帮助  q 退出';
+  const keys = fit(hints, width);
+  const room = width - displayWidth(keys);
+  return pad(summary, Math.max(0, room - 1)) + (room ? ' ' : '') + paint(keys, cyan, color);
+}
+
+// Keep the margins of the underlying diagram visible. A wide grapheme cut by a
+// modal border becomes blank cells, never half a glyph or a shifted border.
+const graphemes = new Intl.Segmenter('zh', { granularity: 'grapheme' });
+function margins(row: string, left: number, right: number) {
+  let before = '',
+    after = '',
+    x = 0;
+  for (const { segment } of graphemes.segment(stripAnsi(row))) {
+    const end = x + displayWidth(segment);
+    if (end <= left) before += segment;
+    if (x >= right) after += segment;
+    else if (end > right) after += ' '.repeat(end - right);
+    x = end;
+  }
+  return [pad(before, left), after];
+}
+
+function overlay(s: State, out: string[], width: number, color: boolean, w: number, h: number) {
+  const height = out.length;
+  const x = Math.floor((width - w) / 2),
+    y = Math.floor((height - h) / 2);
+  const close = { x: x + w - 5, y, width: 3, height: 1 };
+  s.modal = { box: { x, y, width: w, height: h }, close };
+  const [title, ...body] = modalLines(s, w - 4, h - 1);
+  const border = (text: string) => paint(text, cyan, color);
+  const wall = border('│');
+  for (let i = 0; i < h; i++) {
+    const [before, after] = margins(out[y + i], x, x + w);
+    const item = body[i - 1];
+    const content =
+      i === 0
+        ? border('╭─' + pad(` ${title.text} `, w - 7, '─') + '[×]─╮')
+        : i === h - 1
+          ? border('╰' + '─'.repeat(w - 2) + '╯')
+          : wall + ' ' + paint(pad(item?.text || '', w - 4), item?.tone, color) + ' ' + wall;
+    out[y + i] = paint(before, dim, color) + content + paint(after, dim, color);
+  }
+}
+
+export function render(s: State, cols: number, rows: number, color = false): string[] {
+  const w = Math.min(cols - 2, Math.round(cols * 0.84));
+  const h = Math.min(rows - 2, Math.round(rows * 0.84));
+  s.modalTooSmall = w < 8 || h < 3;
+  const height = Math.max(0, rows - 3);
+  const frame = height && cols ? s.canvas(cols, height, color) : undefined;
+  const can = frame?.canScroll;
+  const arrows = [can?.left && '◂', can?.right && '▸', can?.up && '▴', can?.down && '▾']
+    .filter(Boolean)
+    .join('');
+  const out = [header(s, cols, color), paint(context(s, cols, arrows), dim, color)];
+  const empty =
+    s.view === 'work'
+      ? ['尚无运行记录', '在项目中启动 Claude Code 或 Codex，工作阶段将在这里更新。']
+      : [
+          `还没有${labels[s.view]}图`,
+          '在 AI 对话里请它用 Glasspipe 为当前项目画图。已有的代码线索可以按 / 搜索。',
+        ];
+  for (let i = 0; i < height; i++) {
+    out.push(frame ? canvasLine(frame.lines[i], cols, color) : fit(empty[i - 1] || '', cols));
+  }
+  out.push(footer(s, cols, color));
+  s.modal = undefined;
+  if (s.panel && s.modalTooSmall) {
+    if (rows > 0) out[rows - 1] = paint(fit('窗口太小，按 Esc 关闭', cols), gold, color);
+  } else if (s.panel) overlay(s, out, cols, color, w, h);
   return out.slice(0, rows);
 }
