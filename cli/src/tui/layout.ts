@@ -134,23 +134,24 @@ function paintCard(buf: CellBuffer, c: CardPaint) {
     x += used + 1;
     room -= used + 1;
   }
-  let badges = [...c.badges];
-  const fits = () => textWidth(c.text) + (badges.length ? 1 + badgesWidth(badges) : 0) <= room;
-  // Badges move to the second row on tall cards, otherwise the least important drop first.
-  let badgeRow = c.y + 1;
-  if (!fits() && c.h >= 4 && badges.length) badgeRow = c.y + 2;
-  else while (!fits() && badges.length && textWidth(c.text) + 1 + badgesWidth(badges) > room && room - badgesWidth(badges) - 1 < 4)
-    badges = badges.slice(0, -1);
-  const reserve = badgeRow === c.y + 1 && badges.length ? badgesWidth(badges) + 1 : 0;
-  if (room > 0) buf.text(x, c.y + 1, fitText(c.text, Math.max(1, room - reserve)), c.textTone, room - reserve);
+  const badges = [...c.badges];
+  const titleW = textWidth(c.text);
+  const remaining = () => room - badgesWidth(badges) - 1;
+  // Prefer a slightly shorter title over losing the entire subtitle to a compact badge.
+  const below = c.h >= 4 && badges.length > 0 && remaining() < titleW && (!c.sub || remaining() < 8);
+  while (badges.length && (below ? badgesWidth(badges) > inner : remaining() < Math.min(4, titleW))) badges.pop();
+  const bw = badgesWidth(badges);
+  const titleRoom = below || !badges.length ? room : room - bw - 1;
+  if (titleRoom > 0) buf.text(x, c.y + 1, fitText(c.text, titleRoom), c.textTone, titleRoom);
   if (badges.length) {
-    const bw = badgesWidth(badges);
-    let bx = badgeRow === c.y + 1 ? c.x + c.w - 2 - bw : c.x + 2;
+    const badgeRow = c.y + (below ? 2 : 1);
+    let bx = c.x + c.w - 2 - bw;
     for (const b of badges) {
       bx += buf.text(bx, badgeRow, b.text, b.tone, c.x + c.w - 2 - bx) + 1;
     }
   }
-  if (c.h >= 4 && c.sub && badgeRow !== c.y + 2) buf.text(c.x + 2, c.y + 2, fitText(c.sub, inner), 'muted', inner);
+  const subRoom = below && bw ? inner - bw - 1 : inner;
+  if (c.h >= 4 && c.sub && subRoom >= 4) buf.text(c.x + 2, c.y + 2, fitText(c.sub, subRoom), 'muted', subRoom);
 }
 
 // ---- Connector routing --------------------------------------------------------------------------
@@ -266,18 +267,24 @@ function horizontalCells(route: Route) {
  * Picks each label's segment from the cells only that route uses. When the only room left
  * is shared, the highlighted route gets it, so a dim edge's verb never sits on the bright path.
  */
-function paintLabels(buf: CellBuffer, routes: Route[]) {
+function paintLabels(buf: CellBuffer, routes: Route[], cards: CanvasCard[]) {
   const owners = new Map<string, Route[]>();
   for (const r of routes) for (const k of horizontalCells(r)) owners.set(k, [...(owners.get(k) ?? []), r]);
   // Highlighted labels claim space first.
   const ordered = [...routes.filter((r) => r.active), ...routes.filter((r) => !r.active)];
   const taken = new Set<string>();
+  // Card fills come later. Reserve their full footprints and a one-cell margin on each side.
+  for (const c of cards)
+    for (let y = c.y; y < c.y + c.height; y++)
+      for (let x = c.x - 1; x <= c.x + c.width; x++) taken.add(`${x},${y}`);
   for (const r of ordered) {
     if (!r.label?.trim()) continue;
     const mine = (x: number, y: number) => {
       const k = `${x},${y}`;
       const who = owners.get(k) ?? [];
-      return !taken.has(k) && (who.length === 1 || (r.active && who.every((o) => o === r || !o.active)));
+      const ch = buf.get(x, y);
+      return (ch === '─' || ch === '┄') && !taken.has(k) &&
+        (who.length === 1 || (r.active && who.every((o) => o === r || !o.active)));
     };
     let best: { x: number; y: number; len: number } | undefined;
     for (let i = 1; i < r.points.length; i++) {
@@ -289,9 +296,8 @@ function paintLabels(buf: CellBuffer, routes: Route[]) {
       for (let x = Math.min(ax, bx) + 1; x <= Math.max(ax, bx); x++) {
         const ok = x < Math.max(ax, bx) && mine(x, ay);
         if (ok && runStart < 0) runStart = x;
-        if ((!ok || x === Math.max(ax, bx)) && runStart >= 0) {
-          const end = ok ? x : x - 1;
-          const len = end - runStart - 1;
+        if (!ok && runStart >= 0) {
+          const len = x - runStart - 2;
           if (!best || len > best.len) best = { x: runStart + 1, y: ay, len };
           runStart = -1;
         }
@@ -301,24 +307,17 @@ function paintLabels(buf: CellBuffer, routes: Route[]) {
     if (best && text) {
       const w = textWidth(text);
       const start = best.x + Math.floor((best.len - w) / 2);
-      let clear = true;
-      for (let i = 0; i < w && clear; i++) {
-        const ch = buf.get(start + i, best.y);
-        if (ch !== '─' && ch !== '┄') clear = false;
-      }
-      if (clear) {
-        buf.text(start, best.y, text, r.active ? 'labelActive' : 'label');
-        for (let i = -1; i <= w; i++) taken.add(`${start + i},${best.y}`);
-        continue;
-      }
+      buf.text(start, best.y, text, r.active ? 'labelActive' : 'label');
+      for (let i = -1; i <= w; i++) taken.add(`${start + i},${best.y}`);
+      continue;
     }
     // No horizontal room (e.g. a bypass that runs down the side of a column): write the
     // label beside the middle of its longest vertical leg, on empty cells only.
-    sideLabel(buf, r);
+    sideLabel(buf, r, taken);
   }
 }
 
-function sideLabel(buf: CellBuffer, r: Route) {
+function sideLabel(buf: CellBuffer, r: Route, taken: Set<string>) {
   let leg: { x: number; y0: number; y1: number } | undefined;
   for (let i = 1; i < r.points.length; i++) {
     const [ax, ay] = r.points[i - 1];
@@ -332,17 +331,21 @@ function sideLabel(buf: CellBuffer, r: Route) {
   const y = Math.floor((leg.y0 + leg.y1) / 2);
   const x = leg.x + 2;
   let room = 0;
-  while (x + room < buf.width && buf.isEmpty(x + room, y) && room < 14) room++;
+  while (room < 14 && buf.isEmpty(x + room, y) && !taken.has(`${x + room},${y}`)) room++;
   // Keep one empty cell after the label so it never touches the next column's lines.
+  if (room < 4) return;
   const text = labelText(r.label, room - 1);
-  if (text) buf.text(x, y, text, r.active ? 'labelActive' : 'label');
+  if (text) {
+    const used = buf.text(x, y, text, r.active ? 'labelActive' : 'label');
+    taken.add(`${x + used},${y}`);
+  }
 }
 
-function paintRoutes(buf: CellBuffer, routes: Route[]) {
+function paintRoutes(buf: CellBuffer, routes: Route[], cards: CanvasCard[]) {
   // Dim edges first so highlighted ones win at shared trunks and junctions.
   const ordered = [...routes.filter((r) => !r.active), ...routes.filter((r) => r.active)];
   for (const r of ordered) paintRoute(buf, r);
-  paintLabels(buf, ordered);
+  paintLabels(buf, ordered, cards);
 }
 
 const extent = (routes: Route[]) =>
@@ -509,10 +512,22 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
   const total = () => widths.reduce((a, b) => a + b, 0) + gap * (columns.length - 1);
   for (const g of [12, 10, 8, 7]) if (total() > VW) gap = g;
   while (total() > VW && widths.some((w) => w > 12)) widths[widths.indexOf(Math.max(...widths))]--;
+  if (columns.length > 1 && total() < VW) {
+    // Leave room for rightmost bypass/return channels (sideX plus an optional loop offset).
+    const exits = edges.filter((e) => colOf.get(e.source) === columns.length - 1).length;
+    const spare = Math.max(0, VW - total() - (exits ? exits + 2 : 0));
+    const extraGap = Math.min(22 - gap, Math.floor(spare / (columns.length - 1)));
+    gap += extraGap;
+    for (let left = spare - extraGap * (columns.length - 1); left > 0; left--) {
+      const narrowest = Math.min(...widths);
+      if (narrowest >= 28) break;
+      widths[widths.indexOf(narrowest)]++;
+    }
+  }
   const tallest = Math.max(...columns.map((c) => c.nodes.length));
-  const cardH = 1 + tallest * 4 + (tallest - 1) <= VH ? 4 : 3;
+  const top = columns.some((c) => c.title) ? 1 : 0;
+  const cardH = top + tallest * 4 + (tallest - 1) <= VH ? 4 : 3;
   const vgap = 1;
-  const top = 1;
   const colX: number[] = [];
   columns.forEach((_, i) => colX.push(i ? colX[i - 1] + widths[i - 1] + gap : 0));
   const stackH = (n: number) => n * cardH + (n - 1) * vgap;
@@ -538,12 +553,22 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
   });
   const selected = input.selectedId && cardOf.has(input.selectedId) ? input.selectedId : columns[0].nodes[0].id;
 
-  // Forward edges into the same card share one channel just left of it (a fan-in trunk).
+  // Only adjacent edges compete for fan-out branches. A shared target takes precedence:
+  // keep its trunk near the target, leaving the long labelled legs on the source side.
+  const incoming = new Map<string, number>();
+  const outgoing = new Map<string, number>();
+  for (const e of edges) {
+    if (colOf.get(e.target)! !== colOf.get(e.source)! + 1) continue;
+    incoming.set(e.target, (incoming.get(e.target) ?? 0) + 1);
+    outgoing.set(e.source, (outgoing.get(e.source) ?? 0) + 1);
+  }
+  const fanOut = (e: Board['edges'][number]) =>
+    colOf.get(e.target)! === colOf.get(e.source)! + 1 && (outgoing.get(e.source) ?? 0) > 1 && incoming.get(e.target) === 1;
   const channelIndex = new Map<string, number>();
   columns.forEach((col, ci) => {
     let k = 0;
     for (const n of col.nodes)
-      if (edges.some((e) => e.target === n.id && (colOf.get(e.source) ?? 0) < ci)) channelIndex.set(n.id, k++);
+      if (edges.some((e) => e.target === n.id && colOf.get(e.source)! < ci && !fanOut(e))) channelIndex.set(n.id, k++);
   });
   const cardRows = (ci: number) =>
     cards.filter((c) => c.col === ci).map((c) => [c.y, c.y + c.height - 1] as const);
@@ -576,7 +601,7 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
       ty = T.y + 1;
     if (S.col < T.col) {
       const room = Math.max(0, gap - 5);
-      const chan = T.x - 3 - Math.min(channelIndex.get(T.id) ?? 0, room);
+      const chan = fanOut(e) ? S.x + S.width + 2 : T.x - 3 - Math.min(channelIndex.get(T.id) ?? 0, room);
       if (T.col - S.col === 1 || free(sy, S.col + 1, T.col - 1)) {
         route.points = [[S.x + S.width, sy], [chan, sy], [chan, ty], [T.x - 1, ty]];
       } else {
@@ -648,7 +673,7 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
   const worldW = Math.max(VW, ...cards.map((c) => c.x + c.width), ext.w);
   const worldH = Math.max(...cards.map((c) => c.y + c.height), ext.h);
   const buf = new CellBuffer(worldW, worldH);
-  paintRoutes(buf, routes);
+  paintRoutes(buf, routes, cards);
   columns.forEach((col, ci) => {
     if (col.title) buf.text(colX[ci], 0, fitText(col.title, widths[ci] + gap - 2), 'muted', widths[ci] + gap - 2);
   });
@@ -980,10 +1005,10 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
   roots.forEach(assign);
   const depths = Math.max(...all.map((t) => t.depth)) + 1;
   const colW = Array.from({ length: depths }, (_, d) =>
-    clamp(Math.max(...all.filter((t) => t.depth === d).map(contentOf)) + 4, 12, 28),
+    clamp(Math.max(...all.filter((t) => t.depth === d).map(contentOf)) + 4, 12, 32),
   );
   const labelW = Array.from({ length: depths }, (_, d) =>
-    Math.min(14, Math.max(0, ...all.filter((t) => t.depth === d + 1 && t.parent).map((t) => {
+    Math.min(24, Math.max(0, ...all.filter((t) => t.depth === d + 1 && t.parent).map((t) => {
       const link = t.parent!.children.find((c) => c.tree === t);
       return link?.label ? textWidth(link.label) : 0;
     }))),
@@ -991,8 +1016,8 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
   // Room for `─┬─` + label + `──▶`: trunk at +1, label after one rule cell, arrow before the card.
   const gaps = labelW.map((w) => (w ? 7 + w : 5));
   const total = () => colW.reduce((a, b) => a + b, 0) + gaps.slice(0, depths - 1).reduce((a, b) => a + b, 0);
-  for (let d = 0; d < depths && total() > VW; d++) gaps[d] = Math.min(gaps[d], 5 + Math.min(labelW[d], 4));
-  for (let d = 0; d < depths && total() > VW; d++) gaps[d] = 5;
+  for (const cap of [14, 8, 4, 0])
+    for (let d = 0; d < depths - 1 && total() > VW; d++) gaps[d] = Math.min(gaps[d], cap ? 7 + cap : 5);
   while (total() > VW && colW.some((w) => w > 12)) colW[colW.indexOf(Math.max(...colW))]--;
   const vgap = slot * 4 - 1 <= VH ? 1 : 0;
   const slotH = 3 + vgap;
@@ -1214,8 +1239,8 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
       id = runSlots[i].id;
     draws.push((buf) => pill(buf, px, py, w, text, { shown: r.id === run.id, focus: id === focused, tone: 'pill', lead: st }));
     add(id, px, py, w, 1, runSlots[i].target, i, 0);
+    maxX = Math.max(maxX, x + w);
     x += w + 1;
-    maxX = Math.max(maxX, x);
   });
 
   // Horizontal phase track: boxed phases joined by `──▶`. The shown phase is bold; the
@@ -1223,12 +1248,24 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
   y += 2;
   const trackY = y;
   if (!phases.length) draws.push((buf) => buf.text(0, trackY + 1, '等待首个工作阶段', 'muted'));
+  const phaseBoxes = phases.map((p, i) => {
+    const st = statusOf(p.status);
+    const name = `${circled(i)} ${PHASE_NAMES[p.kind] ?? p.title}`;
+    const minW = textWidth(`${name} ${st.text}`) + 6;
+    return { st, name, minW, w: clamp(textWidth(p.summary || '') + 4, minW, 26) };
+  });
+  let trackW = phaseBoxes.reduce((sum, box) => sum + box.w, 0) + Math.max(0, phases.length - 1) * 3;
+  while (trackW > VW) {
+    let widest: (typeof phaseBoxes)[number] | undefined;
+    for (const box of phaseBoxes)
+      if (box.w > box.minW && (!widest || box.w > widest.w)) widest = box;
+    if (!widest) break; // The titles alone don't fit; keep them intact and let the camera pan.
+    widest.w--;
+    trackW--;
+  }
   x = 0;
   phases.forEach((p, i) => {
-    const st = statusOf(p.status);
-    const title = `${circled(i)} ${PHASE_NAMES[p.kind] ?? p.title} ${st.text}`;
-    const tw = textWidth(title) + 6;
-    const w = clamp(textWidth(p.summary || '') + 4, tw, Math.max(tw, 26));
+    const { st, name, w } = phaseBoxes[i];
     const px = x,
       shown = i === selPhase,
       focus = phaseSlots[i].id === focused;
@@ -1236,7 +1273,6 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
       const style: BoxStyle = shown ? 'bold' : focus ? 'dashed' : 'round';
       const tone: Tone = shown || focus ? 'selected' : 'border';
       drawBox(buf, px, trackY, w, 3, style, tone);
-      const name = `${circled(i)} ${PHASE_NAMES[p.kind] ?? p.title}`;
       buf.put(px + 2, trackY, ' ', undefined, 1);
       const used = buf.text(px + 3, trackY, name, shown || focus ? 'title' : undefined);
       buf.put(px + 3 + used, trackY, ' ', undefined, 1);
@@ -1257,10 +1293,20 @@ export function buildWorkScene(input: WorkSceneInput): CanvasScene {
     maxX = Math.max(maxX, x - 3);
   });
 
-  // Conclusion headline.
+  // Use the spacer under the track for the shown phase, without moving any module pills.
+  const headline = run.macro_summary || run.title;
+  const phase = phases[selPhase];
+  if (VH >= 12 && !input.spansExpanded && phase) {
+    // Newer snapshots include macro phase detail even when the CLI model only lists summary.
+    const detail = 'detail' in phase && typeof phase.detail === 'string' ? cleanText(phase.detail).trim() : '';
+    const description = detail || cleanText(phase.summary || '').trim();
+    if (description && description !== cleanText(headline).trim()) {
+      const line = `当前阶段 · ${phase.title}：${description}`;
+      draws.push((buf) => buf.text(0, trackY + 3, fitText(line, wrapW), 'muted', wrapW));
+    }
+  }
   y = trackY + 4;
   const headY = y;
-  const headline = run.macro_summary || run.title;
   draws.push((buf) => buf.text(0, headY, fitText(headline, wrapW), 'title', wrapW));
 
   // Touched modules (jump to the map card) and the raw step toggle, wrapped.
