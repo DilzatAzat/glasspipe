@@ -10,8 +10,16 @@ if (process.argv.length !== (check ? 3 : 2)) throw Error('Usage: node scripts/bu
 const read = (path) => readFileSync(join(root, path));
 const json = (value) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const { version } = JSON.parse(read('cli/package.json'));
-if (typeof version !== 'string' || !version.trim()) throw Error('Missing version in cli/package.json');
+function parseJson(path, bytes) {
+  try {
+    return JSON.parse(bytes);
+  } catch (error) {
+    throw Error(`Invalid JSON: ${path} (${error.message})`);
+  }
+}
+const version = parseJson('cli/package.json', read('cli/package.json'))?.version;
+if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version))
+  throw Error('Invalid version in cli/package.json');
 const skill = read('skills/glasspipe/SKILL.md');
 const logo = read('web/public/pipeline.svg');
 const name = 'glasspipe';
@@ -24,8 +32,9 @@ const command = { command: 'glasspipe', args: ['mcp'] };
 const mcp = json({ mcpServers: { glasspipe: command } });
 const readme = `# Glasspipe for Claude Code
 
-Install the \`glasspipe\` CLI and make sure Claude Code can find it on PATH.
-From the Glasspipe checkout, run \`claude plugin marketplace add .\` and then
+Install the CLI with \`npm install -g glasspipe\` and make sure Claude Code
+can find \`glasspipe\` on PATH. From the root of the Glasspipe checkout,
+run \`claude plugin marketplace add ./\` and then
 \`claude plugin install glasspipe@glasspipe-tools\`. Restart Claude Code.
 The plugin starts \`glasspipe mcp\` over stdio. If you prefer a user-level
 configuration instead of the plugin, preview \`glasspipe setup --dry-run\`
@@ -39,6 +48,7 @@ const codex = 'plugins/codex/glasspipe';
 const claude = 'plugins/claude/glasspipe';
 const agy = 'plugins/antigravity/glasspipe';
 const pluginDirs = [codex, claude, agy];
+const managedDirs = [...pluginDirs, '.agents/plugins', '.claude-plugin'];
 const outputs = new Map([
   ['.agents/plugins/marketplace.json', json({
     name: marketplace,
@@ -64,7 +74,7 @@ const outputs = new Map([
     plugins: [{ name, source: `./${claude}`, ...claudePlugin }],
   })],
   [`${claude}/.claude-plugin/plugin.json`, json(claudePlugin)],
-  // Claude's separate directory checks warn about a missing icon even when --strict passes.
+  // Only suppresses the local ICON_MISSING warning; not a Claude directory listing icon.
   [`${claude}/.claude-plugin/icon.svg`, logo],
   [`${claude}/.mcp.json`, mcp],
   [`${claude}/README.md`, Buffer.from(readme)],
@@ -89,30 +99,38 @@ for (const path of outputs.keys()) {
 for (const dir of dirs) {
   const abs = join(root, dir);
   const stat = lstatSync(abs, { throwIfNoEntry: false });
-  if (!stat && !check) mkdirSync(abs);
-  else if (!stat?.isDirectory()) throw Error(`Missing directory or unsafe path: ${dir}`);
-  if (!pluginDirs.some((base) => dir === base || dir.startsWith(`${base}/`))) continue;
+  if (!stat && !check) continue;
+  if (!stat?.isDirectory()) throw Error(`Missing directory or unsafe path: ${dir}`);
+  if (!managedDirs.some((base) => dir === base || dir.startsWith(`${base}/`))) continue;
   for (const entry of readdirSync(abs)) {
     const path = `${dir}/${entry}`;
     if (!dirs.has(path) && !outputs.has(path)) throw Error(`Unexpected plugin entry: ${path}`);
   }
 }
 
-for (const [path, expected] of outputs) {
-  const abs = join(root, path);
-  const stat = lstatSync(abs, { throwIfNoEntry: false });
+// Preflight every destination before creating directories or changing any output.
+for (const path of outputs.keys()) {
+  const stat = lstatSync(join(root, path), { throwIfNoEntry: false });
   if (stat && (!stat.isFile() || stat.nlink !== 1)) throw Error(`Expected a regular file, not a link: ${path}`);
-  if (!check) {
-    writeFileSync(abs, expected);
-    continue;
-  }
-  if (!stat) throw Error(`Missing plugin file: ${path}`);
+  if (check && !stat) throw Error(`Missing plugin file: ${path}`);
+}
+
+function checkOutput(path, expected) {
   const actual = read(path);
   if (expected === skill && sha256(actual) !== sha256(skill)) throw Error(`Skill SHA-256 mismatch: ${path}`);
-  if (path.endsWith('/plugin.json') && JSON.parse(actual).version !== version)
-    throw Error(`Expected CLI version ${version}: ${path}`);
-  if (path === '.claude-plugin/marketplace.json' && JSON.parse(actual).plugins?.[0]?.version !== version)
-    throw Error(`Expected CLI version ${version}: ${path}`);
+  if (path.endsWith('.json')) {
+    const data = parseJson(path, actual);
+    if ((path.endsWith('/plugin.json') && data?.version !== version) ||
+        (path === '.claude-plugin/marketplace.json' && data?.plugins?.[0]?.version !== version))
+      throw Error(`Expected CLI version ${version}: ${path}`);
+  }
   if (!actual.equals(expected)) throw Error(`Plugin drift: ${path} (run npm run build:plugins)`);
+}
+
+if (check) {
+  for (const [path, expected] of outputs) checkOutput(path, expected);
+} else {
+  for (const dir of dirs) mkdirSync(join(root, dir), { recursive: true });
+  for (const [path, expected] of outputs) writeFileSync(join(root, path), expected);
 }
 console.log(`${check ? 'Checked' : 'Built'} ${outputs.size} Glasspipe plugin files (v${version}).`);

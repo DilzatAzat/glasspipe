@@ -1,7 +1,8 @@
 # Glasspipe for Claude Code
 
-Install the `glasspipe` CLI and make sure Claude Code can find it on PATH.
-From the Glasspipe checkout, run `claude plugin marketplace add .` and then
+Install the CLI with `npm install -g glasspipe` and make sure Claude Code
+can find `glasspipe` on PATH. From the root of the Glasspipe checkout,
+run `claude plugin marketplace add ./` and then
 `claude plugin install glasspipe@glasspipe-tools`. Restart Claude Code.
 The plugin starts `glasspipe mcp` over stdio. If you prefer a user-level
 configuration instead of the plugin, preview `glasspipe setup --dry-run`
