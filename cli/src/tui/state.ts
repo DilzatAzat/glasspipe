@@ -1,0 +1,419 @@
+import { ApiError, type Client } from './client.js';
+import { backspace } from './width.js';
+import type { Key } from './input.js';
+import {
+  dimension,
+  initialView,
+  mapRows,
+  marks,
+  nodeKey,
+  root,
+  views,
+  workRows,
+  type Board,
+  type Diff,
+  type Hit,
+  type Mark,
+  type Preview,
+  type Row,
+  type Snapshot,
+  type Source,
+  type Step,
+  type View,
+} from './model.js';
+
+type Location = { board: string; selected?: string };
+type Target = { board: Board; node: Step };
+type Panel =
+  | { kind: 'help' | 'detail' | 'spans' }
+  | { kind: 'compose'; target: Target; text: string; scope: number }
+  | { kind: 'search'; text: string; hits?: Hit[]; index: number; loading?: boolean }
+  | { kind: 'file'; sources: Source[]; index: number; data?: Preview; standalone?: boolean }
+  | {
+      kind: 'diff';
+      sources: Source[];
+      index: number;
+      base?: string;
+      review?: Mark;
+      data?: Diff;
+      standalone?: boolean;
+    };
+const readOnly = '示例项目只读，无法修改。';
+const cycle = (index: number, delta: number, size: number) => (index + delta + size) % size;
+const message = (e: unknown) => (e instanceof Error ? e.message : '请求失败');
+
+export class State {
+  view: View;
+  stack: Location[] = [];
+  folded = new Set<string>();
+  rows: Row[] = [];
+  index = 0;
+  panel?: Panel;
+  scroll = 0;
+  maxScroll = 0;
+  notice = '';
+  connected = false;
+  writing = false;
+  private reviewId?: string;
+  private activeRun?: string;
+  constructor(
+    public data: Snapshot,
+    private api: Client,
+    view?: View,
+  ) {
+    this.view = view ?? initialView(data);
+    this.rebuild();
+  }
+  get board() {
+    const loc = this.stack.at(-1);
+    return loc ? this.data.boards[loc.board] : root(this.data, this.view);
+  }
+  get row(): Row | undefined {
+    return this.rows[this.index];
+  }
+  get reviews() {
+    const row = this.row;
+    return row?.board && row.node
+      ? marks(this.data, row.board, row.node).filter((m) => m.state === 'review')
+      : [];
+  }
+  get review() {
+    const reviews = this.reviews;
+    return reviews.find((r) => r.id === this.reviewId) ?? reviews[0];
+  }
+  get editing() {
+    return this.panel?.kind === 'compose' || (this.panel?.kind === 'search' && !this.panel.hits);
+  }
+  private show(panel?: Panel) {
+    this.panel = panel;
+    this.scroll = this.maxScroll = 0;
+    this.notice = '';
+  }
+  private rebuild(key?: string) {
+    const b = this.board;
+    this.rows =
+      this.view === 'work'
+        ? workRows(this.data, this.activeRun)
+        : b
+          ? mapRows(this.data, b, this.folded)
+          : [];
+    this.index = Math.max(
+      0,
+      this.rows.findIndex((row) => row.key === key),
+    );
+    this.activeRun = this.row?.run?.id;
+  }
+  update(data: Snapshot) {
+    if (data.project_id !== this.data.project_id) return;
+    const key = this.row?.key;
+    const restart = data.instance_id !== this.data.instance_id || data.stream_id !== this.data.stream_id;
+    this.data = data;
+    if (this.stack.some((loc) => !data.boards[loc.board])) this.stack = [];
+    this.rebuild(key);
+    if (restart || this.row?.key !== key) {
+      this.show();
+      this.notice = restart ? '已重新连接，数据已刷新' : '列表已更新';
+    }
+  }
+  private switchTo(view: View) {
+    this.view = view;
+    this.stack = [];
+    this.reviewId = this.activeRun = undefined;
+    this.show();
+    this.rebuild();
+  }
+  private jump(boardId: string, nodeId: string) {
+    const board = this.data.boards[boardId];
+    const node = board?.nodes.find((n) => n.id === nodeId);
+    if (!node) {
+      this.notice = '地图中暂未找到这个步骤';
+      return;
+    }
+    this.switchTo(dimension(board));
+    this.folded.clear();
+    const parents = new Map<string, Target>();
+    for (const b of Object.values(this.data.boards)) {
+      for (const n of b.nodes) {
+        if (n.child_board_id) parents.set(n.child_board_id, { board: b, node: n });
+      }
+    }
+    let next: Target | undefined = { board, node };
+    const visited = new Set<string>();
+    while (next && !visited.has(next.board.board_id)) {
+      const id: string = next.board.board_id;
+      visited.add(id);
+      this.stack.unshift({ board: id, selected: nodeKey(next.board, next.node) });
+      next = parents.get(id);
+    }
+    this.rebuild(this.stack.at(-1)?.selected);
+  }
+  private back(collapse: boolean) {
+    if (this.panel) {
+      this.show();
+      return;
+    }
+    const row = this.row;
+    if (collapse && row?.branch && !this.folded.has(row.key)) {
+      this.folded.add(row.key);
+      this.rebuild(row.key);
+    } else if (collapse && row?.depth) {
+      while (this.index > 0 && this.rows[this.index].depth! >= row.depth) this.index--;
+    } else if (this.stack.length > 1) {
+      this.stack.pop();
+      this.rebuild(this.stack.at(-1)?.selected);
+    } else if (this.view === 'work' && row?.run) this.rebuild(row.run.id);
+  }
+  private enter() {
+    const row = this.row;
+    if (!row) return;
+    const { board, node, run } = row;
+    if (run) {
+      if (node && board) this.jump(board.board_id, node.id);
+      else if (this.rows[this.index + 1]?.run === run) this.index++;
+      else this.show({ kind: 'detail' });
+      return;
+    }
+    if (!board || !node) return;
+    const child = node.child_board_id;
+    if (this.folded.delete(row.key)) this.rebuild(row.key);
+    else if (child && this.data.boards[child]) {
+      if (this.stack.some((loc) => loc.board === child) || child === board.board_id) return;
+      if (!this.stack.length) this.stack.push({ board: board.board_id });
+      this.stack.at(-1)!.selected = row.key;
+      this.stack.push({ board: child });
+      this.rebuild();
+    } else if (row.branch && this.rows[this.index + 1]?.depth === row.depth! + 1) this.index++;
+    else this.show({ kind: 'detail' });
+  }
+  private async preview(
+    kind: 'file' | 'diff',
+    sources: Source[],
+    index = 0,
+    options: { review?: Mark; base?: string; standalone?: boolean } = {},
+  ) {
+    if (!sources.length) {
+      this.notice = '此步骤还没有关联文件';
+      return;
+    }
+    const p: Panel =
+      kind === 'file'
+        ? { kind, sources, index, standalone: options.standalone }
+        : { kind, sources, index, ...options };
+    this.show(p);
+    try {
+      if (p.kind === 'file') {
+        const data = await this.api.file(sources[index]);
+        if (p === this.panel) {
+          p.data = data;
+          this.scroll = Math.max(0, (data.focus_line ?? 0) - data.start_line - 4) || 0;
+        }
+      } else p.data = await this.api.diff(sources[index].path, p.base);
+    } catch (e) {
+      if (p === this.panel) this.notice = message(e);
+    }
+  }
+  private async write(action: () => Promise<unknown>, success: string) {
+    if (this.writing) return;
+    if (this.data.is_demo) {
+      this.notice = readOnly;
+      return;
+    }
+    if (!this.connected) {
+      this.notice = '连接恢复后再提交';
+      return;
+    }
+    const panel = this.panel;
+    this.writing = true;
+    this.notice = '正在提交…';
+    try {
+      await action();
+      if (panel === this.panel) this.show();
+      this.notice = success;
+    } catch (e) {
+      this.notice =
+        e instanceof ApiError
+          ? e.status === 409
+            ? '待办已更新，请重新查看后再操作'
+            : e.message
+          : '未收到确认，请核对最新状态；未自动重试';
+    } finally {
+      this.writing = false;
+    }
+  }
+  private async edit(key: Key) {
+    const p = this.panel;
+    if (!p || (p.kind !== 'compose' && p.kind !== 'search') || this.writing) return;
+    if (p.kind === 'search' && p.loading) return;
+    this.notice = '';
+    if (typeof key === 'object') {
+      if (p.text.length + key.text.length > 4000) {
+        this.notice = '内容超过 4000 字符，未追加本次输入';
+        return;
+      }
+      p.text += key.text;
+    } else if (key === 'backspace') p.text = backspace(p.text);
+    else if (p.kind === 'compose' && key === 'tab')
+      p.scope = cycle(p.scope, 1, (p.target.node.error_cases?.length ?? 0) + 1);
+    else if (key === 'enter' && p.text.trim()) {
+      if (p.kind === 'search') {
+        p.loading = true;
+        try {
+          p.hits = (await this.api.search(p.text.trim())).hits;
+        } catch (e) {
+          if (this.panel === p) this.notice = message(e);
+        } finally {
+          p.loading = false;
+        }
+      } else {
+        const { board, node } = p.target;
+        const error = node.error_cases?.[p.scope - 1];
+        const current = this.row?.node?.error_cases?.[p.scope - 1];
+        if (error && (error.message !== current?.message || error.condition !== current.condition)) {
+          this.notice = '提示已变化，请重新选择范围或按 Esc 重新编辑';
+          return;
+        }
+        await this.write(
+          () =>
+            this.api.createRequest({
+              board_id: board.board_id,
+              node_id: node.id,
+              instruction: p.text.trim(),
+              scope_label: error ? `提示 ${p.scope}` : '整个步骤',
+              ...(error && { error_case_index: p.scope - 1, target_message: error.message }),
+            }),
+          '已提交修改要求',
+        );
+      }
+    }
+  }
+
+  async handle(key: Key) {
+    if (key === 'esc') {
+      this.back(false);
+      return;
+    }
+    if (this.editing) return this.edit(key);
+    if (typeof key === 'object' && key.paste) return;
+    const k = typeof key === 'string' ? key : key.text;
+    const delta =
+      k === 'up' || k === 'k'
+        ? -1
+        : k === 'down' || k === 'j'
+          ? 1
+          : k === 'pageDown'
+            ? 10
+            : k === 'pageUp'
+              ? -10
+              : 0;
+    const p = this.panel;
+    this.notice = '';
+    if (k === 'h' || k === 'left') {
+      this.back(true);
+      return;
+    }
+    if (k === 'tab' || ['1', '2', '3'].includes(k)) {
+      this.switchTo(views[k === 'tab' ? cycle(views.indexOf(this.view), 1, 3) : Number(k) - 1]);
+      return;
+    }
+    if (k === '?') {
+      this.show(p?.kind === 'help' ? undefined : { kind: 'help' });
+      return;
+    }
+    if (k === '/') {
+      this.show({ kind: 'search', text: '', index: 0 });
+      return;
+    }
+    const enter = k === 'enter' || k === 'right' || k === 'l';
+    if (p?.kind === 'search') {
+      const hits = p.hits ?? [];
+      p.index = Math.max(0, Math.min(hits.length - 1, p.index + delta));
+      if (k === 'backspace') {
+        p.hits = undefined;
+        p.index = 0;
+      }
+      const hit = hits[p.index];
+      if (enter && hit) {
+        if (hit.board_id && hit.node_id) this.jump(hit.board_id, hit.node_id);
+        else if (hit.anchor) await this.preview('file', [hit.anchor], 0, { standalone: true });
+      }
+      return;
+    }
+    if (delta) {
+      if (p) this.scroll = Math.max(0, Math.min(this.scroll + delta, this.maxScroll));
+      else {
+        const row = this.rows[Math.max(0, Math.min(this.rows.length - 1, this.index + delta))];
+        this.reviewId = undefined;
+        if (row?.run && row.run.id !== this.activeRun) {
+          this.activeRun = row.run.id;
+          this.rebuild(row.key);
+        } else if (row) this.index = this.rows.indexOf(row);
+      }
+      return;
+    }
+    if (p?.kind === 'help') return;
+    // A code-only search hit has no board node. Never review or mark the row behind it.
+    if ((p?.kind === 'file' || p?.kind === 'diff') && p.standalone) {
+      if (k === 'g' || k === 'v')
+        return this.preview(k === 'g' ? 'diff' : 'file', p.sources, 0, { standalone: true });
+      if (['r', 'a', 'x'].includes(k)) this.notice = '请先在地图中选择要操作的步骤';
+      return;
+    }
+    if (k === 'e' && this.row?.run) {
+      this.show(p?.kind === 'spans' ? undefined : { kind: 'spans' });
+      return;
+    }
+    if (enter && !p) {
+      this.enter();
+      return;
+    }
+    if (k === 'd' && this.row) {
+      this.show(p?.kind === 'detail' ? undefined : { kind: 'detail' });
+      return;
+    }
+    if (this.data.is_demo && ['r', 'a', 'x', 'R'].includes(k)) {
+      this.notice = readOnly;
+      return;
+    }
+    if (k === 'R') return this.write(() => this.api.rescan(), '已重新扫描');
+    if ((k === '[' || k === ']') && (p?.kind === 'file' || p?.kind === 'diff')) {
+      const i = cycle(p.index, k === '[' ? -1 : 1, p.sources.length);
+      return p.kind === 'file'
+        ? this.preview('file', p.sources, i)
+        : this.preview('diff', p.sources, i, { review: p.review, base: p.base });
+    }
+    const { board, node } = this.row ?? {};
+    if (!board || !node) return;
+    const review = p?.kind === 'diff' ? p.review : this.review;
+    if (k === 'n' && this.reviews.length) {
+      this.reviewId = this.reviews[cycle(this.reviews.indexOf(this.review!), 1, this.reviews.length)].id;
+      this.show({ kind: 'detail' });
+    }
+    if (k === 'a' || k === 'x') {
+      if (!review) {
+        this.notice = '没有待确认的改动';
+        return;
+      }
+      return this.write(
+        () => this.api.updateRequest(review, k === 'a' ? 'done' : 'open'),
+        k === 'a' ? '已确认通过' : '已退回修改',
+      );
+    }
+    if (k === 'r') this.show({ kind: 'compose', target: { board, node }, scope: 0, text: '' });
+    const info = this.data.node_freshness[nodeKey(board, node)];
+    const sources = info?.resolved_anchors?.length ? info.resolved_anchors : (node.anchors ?? []);
+    if (k === 'v') return this.preview('file', sources);
+    if (k === 'g') {
+      const paths = review?.files_changed?.length
+        ? review.files_changed
+        : (review?.anchors?.length ? review.anchors : sources)
+            .filter((a) => a.kind !== 'directory')
+            .map((a) => a.path);
+      return this.preview(
+        'diff',
+        [...new Set(paths)].map((path) => ({ path })),
+        0,
+        { review, base: review?.base_commit || info?.baseline_commit || board.synced_at_commit },
+      );
+    }
+  }
+}
