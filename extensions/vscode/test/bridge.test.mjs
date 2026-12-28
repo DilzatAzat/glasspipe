@@ -38,6 +38,7 @@ test('whitelisted reads go over loopback GET with the bound project_id injected'
     project_id: 'proj a/ü',
     project_name: 'proj a/ü',
     folder_name: 'folder',
+    origin: `http://127.0.0.1:${daemon.port}`,
   })
   const cases = [
     ['boards', {}, '/api/boards'],

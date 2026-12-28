@@ -209,10 +209,7 @@ export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, 
         <div className="popover more">
           <h3>地图操作</h3>
           <p>实线表示业务关系，虚线表示部署或旁路。蓝线标出当前路径。</p>
-          <p>
-            点击卡片进入下一级，＋展开分支，文档图标
-            {host.readonly ? '查看详情。提要求请在浏览器打开。' : '查看详情或提要求。'}
-          </p>
+          <p>点击卡片进入下一级，＋展开分支，文档图标 查看详情或提要求。</p>
           <p>⌘ / Ctrl K 搜索，Esc 关闭面板或返回上一层。</p>
         </div>
       )}

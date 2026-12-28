@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { ExternalLink, X } from 'lucide-react'
+import { X } from 'lucide-react'
 import type {
   AiRequest,
   MacroPhase,
@@ -19,6 +19,7 @@ import { projectPrompt } from './projectPrompt'
 import { IntentComposer } from './IntentComposer'
 import { DiffFiles, validCommit, RequestReview, ReviewActions } from './RequestReview'
 import { Button } from './ui'
+import { useApiOrigin } from './host'
 interface Props {
   board: PipelineBoard
   node: PipelineNode
@@ -89,6 +90,8 @@ export function NodeInspector(props: Props) {
   const { board, node, hit, snapshot: s, actions, close, drafts } = props
   const host = actions.transport.capabilities
   const intervene = props.intervene && !host.readonly
+  // Host's verified loopback origin in the IDE; page origin in the browser.
+  const api = useApiOrigin(actions.transport)
   const cases = node.error_cases ?? [],
     initial = errorIndex(node, hit)
   const [index, select] = useState<number | null>(
@@ -321,17 +324,7 @@ export function NodeInspector(props: Props) {
           ))}
         </div>
       </div>
-      {host.readonly ? (
-        host.canOpenInBrowser && (
-          <div className="drawer-actions host-actions">
-            <Button size="md" onClick={() => actions.transport.openInBrowser?.()}>
-              <ExternalLink size={15} />
-              在浏览器打开
-            </Button>
-            <small>在浏览器中提要求或验收改动</small>
-          </div>
-        )
-      ) : s.is_demo ? (
+      {s.is_demo ? (
         <p className="demo">示例只读，切换到本地项目即可提要求。</p>
       ) : review ? (
         request?.state === 'review' &&
@@ -341,7 +334,11 @@ export function NodeInspector(props: Props) {
           <IntentComposer
             key={String(index)}
             snapshot={s}
-            projectContext={`${projectPrompt(s)}\n若使用 HTTP，先 GET ${window.location.origin}/api/boards?project_id=${encodeURIComponent(s.project_id)} 核对项目，每次请求均保留该项目参数。`}
+            projectContext={
+              api
+                ? `${projectPrompt(s)}\n若使用 HTTP，先 GET ${api}/api/boards?project_id=${encodeURIComponent(s.project_id)} 核对项目，每次请求均保留该项目参数。`
+                : projectPrompt(s)
+            }
             {...{ actions, board, node, index, scope, plan, drafts }}
             file={original}
             evidence={original && evidence?.key === previewKey(original) ? evidence : undefined}

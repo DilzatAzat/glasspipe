@@ -1,4 +1,4 @@
-// P1-3: 「在浏览器打开」 only where the host holds a bound project.
+// P1-3 / §9: 「在浏览器打开」 stays an optional action, shown only where the host holds a bound project.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
@@ -8,7 +8,8 @@ globalThis.window ??= { location: { origin: 'vscode-webview://x', search: '' }, 
 const { renderToStaticMarkup, createElement, HostStatePage, HostNotice } = require('../test-dist/webApp.cjs')
 
 const transport = {
-  capabilities: { mode: 'ide', readonly: true, canSwitchProject: false, canOpenSource: true, canOpenInBrowser: true },
+  capabilities: { mode: 'ide', readonly: false, canSwitchProject: false, canOpenSource: true, canOpenInBrowser: true },
+  apiOrigin: () => undefined,
   openInBrowser() {},
   selectFolder() {},
   refreshHost() {},
