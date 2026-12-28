@@ -212,11 +212,8 @@ export function badges(s: Snapshot, b: Board, n: Step) {
           : '',
     tasks.some((r) => r.state === 'review') ? 'AI 待确认' : tasks.length ? 'AI 待办' : '',
     live?.is_actively_touched || live?.dirty_files?.length ? '近期编辑' : '',
-    n.child_board_id
-      ? s.boards[n.child_board_id]
-        ? `子流程 +${s.boards[n.child_board_id].nodes.length}`
-        : '可下钻'
-      : '',
+    // A child board that is not loaded cannot be entered: show nothing rather than promise a drill.
+    n.child_board_id && s.boards[n.child_board_id] ? `子流程 +${s.boards[n.child_board_id].nodes.length}` : '',
   ]
     .filter(Boolean)
     .join(' · ');

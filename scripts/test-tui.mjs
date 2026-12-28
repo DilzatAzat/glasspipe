@@ -733,7 +733,10 @@ async function shellPolish(snapshot, api) {
   };
   const data = structuredClone(snapshot);
   data.runs[0].phases[0].detail = '细读表单校验';
-  data.boards.journey.nodes.push({ id: 'gone', title: '外部子流程', child_board_id: 'missing' });
+  data.boards.journey.nodes.push(
+    { id: 'gone', title: '外部子流程', child_board_id: 'missing' },
+    { id: 'self', title: '自身入口', child_board_id: 'journey' },
+  );
 
   // P0: a drillable card reads as a sub-flow, never as an orphan separator.
   const journey = new State(data, api, 'journey');
@@ -744,15 +747,68 @@ async function shellPolish(snapshot, api) {
   assert.match(rows.at(-1), /用户登录 · .*子流程 \+1/);
   assert.match(rows.at(-1), /Enter 下钻/);
   assert.doesNotMatch(rows.at(-1), /Enter 详情/);
-  const { badges } = await import('../cli/dist/cli/tui/model.js');
-  const gone = data.boards.journey.nodes.at(-1);
-  assert.equal(badges(data, data.boards.journey, gone), '可下钻');
   journey.index = journey.rows.findIndex((r) => r.node?.id === 'home');
   rows = plain(journey);
   assert.match(rows.at(-1), /Enter 详情/);
   assert.doesNotMatch(rows.at(-1), /Enter 下钻/);
   for (const w of [140, 100, 80, 56]) assert.doesNotMatch(plain(journey, w).join('\n'), / › · /);
-  pass('drillable cards show 子流程 +N / 可下钻, footer Enter hint follows drill vs detail');
+  pass('drillable cards show 子流程 +N, footer Enter hint follows drill vs detail');
+
+  // Each footer hint is checked against what the key then does.
+  const select = (state, id) => {
+    state.index = state.rows.findIndex((r) => r.node?.id === id);
+    assert(state.index >= 0, id);
+    return plain(state);
+  };
+  const { badges } = await import('../cli/dist/cli/tui/model.js');
+  const loop = structuredClone(data);
+  // journey › form › nested, where nested links back to its ancestor journey board.
+  loop.boards.form.nodes[0].child_board_id = 'nested';
+  loop.boards.nested = {
+    board_id: 'nested',
+    title: '嵌套步骤',
+    dimension: 'journey',
+    nodes: [{ id: 'up', title: '回到流程', child_board_id: 'journey' }],
+    edges: [],
+  };
+  const flow = new State(loop, api, 'journey');
+  // A child board that is not loaded: no drill badge, Enter opens the detail.
+  assert.equal(badges(flow.data, flow.data.boards.journey, flow.data.boards.journey.nodes.find((n) => n.id === 'gone')), '');
+  rows = select(flow, 'gone');
+  assert.match(rows.at(-1), /^外部子流程 +←↑↓→ 选卡片 {2}Enter 详情 {2}v 源码/);
+  assert.doesNotMatch(rows.join('\n'), /可下钻|子流程 \+|Enter 下钻/);
+  await press(flow, 'enter');
+  assert.equal(flow.panel?.kind, 'detail');
+  assert.equal(flow.board.board_id, 'journey');
+  await press(flow, 'esc');
+  // Self-reference: Enter is refused, so the hint points at d.
+  rows = select(flow, 'self');
+  assert.match(rows.at(-1), /←↑↓→ 选卡片 {2}d 详情 {2}v 源码/);
+  assert.doesNotMatch(rows.at(-1), /Enter/);
+  await press(flow, 'enter');
+  assert.equal(flow.panel, undefined);
+  assert.equal(flow.board.board_id, 'journey');
+  await press(flow, 'd');
+  assert.equal(flow.panel?.kind, 'detail');
+  await press(flow, 'esc');
+  // Normal drill, then a card that links back to an ancestor.
+  rows = select(flow, 'login');
+  assert.match(rows.at(-1), /←↑↓→ 选卡片 {2}Enter 下钻 {2}v 源码/);
+  await press(flow, 'enter');
+  assert.equal(flow.board.board_id, 'form');
+  rows = select(flow, 'save');
+  assert.match(rows.at(-1), /Enter 下钻/);
+  await press(flow, 'enter');
+  assert.equal(flow.board.board_id, 'nested');
+  assert.equal(flow.stack.length, 3);
+  rows = select(flow, 'up');
+  assert.match(rows.at(-1), /^回到流程 · 子流程 \+\d+ +←↑↓→ 选卡片 {2}d 详情 {2}v 源码/);
+  await press(flow, 'enter');
+  assert.equal(flow.panel, undefined);
+  assert.equal(flow.board.board_id, 'nested');
+  assert.equal(flow.stack.length, 3);
+  for (const w of [100, 80]) assert.match(plain(flow, w).at(-1), /d 详情/);
+  pass('missing child: no badge + Enter 详情; self or ancestor child: d 详情, Enter refused; normal drill');
 
   // P1: arch without explicit layers lists no default group; explicit layers still show.
   const flat = structuredClone(snapshot);
@@ -782,7 +838,7 @@ async function shellPolish(snapshot, api) {
   assert.match(rows.join('\n'), /①/);
   assert.equal(work.row.run.id, 'one');
   assert.equal(work.row.node, undefined);
-  assert.match(rows.at(-1), /←↑↓→ 选阶段\/模块 {2}Enter 详情 {2}e 明细/);
+  assert.match(rows.at(-1), /←↑↓→ 选阶段\/模块 {2}d 详情 {2}e 明细 {2}\/ 搜索 {2}\? 帮助 {2}q 退出$/);
   await press(work, 'e');
   assert.match(plain(work, 140)[1], /e 收起明细/);
   await press(work, 'e');
@@ -802,6 +858,59 @@ async function shellPolish(snapshot, api) {
   assert.match(rows.at(-1), /Enter 跳到地图 {2}v 源码 {2}g 差异 {2}\? 帮助/);
   assert.doesNotMatch(rows.at(-1), /r 提要求/);
   pass('work context shows harness, phase and module counts; footer hints follow phase vs module');
+
+  // On the run row, Enter differs by focus (phase: detail, step toggle: expand, current run: no-op).
+  // The footer advertises only d and e, which behave the same on all of them.
+  const single = structuredClone(data);
+  single.runs = [{ ...single.runs[0], phases: single.runs[0].phases.slice(0, 1), touched_modules: [] }];
+  const solo = new State(single, api, 'work');
+  const hint = /←↑↓→ 选阶段\/模块 {2}d 详情 {2}e 明细 {2}\/ 搜索 {2}\? 帮助 {2}q 退出$/;
+  const footerAt = (w) => plain(solo, w).at(-1);
+  const focusCheck = async (kind) => {
+    assert.equal(solo.workTarget?.kind, kind);
+    assert.equal(solo.row.node, undefined);
+    assert.match(footerAt(140), hint);
+    assert.match(footerAt(100), /←↑↓→ 选阶段\/模块 {2}d 详情 {2}e 明细 {2}\? 帮助/);
+    assert.match(footerAt(80), /d 详情 {2}e 明细 {2}\? 帮助/);
+    for (const w of [140, 100, 80, 56]) assert.doesNotMatch(footerAt(w), /Enter/);
+    await press(solo, 'd');
+    assert.equal(solo.panel?.kind, 'detail');
+    await press(solo, 'esc');
+    const before = solo.spansExpanded;
+    await press(solo, 'e');
+    assert.equal(solo.spansExpanded, !before);
+    await press(solo, 'e');
+    footerAt(140);
+  };
+  footerAt(140);
+  await focusCheck('phase');
+  await press(solo, 'down');
+  footerAt(140);
+  await focusCheck('expand_spans');
+  await press(solo, 'enter');
+  assert(solo.spansExpanded && !solo.panel, 'Enter on the toggle expands, never opens a detail');
+  await press(solo, 'enter');
+  footerAt(140);
+  await press(solo, 'up');
+  footerAt(140);
+  await press(solo, 'up');
+  footerAt(140);
+  await focusCheck('run');
+  await press(solo, 'enter');
+  assert(!solo.panel && !solo.spansExpanded, 'Enter on the current run pill does nothing');
+  const bare = new State({ ...structuredClone(single), runs: [{ ...single.runs[0], phases: [] }] }, api, 'work');
+  assert.match(plain(bare, 140).at(-1), hint);
+  assert.equal(bare.workTarget?.kind, 'run');
+  // Previewing another run keeps its Enter hint; it is not a run-row hint.
+  const two = structuredClone(data);
+  two.runs.push({ ...two.runs[0], id: 'two', title: '第二次运行', status: 'ok', updated_at: '2025' });
+  const multi = new State(two, api, 'work');
+  plain(multi, 140);
+  await press(multi, 'up');
+  await press(multi, 'right');
+  assert.equal(multi.previewRun?.id, 'two');
+  assert.match(plain(multi, 140).at(-1), /^Enter 切换到 Codex · 第二次运行/);
+  pass('work run row hints d 详情 / e 明细 on phase, step toggle and current run; preview keeps Enter 切换到');
 
   // P1: overflow is labelled and highlighted in Layout A, compact on narrow panes.
   const wide = new SpatialFixture(structuredClone(snapshot), api, 'arch');

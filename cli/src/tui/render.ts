@@ -249,17 +249,26 @@ function keyHints(s: State, width: number) {
       : width >= 72
         ? 'Enter 跳到地图  v 源码  ? 帮助  q 退出'
         : '? 帮助  q 退出';
+  // The run row covers the phase, the current run pill and the step toggle, where Enter
+  // does different things. d and e act the same on all of them.
   if (s.view === 'work' && run)
     return width >= 124
-      ? '←↑↓→ 选阶段/模块  Enter 详情  e 明细  / 搜索  ? 帮助  q 退出'
+      ? '←↑↓→ 选阶段/模块  d 详情  e 明细  / 搜索  ? 帮助  q 退出'
       : width >= 88
-        ? '←↑↓→ 选阶段/模块  Enter 详情  e 明细  ? 帮助  q 退出'
+        ? '←↑↓→ 选阶段/模块  d 详情  e 明细  ? 帮助  q 退出'
         : width >= 72
-          ? 'Enter 详情  e 明细  ? 帮助  q 退出'
+          ? 'd 详情  e 明细  ? 帮助  q 退出'
           : '? 帮助  q 退出';
   if (!node || !board) return width >= 72 ? '/ 搜索  ? 帮助  q 退出' : '? 帮助  q 退出';
-  // Match what Enter actually does: drill only when the child board is present.
-  const enter = node.child_board_id && s.data.boards[node.child_board_id] ? 'Enter 下钻' : 'Enter 详情';
+  // Same branches as State.enter(): no loaded child opens the detail; a loaded child drills
+  // unless it is this board or an ancestor, where Enter does nothing and d still works.
+  const child = node.child_board_id;
+  const enter =
+    !child || !s.data.boards[child]
+      ? 'Enter 详情'
+      : child !== board.board_id && !s.stack.some((loc) => loc.board === child)
+        ? 'Enter 下钻'
+        : 'd 详情';
   return width >= 124
     ? `←↑↓→ 选卡片  ${enter}  v 源码  g 差异${write}  / 搜索  ? 帮助  q 退出`
     : width >= 88
