@@ -67,7 +67,7 @@ export interface Run {
   updated_at: string;
   status: string;
   macro_summary?: string;
-  phases?: { kind: string; title: string; status: string; summary: string }[];
+  phases?: { kind: string; title: string; status: string; summary: string; detail?: string }[];
   touched_modules?: {
     board_id: string;
     node_id: string;
@@ -212,7 +212,11 @@ export function badges(s: Snapshot, b: Board, n: Step) {
           : '',
     tasks.some((r) => r.state === 'review') ? 'AI 待确认' : tasks.length ? 'AI 待办' : '',
     live?.is_actively_touched || live?.dirty_files?.length ? '近期编辑' : '',
-    n.child_board_id ? '›' : '',
+    n.child_board_id
+      ? s.boards[n.child_board_id]
+        ? `子流程 +${s.boards[n.child_board_id].nodes.length}`
+        : '可下钻'
+      : '',
   ]
     .filter(Boolean)
     .join(' · ');

@@ -724,6 +724,117 @@ async function panelsAndTree(snapshot, api) {
   );
 }
 
+// Layout A shell bars: what the context bar and footer say for each view and card kind.
+async function shellPolish(snapshot, api) {
+  const plain = (state, w = 140, h = 18) => {
+    const rows = render(state, w, h, true);
+    bounds(rows, w, h);
+    return rows.map(stripAnsi);
+  };
+  const data = structuredClone(snapshot);
+  data.runs[0].phases[0].detail = '细读表单校验';
+  data.boards.journey.nodes.push({ id: 'gone', title: '外部子流程', child_board_id: 'missing' });
+
+  // P0: a drillable card reads as a sub-flow, never as an orphan separator.
+  const journey = new State(data, api, 'journey');
+  journey.connected = true;
+  let rows = plain(journey);
+  assert.equal(journey.row.node.id, 'login');
+  assert.doesNotMatch(rows.at(-1), / · › · |· ›$/);
+  assert.match(rows.at(-1), /用户登录 · .*子流程 \+1/);
+  assert.match(rows.at(-1), /Enter 下钻/);
+  assert.doesNotMatch(rows.at(-1), /Enter 详情/);
+  const { badges } = await import('../cli/dist/cli/tui/model.js');
+  const gone = data.boards.journey.nodes.at(-1);
+  assert.equal(badges(data, data.boards.journey, gone), '可下钻');
+  journey.index = journey.rows.findIndex((r) => r.node?.id === 'home');
+  rows = plain(journey);
+  assert.match(rows.at(-1), /Enter 详情/);
+  assert.doesNotMatch(rows.at(-1), /Enter 下钻/);
+  for (const w of [140, 100, 80, 56]) assert.doesNotMatch(plain(journey, w).join('\n'), / › · /);
+  pass('drillable cards show 子流程 +N / 可下钻, footer Enter hint follows drill vs detail');
+
+  // P1: arch without explicit layers lists no default group; explicit layers still show.
+  const flat = structuredClone(snapshot);
+  flat.boards.live = {
+    board_id: 'live',
+    title: 'AuditBot',
+    nodes: ['采集', '解析', '比对', '报告', '通知', '归档'].map((title, i) => ({ id: `m${i}`, title })),
+    edges: [],
+  };
+  const arch = new State(flat, api, 'arch');
+  rows = plain(arch);
+  assert.match(rows[1], /AuditBot {2}· {2}6 模块/);
+  assert.doesNotMatch(rows[1], /· {2}模块/);
+  assert.match(rows.at(-1), /Enter 详情/);
+  rows = plain(new State(snapshot, api, 'arch'));
+  assert.match(rows[1], /服务架构 {2}· {2}2 模块 {2}· {2}客户端 → 服务端/);
+  pass('arch context bar lists layers only when nodes declare them');
+
+  // P1: the work bar carries run identity; the canvas alone draws the phase track.
+  const work = new State(data, api, 'work');
+  for (const w of [140, 100, 80]) {
+    rows = plain(work, w);
+    assert.doesNotMatch(rows[1], /①|→ ②/);
+  }
+  rows = plain(work, 140);
+  assert.match(rows[1], /Codex {2}· {2}登录体验 {2}· {2}3 阶段 {2}· {2}涉及模块 1 {2}· {2}e 展开明细/);
+  assert.match(rows.join('\n'), /①/);
+  assert.equal(work.row.run.id, 'one');
+  assert.equal(work.row.node, undefined);
+  assert.match(rows.at(-1), /←↑↓→ 选阶段\/模块 {2}Enter 详情 {2}e 明细/);
+  await press(work, 'e');
+  assert.match(plain(work, 140)[1], /e 收起明细/);
+  await press(work, 'e');
+  await press(work, 'd');
+  frames(work, /细读表单校验/);
+  await press(work, 'esc');
+  await press(work, 'down');
+  plain(work, 140);
+  assert.equal(work.row.node?.id, 'login');
+  rows = plain(work, 140);
+  assert.match(rows.at(-1), /Enter 跳到地图 {2}v 源码 {2}g 差异 {2}r 提要求 {2}\? 帮助 {2}q 退出/);
+  const demo = new State({ ...structuredClone(data), is_demo: true }, api, 'work');
+  plain(demo, 140);
+  await press(demo, 'down');
+  assert.equal(demo.row.node?.id, 'login');
+  rows = plain(demo, 140);
+  assert.match(rows.at(-1), /Enter 跳到地图 {2}v 源码 {2}g 差异 {2}\? 帮助/);
+  assert.doesNotMatch(rows.at(-1), /r 提要求/);
+  pass('work context shows harness, phase and module counts; footer hints follow phase vs module');
+
+  // P1: overflow is labelled and highlighted in Layout A, compact on narrow panes.
+  const wide = new SpatialFixture(structuredClone(snapshot), api, 'arch');
+  for (const [w, h] of [
+    [140, 18],
+    [80, 18],
+    [72, 18],
+  ]) {
+    const colored = render(wide, w, h, true);
+    bounds(colored, w, h);
+    const bar = stripAnsi(colored[1]);
+    assert.match(bar, /\[滚动 [◂▸▴▾]+\]$/);
+    assert.equal(displayWidth(bar), w);
+    assert(colored[1].includes(`\x1b[${'33'}m[滚动`));
+  }
+  for (const w of [71, 56, 48]) {
+    const bar = stripAnsi(render(wide, w, 18, true)[1]);
+    assert.doesNotMatch(bar, /滚动/);
+    assert.match(bar, /[▸▾]$/);
+    assert(displayWidth(bar) <= w);
+  }
+  assert.doesNotMatch(plain(new State(snapshot, api, 'arch'), 140)[1], /滚动/);
+  // Drilled: the back button keeps its cell even with the scroll label on the same row.
+  const drill = new State(structuredClone(snapshot), api, 'journey');
+  plain(drill);
+  await press(drill, 'enter');
+  assert.equal(drill.board.board_id, 'form');
+  rows = plain(drill);
+  assert.deepEqual(drill.backButton, { x: 0, y: 1, width: 2, height: 1 });
+  assert(rows[1].startsWith('← 使用流程 › 提交表单'));
+  pass('scroll overflow reads [滚动 ◂▸▴▾] in gold at >=72 cols, bare arrows below, back button intact');
+}
+
 async function units() {
   const source = join(root, 'cli/src/tui');
   for (const f of readdirSync(source)) assert.doesNotMatch(readFileSync(join(source, f), 'utf8'), banned);
@@ -916,6 +1027,7 @@ async function units() {
   await liveFocus(snapshot, api);
   await panelsAndTree(snapshot, api);
   await originalText(snapshot, api);
+  await shellPolish(snapshot, api);
   await clientLimits(snapshot);
   const state = new State(snapshot, api);
   state.connected = true;

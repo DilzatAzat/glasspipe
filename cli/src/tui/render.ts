@@ -69,7 +69,7 @@ function detail(s: State, width: number): Line[] {
   if (run) {
     const result = [...wrap(run.macro_summary || run.title, width, cyan), ...wrap(track(run), width)];
     const phase = run.phases?.[s.selectedPhaseIndex];
-    if (phase) result.push(...wrap(`${phase.title} · ${phase.summary}`, width, gold));
+    if (phase) result.push(...wrap(`${phase.title} · ${phase.detail || phase.summary}`, width, gold));
     if (s.spansExpanded) {
       result.push(line('原始步骤 · e 收起', cyan));
       for (const span of run.spans ?? []) {
@@ -215,7 +215,7 @@ function header(s: State, width: number, color: boolean) {
   return text;
 }
 
-function context(s: State, width: number, arrows: string) {
+function context(s: State, width: number, arrows: string, color: boolean) {
   s.backButton = undefined;
   let text: string;
   if (s.stack.length > 1) {
@@ -223,16 +223,50 @@ function context(s: State, width: number, arrows: string) {
     text = '← ' + s.stack.map((loc) => s.data.boards[loc.board].title).join(' › ');
   } else if (s.view === 'work') {
     const run = s.row?.run;
+    // The canvas already draws the phase track; this bar carries the run's identity.
     text = run
-      ? `${track(run)}  ·  涉及模块 ${run.touched_modules?.length ?? 0}  ·  ${run.title}  ·  e ${s.spansExpanded ? '收起' : '展开'}步骤`
+      ? `${run.harness}  ·  ${run.title}  ·  ${run.phases?.length ?? 0} 阶段  ·  涉及模块 ${run.touched_modules?.length ?? 0}  ·  e ${s.spansExpanded ? '收起' : '展开'}明细`
       : '工作白盒';
   } else {
     const layers = s.rows.flatMap((row) => (row.group ? [row.group] : []));
     text = `${s.board?.title || labels[s.view]}  ·  ${s.rows.length} ${s.view === 'arch' ? '模块' : '步骤'}`;
-    if (layers.length) text += '  ·  ' + layers.join(' → ');
+    // Without any explicit layer every module falls into the default group: nothing to list.
+    const layered = s.board?.nodes.some((n) => n.layer?.trim());
+    if (layered && layers.length && !(layers.length === 1 && layers[0] === '模块'))
+      text += '  ·  ' + layers.join(' → ');
   }
-  const right = fit(arrows, width);
-  return pad(text, width - displayWidth(right)) + right;
+  // In an 18-row strip a dim arrow is easy to miss: label the overflow and highlight it.
+  const right = fit(arrows && width >= 72 ? `[滚动 ${arrows}]` : arrows, width);
+  return paint(pad(text, width - displayWidth(right)), dim, color) + paint(right, arrows ? gold : dim, color);
+}
+
+function keyHints(s: State, width: number) {
+  const { node, board, run } = s.row ?? {};
+  const write = s.data.is_demo ? '' : '  r 提要求';
+  if (s.view === 'work' && node)
+    return width >= 88
+      ? `Enter 跳到地图  v 源码  g 差异${write}  ? 帮助  q 退出`
+      : width >= 72
+        ? 'Enter 跳到地图  v 源码  ? 帮助  q 退出'
+        : '? 帮助  q 退出';
+  if (s.view === 'work' && run)
+    return width >= 124
+      ? '←↑↓→ 选阶段/模块  Enter 详情  e 明细  / 搜索  ? 帮助  q 退出'
+      : width >= 88
+        ? '←↑↓→ 选阶段/模块  Enter 详情  e 明细  ? 帮助  q 退出'
+        : width >= 72
+          ? 'Enter 详情  e 明细  ? 帮助  q 退出'
+          : '? 帮助  q 退出';
+  if (!node || !board) return width >= 72 ? '/ 搜索  ? 帮助  q 退出' : '? 帮助  q 退出';
+  // Match what Enter actually does: drill only when the child board is present.
+  const enter = node.child_board_id && s.data.boards[node.child_board_id] ? 'Enter 下钻' : 'Enter 详情';
+  return width >= 124
+    ? `←↑↓→ 选卡片  ${enter}  v 源码  g 差异${write}  / 搜索  ? 帮助  q 退出`
+    : width >= 88
+      ? `${enter}  v 源码  g 差异${write}  ? 帮助  q 退出`
+      : width >= 72
+        ? `←↑↓→ 选卡片  ${enter}  ? 帮助  q 退出`
+        : '? 帮助  q 退出';
 }
 
 function footer(s: State, width: number, color: boolean) {
@@ -266,13 +300,7 @@ function footer(s: State, width: number, color: boolean) {
       ? 'a 确认通过  x 还要再改  [ ] 切文件  Esc 返回'
       : s.panel
         ? '↑↓ 滚动  Esc 返回  q 退出'
-        : width >= 124
-          ? `←↑↓→ 选卡片  Enter 详情/下钻  v 源码  g 差异${s.data.is_demo ? '' : '  r 提要求'}  / 搜索  ? 帮助  q 退出`
-          : width >= 88
-            ? `Enter 进入  v 源码  g 差异${s.data.is_demo ? '' : '  r 提要求'}  ? 帮助  q 退出`
-            : width >= 72
-              ? '←↑↓→ 选卡片  Enter 进入  ? 帮助  q 退出'
-              : '? 帮助  q 退出';
+        : keyHints(s, width);
   const keys = fit(hints, width);
   const room = width - displayWidth(keys);
   return pad(summary, Math.max(0, room - 1)) + (room ? ' ' : '') + paint(keys, cyan, color);
@@ -327,7 +355,7 @@ export function render(s: State, cols: number, rows: number, color = false): str
   const arrows = [can?.left && '◂', can?.right && '▸', can?.up && '▴', can?.down && '▾']
     .filter(Boolean)
     .join('');
-  const out = [header(s, cols, color), paint(context(s, cols, arrows), dim, color)];
+  const out = [header(s, cols, color), context(s, cols, arrows, color)];
   const empty =
     s.view === 'work'
       ? ['尚无运行记录', '在项目中启动 Claude Code 或 Codex，工作阶段将在这里更新。']
