@@ -1,0 +1,6 @@
+# Keep deterministic LF line endings for byte-verified plugin artifacts and their sources
+.agents/** text eol=lf
+.claude-plugin/** text eol=lf
+plugins/** text eol=lf
+skills/glasspipe/SKILL.md text eol=lf
+web/public/pipeline.svg text eol=lf

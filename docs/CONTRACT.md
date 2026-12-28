@@ -539,9 +539,10 @@ export interface MacroPhase {
    - **Claude Code (`.claude-plugin/marketplace.json` + `plugins/claude/glasspipe/`)**:
      - `.claude-plugin/marketplace.json`: `name: "glasspipe-tools"`, `owner: { name: "Glasspipe" }`, `metadata: { description }`, `plugins: [{ name: "glasspipe", source: "./plugins/claude/glasspipe", description, version, author: { name: "Glasspipe" }, repository: "https://github.com/DilzatAzat/glasspipe", license: "MIT" }]`.
      - `plugins/claude/glasspipe/.claude-plugin/plugin.json`: `name: "glasspipe"`, `version`, `description`, `author: { name: "Glasspipe" }`, `repository: "https://github.com/DilzatAzat/glasspipe"`, `license: "MIT"`.
+     - `plugins/claude/glasspipe/.claude-plugin/icon.svg`: exact copy of `web/public/pipeline.svg` (eliminates local `ICON_MISSING` warning under `--strict --profile directory`; public directory submission requires a 512–2048px PNG/JPEG).
      - `plugins/claude/glasspipe/.mcp.json` (at plugin root — auto-discovered, NEVER inside `.claude-plugin/` and NEVER duplicated in `plugin.json`): `{ "mcpServers": { "glasspipe": { "command": "glasspipe", "args": ["mcp"] } } }`.
      - `plugins/claude/glasspipe/skills/glasspipe/SKILL.md`: exact copy of `skills/glasspipe/SKILL.md`.
-     - `plugins/claude/glasspipe/README.md`: concise (>=40 words) English/bilingual install & usage overview referencing `glasspipe` CLI and `glasspipe setup` (satisfies Claude plugin directory README check).
+     - `plugins/claude/glasspipe/README.md`: concise (>=40 words) English/bilingual install & usage overview referencing `npm install -g glasspipe`, `claude plugin marketplace add ./`, and `glasspipe setup` (satisfies Claude plugin directory README check).
    - **Antigravity (`plugins/antigravity/glasspipe/`)**:
      - `plugins/antigravity/glasspipe/plugin.json`: `name: "glasspipe"`, `displayName: "Glasspipe"`, `version`, `description`, `author: { name: "Glasspipe" }`, `repository: "https://github.com/DilzatAzat/glasspipe"`, `logo: "assets/logo.svg"`.
      - `plugins/antigravity/glasspipe/mcp_config.json`: `{ "mcpServers": { "glasspipe": { "command": "glasspipe", "args": ["mcp"] } } }`.
