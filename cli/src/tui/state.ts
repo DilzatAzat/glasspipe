@@ -1,6 +1,8 @@
 import { ApiError, type Client } from './client.js';
 import { backspace } from './width.js';
-import type { Key } from './input.js';
+import type { Key, Mouse } from './input.js';
+import type { CanvasScene, HitRect, HitTarget, NavDir, RenderedViewport } from './canvasTypes.js';
+import { buildArchScene, buildJourneyScene, buildWorkScene, focusScroll, neighborOf } from './layout.js';
 import {
   dimension,
   initialView,
@@ -23,13 +25,34 @@ import {
   type View,
 } from './model.js';
 
+type Rect = Omit<HitRect, 'target'>;
+const contains = (rect: Rect, x: number, y: number) =>
+  x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
+const directions = new Map<string, NavDir>([
+  ['up', 'up'],
+  ['down', 'down'],
+  ['left', 'left'],
+  ['right', 'right'],
+  ['k', 'up'],
+  ['j', 'down'],
+  ['h', 'left'],
+  ['l', 'right'],
+]);
+
 type Location = { board: string; selected?: string };
 type Target = { board: Board; node: Step };
 type Panel =
-  | { kind: 'help' | 'detail' | 'spans' }
+  | { kind: 'help' | 'detail' }
   | { kind: 'compose'; target: Target; text: string; scope: number }
   | { kind: 'search'; text: string; hits?: Hit[]; index: number; loading?: boolean }
-  | { kind: 'file'; sources: Source[]; index: number; data?: Preview; standalone?: boolean }
+  | {
+      kind: 'file';
+      sources: Source[];
+      index: number;
+      data?: Preview;
+      focusWidth?: number;
+      standalone?: boolean;
+    }
   | {
       kind: 'diff';
       sources: Source[];
@@ -46,7 +69,27 @@ const message = (e: unknown) => (e instanceof Error ? e.message : '请求失败'
 export class State {
   view: View;
   stack: Location[] = [];
-  folded = new Set<string>();
+  private collapsed = new Map<string, Set<string>>();
+  get collapsedIds() {
+    const id = this.board?.board_id ?? '';
+    if (!this.collapsed.has(id)) this.collapsed.set(id, new Set());
+    return this.collapsed.get(id)!;
+  }
+  tabs: (Rect & { view: View })[] = [];
+  backButton?: Rect;
+  modal?: { box: Rect; close: Rect };
+  private lastClick?: { key: string; time: number };
+  private width = 80;
+  private height = 21;
+  private scene?: CanvasScene;
+  private viewport?: RenderedViewport;
+  private follow = true;
+  scrollX = 0;
+  scrollY = 0;
+  protected workFocus?: string;
+  private workTarget?: HitTarget;
+  selectedPhaseIndex = 0;
+  spansExpanded = false;
   rows: Row[] = [];
   index = 0;
   panel?: Panel;
@@ -97,23 +140,36 @@ export class State {
     return this.panel?.kind === 'compose' || (this.panel?.kind === 'search' && !this.panel.hits);
   }
   private show(panel?: Panel) {
+    this.modal = undefined;
+    this.lastClick = undefined;
     this.panel = panel;
     this.scroll = this.maxScroll = 0;
     this.notice = '';
   }
+  private resetCamera() {
+    this.scrollX = this.scrollY = 0;
+    this.follow = true;
+    this.scene = this.viewport = this.lastClick = undefined;
+    this.reviewId = undefined;
+  }
   private rebuild(key?: string) {
+    this.scene = undefined;
     const b = this.board;
     this.rows =
-      this.view === 'work'
-        ? workRows(this.data, this.activeRun)
-        : b
-          ? mapRows(this.data, b, this.folded)
-          : [];
+      this.view === 'work' ? workRows(this.data, this.activeRun) : b ? mapRows(this.data, b, new Set()) : [];
     this.index = Math.max(
       0,
       this.rows.findIndex((row) => row.key === key),
     );
-    this.activeRun = this.row?.run?.id;
+    // Moving onto another run pill previews it. Only Enter/click activates it;
+    // a live update between those actions must not switch the pipeline.
+    const active = this.rows.find((row) => row.run && row.key === this.activeRun) ?? this.rows[0];
+    if (this.activeRun !== active?.run?.id) {
+      this.activeRun = active?.run?.id;
+      this.workFocus = this.workTarget = undefined;
+      this.spansExpanded = false;
+      this.selectedPhaseIndex = 0;
+    }
   }
   update(data: Snapshot) {
     if (data.project_id !== this.data.project_id) return;
@@ -124,10 +180,12 @@ export class State {
     this.rebuild(key);
     if (restart || this.row?.key !== key) {
       this.show();
+      this.resetCamera();
       this.notice = restart ? '已重新连接，数据已刷新' : '列表已更新';
     }
   }
   private switchTo(view: View) {
+    this.resetCamera();
     this.view = view;
     this.stack = [];
     this.reviewId = this.activeRun = undefined;
@@ -142,7 +200,7 @@ export class State {
       return;
     }
     this.switchTo(dimension(board));
-    this.folded.clear();
+
     const parents = new Map<string, Target>();
     for (const b of Object.values(this.data.boards)) {
       for (const n of b.nodes) {
@@ -154,48 +212,216 @@ export class State {
     while (next && !visited.has(next.board.board_id)) {
       const id: string = next.board.board_id;
       visited.add(id);
+      this.collapsed.delete(id);
       this.stack.unshift({ board: id, selected: nodeKey(next.board, next.node) });
       next = parents.get(id);
     }
     this.rebuild(this.stack.at(-1)?.selected);
   }
-  private back(collapse: boolean) {
-    if (this.panel) {
-      this.show();
+  private back() {
+    if (this.panel) this.show();
+    else if (this.stack.length > 1) {
+      this.stack.pop();
+      this.resetCamera();
+      this.rebuild(this.stack.at(-1)?.selected);
+    }
+  }
+
+  protected buildScene(viewportWidth: number, viewportHeight: number): CanvasScene | undefined {
+    const size = { snapshot: this.data, viewportWidth, viewportHeight };
+    if (this.view === 'work') {
+      const runs = this.rows.flatMap((row) => (row.run && row.key === row.run.id ? [row.run] : []));
+      if (!runs.length) return;
+      return buildWorkScene({
+        ...size,
+        runs,
+        selectedRunId: this.activeRun,
+        selectedPhaseIndex: this.selectedPhaseIndex,
+        focusedId: this.workFocus,
+        spansExpanded: this.spansExpanded,
+      });
+    }
+    const board = this.board;
+    if (!board?.nodes.length) return;
+    const input = { ...size, board, selectedId: this.row?.node?.id };
+    return this.view === 'arch'
+      ? buildArchScene(input)
+      : buildJourneyScene({ ...input, collapsedIds: this.collapsedIds });
+  }
+
+  // Hit rectangles are viewport-relative. Work card IDs are opaque: resolve their
+  // semantic action by intersecting the visible card with the renderer's hits.
+  private cardRect(card: Rect): Rect {
+    return { x: card.x - this.scrollX, y: card.y - this.scrollY, width: card.width, height: card.height };
+  }
+  private overlaps(a: Rect, b: Rect) {
+    return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+  }
+  canvas(width: number, height: number, color: boolean) {
+    if (this.width !== width || this.height !== height) {
+      this.width = width;
+      this.height = height;
+      this.scene = undefined;
+      this.follow = true;
+    }
+    const scene = (this.scene ??= this.buildScene(width, height));
+    if (!scene) {
+      this.viewport = undefined;
       return;
     }
-    const row = this.row;
-    if (collapse && row?.branch && !this.folded.has(row.key)) {
-      this.folded.add(row.key);
-      this.rebuild(row.key);
-    } else if (collapse && row?.depth) {
-      while (this.index > 0 && this.rows[this.index].depth! >= row.depth) this.index--;
-    } else if (this.stack.length > 1) {
-      this.stack.pop();
-      this.rebuild(this.stack.at(-1)?.selected);
-    } else if (this.view === 'work' && row?.run) this.rebuild(row.run.id);
+    if (this.follow) {
+      const camera = focusScroll(scene, width, height, this.scrollX, this.scrollY);
+      this.scrollX = camera.scrollX;
+      this.scrollY = camera.scrollY;
+      this.follow = false;
+    }
+    const frame = scene.render({ width, height, scrollX: this.scrollX, scrollY: this.scrollY, color });
+    this.viewport = frame;
+    this.scrollX = frame.scrollX;
+    this.scrollY = frame.scrollY;
+    if (scene.view === 'work') {
+      const card = scene.cards.find((c) => c.id === scene.focusedId);
+      if (card) {
+        const box = this.cardRect(card);
+        const hit = frame.hits.find((h) => this.overlaps(box, h));
+        if (hit && hit.target.kind !== 'node') this.workTarget = hit.target;
+      }
+    }
+    return frame;
+  }
+  private pan(dx: number, dy: number) {
+    if (!this.scene) this.canvas(this.width, this.height, false);
+    if (!this.scene) return;
+    this.follow = false;
+    this.scrollX = Math.max(0, Math.min(this.scrollX + dx, this.scene.worldWidth - this.width));
+    this.scrollY = Math.max(0, Math.min(this.scrollY + dy, this.scene.worldHeight - this.height));
+  }
+  private selectNode(id: string, follow: boolean) {
+    const index = this.rows.findIndex((row) => row.node?.id === id);
+    if (index < 0) return;
+    this.index = index;
+    this.reviewId = undefined;
+    this.scene = undefined;
+    this.follow = follow;
+  }
+  private move(dir: NavDir) {
+    // Several keys may arrive before the next scheduled paint.
+    if (!this.scene) this.canvas(this.width, this.height, false);
+    const scene = this.scene;
+    if (!scene) {
+      if (dir === 'left') this.back();
+      return;
+    }
+    const selected = scene.focusedId ?? (this.view === 'work' ? this.workFocus : this.row?.node?.id);
+    const next = neighborOf(scene, selected, dir);
+    if (!next) {
+      if (dir === 'left' && this.stack.length > 1) {
+        const card = scene.cards.find((c) => c.id === selected);
+        if (!card || !scene.cards.some((c) => c.col < card.col)) this.back();
+      }
+      return;
+    }
+    if (this.view !== 'work') this.selectNode(next, true);
+    else {
+      this.workFocus = next;
+      this.workTarget = undefined;
+      this.scene = undefined;
+      this.follow = true;
+      this.canvas(this.width, this.height, false);
+      this.selectWork(this.workTarget);
+    }
+  }
+  private selectWork(target?: HitTarget) {
+    this.reviewId = undefined;
+    if (target?.kind === 'phase' && target.index !== this.selectedPhaseIndex) {
+      this.selectedPhaseIndex = target.index;
+      this.scene = undefined;
+    }
+    const index = this.rows.findIndex((row) => {
+      if (target?.kind === 'module')
+        return row.board?.board_id === target.board_id && row.node?.id === target.node_id;
+      return row.key === (target?.kind === 'run' ? target.id : this.activeRun);
+    });
+    if (index >= 0) this.index = index;
+  }
+  private toggleSpans() {
+    this.spansExpanded = !this.spansExpanded;
+    this.scene = undefined;
+  }
+  private activateWork(target?: HitTarget) {
+    if (target?.kind === 'module') return this.jump(target.board_id, target.node_id);
+    if (target?.kind === 'expand_spans') return this.toggleSpans();
+    if (target?.kind === 'run') {
+      if (this.activeRun !== target.id) {
+        this.resetCamera();
+        this.activeRun = target.id;
+        this.selectedPhaseIndex = 0;
+        this.spansExpanded = false;
+        this.workFocus = this.workTarget = undefined;
+        this.rebuild(target.id);
+      }
+      return;
+    }
+    this.show({ kind: 'detail' });
   }
   private enter() {
-    const row = this.row;
-    if (!row) return;
-    const { board, node, run } = row;
-    if (run) {
-      if (node && board) this.jump(board.board_id, node.id);
-      else if (this.rows[this.index + 1]?.run === run) this.index++;
-      else this.show({ kind: 'detail' });
+    if (this.view === 'work') {
+      if (!this.scene) this.canvas(this.width, this.height, false);
+      if (this.row) this.activateWork(this.workTarget);
       return;
     }
+    const { board, node, key } = this.row ?? {};
     if (!board || !node) return;
     const child = node.child_board_id;
-    if (this.folded.delete(row.key)) this.rebuild(row.key);
-    else if (child && this.data.boards[child]) {
+    if (child && this.data.boards[child]) {
       if (this.stack.some((loc) => loc.board === child) || child === board.board_id) return;
       if (!this.stack.length) this.stack.push({ board: board.board_id });
-      this.stack.at(-1)!.selected = row.key;
+      this.stack.at(-1)!.selected = key;
       this.stack.push({ board: child });
+      this.resetCamera();
       this.rebuild();
-    } else if (row.branch && this.rows[this.index + 1]?.depth === row.depth! + 1) this.index++;
-    else this.show({ kind: 'detail' });
+    } else this.show({ kind: 'detail' });
+  }
+  private mouse({ action, col, row }: Mouse) {
+    if (col < 0 || col >= this.width || row < 0 || row >= this.height + 3) return;
+    if (action !== 'click') {
+      const delta = action === 'wheelUp' ? -3 : 3;
+      const p = this.panel;
+      if (p?.kind === 'search' && p.hits) p.index = Math.max(0, Math.min(p.index + delta, p.hits.length - 1));
+      else if (p) this.scroll = Math.max(0, Math.min(this.scroll + delta, this.maxScroll));
+      else this.pan(0, delta);
+      return;
+    }
+    if (this.panel) {
+      if (this.modal && (!contains(this.modal.box, col, row) || contains(this.modal.close, col, row)))
+        this.show();
+      return;
+    }
+    this.notice = '';
+    const tab = this.tabs.find((t) => contains(t, col, row));
+    if (tab) return this.switchTo(tab.view);
+    if (this.backButton && contains(this.backButton, col, row)) return this.back();
+    if (row < 2 || row >= this.height + 2) return;
+    const hit = this.viewport?.hits.find((h) => contains(h, col, row - 2));
+    if (!hit) return;
+    const target = hit.target;
+    if (target.kind === 'node') {
+      if (this.view === 'work' || !this.board) return;
+      const key = JSON.stringify([this.board.board_id, target.id]);
+      const time = performance.now();
+      const again = this.lastClick?.key === key && time - this.lastClick.time <= 450;
+      const selected = this.row?.node?.id === target.id;
+      this.lastClick = { key, time };
+      this.selectNode(target.id, false);
+      if ((again || selected) && this.row?.node?.id === target.id) this.enter();
+    } else if (this.view === 'work') {
+      const card = this.scene?.cards.find((c) => contains(this.cardRect(c), col, row - 2));
+      if (card) this.workFocus = card.id;
+      this.workTarget = target;
+      this.scene = undefined;
+      this.selectWork(target);
+      if (target.kind !== 'phase') this.activateWork(target);
+    }
   }
   private async preview(
     kind: 'file' | 'diff',
@@ -215,10 +441,7 @@ export class State {
     try {
       if (p.kind === 'file') {
         const data = await this.api.file(sources[index]);
-        if (p === this.panel) {
-          p.data = data;
-          this.scroll = Math.max(0, (data.focus_line ?? 0) - data.start_line - 4) || 0;
-        }
+        if (p === this.panel) p.data = data;
       } else p.data = await this.api.diff(sources[index].path, p.base);
     } catch (e) {
       if (p === this.panel) this.notice = message(e);
@@ -252,7 +475,7 @@ export class State {
       this.writing = false;
     }
   }
-  private async edit(key: Key) {
+  private async edit(key: Exclude<Key, Mouse>) {
     const p = this.panel;
     if (!p || (p.kind !== 'compose' && p.kind !== 'search') || this.writing) return;
     if (p.kind === 'search' && p.loading) return;
@@ -305,8 +528,9 @@ export class State {
   }
 
   async handle(key: Key) {
+    if (typeof key === 'object' && 'kind' in key) return this.mouse(key);
     if (key === 'esc') {
-      this.back(false);
+      this.back();
       return;
     }
     if (this.editing) return this.edit(key);
@@ -324,9 +548,18 @@ export class State {
               : 0;
     const p = this.panel;
     this.notice = '';
-    if (k === 'h' || k === 'left') {
-      this.back(true);
-      return;
+    if (!p) {
+      const direction = directions.get(k);
+      if (direction) return this.move(direction);
+      if (k === 'H' || k === 'L') return this.pan(k === 'H' ? -4 : 4, 0);
+      if (k === 'K' || k === 'J') return this.pan(0, k === 'K' ? -2 : 2);
+      if ((k === ' ' || k === 'z') && this.view === 'journey' && this.row?.node && this.row.branch) {
+        const id = this.row.node.id;
+        if (!this.collapsedIds.delete(id)) this.collapsedIds.add(id);
+        this.scene = undefined;
+        this.follow = true;
+        return;
+      }
     }
     if (k === 'tab' || ['1', '2', '3'].includes(k)) {
       this.switchTo(views[k === 'tab' ? cycle(views.indexOf(this.view), 1, 3) : Number(k) - 1]);
@@ -340,7 +573,7 @@ export class State {
       this.show({ kind: 'search', text: '', index: 0 });
       return;
     }
-    const enter = k === 'enter' || k === 'right' || k === 'l';
+    const enter = k === 'enter';
     if (p?.kind === 'search') {
       const hits = p.hits ?? [];
       p.index = Math.max(0, Math.min(hits.length - 1, p.index + delta));
@@ -357,14 +590,7 @@ export class State {
     }
     if (delta) {
       if (p) this.scroll = Math.max(0, Math.min(this.scroll + delta, this.maxScroll));
-      else {
-        const row = this.rows[Math.max(0, Math.min(this.rows.length - 1, this.index + delta))];
-        this.reviewId = undefined;
-        if (row?.run && row.run.id !== this.activeRun) {
-          this.activeRun = row.run.id;
-          this.rebuild(row.key);
-        } else if (row) this.index = this.rows.indexOf(row);
-      }
+      else this.pan(0, delta);
       return;
     }
     if (p?.kind === 'help') return;
@@ -376,7 +602,8 @@ export class State {
       return;
     }
     if (k === 'e' && this.row?.run) {
-      this.show(p?.kind === 'spans' ? undefined : { kind: 'spans' });
+      this.toggleSpans();
+      this.scroll = 0;
       return;
     }
     if (enter && !p) {

@@ -73,7 +73,10 @@ export async function runTui(port: number, id: string, options: Options) {
     );
     const input = new Input((key) => {
       if (closing) return;
-      if (key === 'ctrl-c' || (typeof key === 'object' && !key.paste && key.text === 'q' && !state.editing))
+      if (
+        key === 'ctrl-c' ||
+        (typeof key === 'object' && 'text' in key && !key.paste && key.text === 'q' && !state.editing)
+      )
         return quit();
       void state.handle(key).then(redraw, error);
       redraw();
@@ -87,7 +90,7 @@ export async function runTui(port: number, id: string, options: Options) {
     };
     const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
     const wasRaw = stdin.isRaw;
-    const leave = '\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l';
+    const leave = '\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l';
     // Fatal errors outside the awaited command path can bypass finally. Exit handlers
     // must be synchronous and the terminal may already have disconnected.
     function emergencyRestore() {
@@ -104,7 +107,7 @@ export async function runTui(port: number, id: string, options: Options) {
       process.on('SIGWINCH', redraw);
       stdout.on('resize', redraw).on('error', error);
       stdin.on('error', error).on('end', quit);
-      stdout.write('\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J');
+      stdout.write('\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J');
       stdin.setRawMode(true);
       stdin.on('data', read).resume();
       feed.start();

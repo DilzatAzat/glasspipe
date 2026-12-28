@@ -1,6 +1,8 @@
 import { StringDecoder } from 'node:string_decoder';
 
+export type Mouse = { kind: 'mouse'; action: 'click' | 'wheelUp' | 'wheelDown'; col: number; row: number };
 export type Key =
+  | Mouse
   | 'up'
   | 'down'
   | 'left'
@@ -83,7 +85,19 @@ export class Input {
         this.pending = this.pending.slice(csi[0].length);
         if (!csi[2]) continue;
         const code = csi[1] + csi[2];
-        if (code === '200~') this.pasting = true;
+        const mouse = /^<(0|64|65);(\d+);(\d+)M$/.exec(code);
+        if (mouse && !csi[0].startsWith('\x1bO')) {
+          const col = Number(mouse[2]),
+            row = Number(mouse[3]);
+          if (Number.isSafeInteger(col) && Number.isSafeInteger(row) && col > 0 && row > 0) {
+            this.emit({
+              kind: 'mouse',
+              action: mouse[1] === '0' ? 'click' : mouse[1] === '64' ? 'wheelUp' : 'wheelDown',
+              col: col - 1,
+              row: row - 1,
+            });
+          }
+        } else if (code === '200~') this.pasting = true;
         else if (special[code]) this.emit(special[code]);
         continue;
       }
