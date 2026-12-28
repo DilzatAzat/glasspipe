@@ -1003,4 +1003,161 @@ const view = (scene, W, H, color = false, sx, sy) => {
   pass('T-1228-15 regressions: stable module ids, column reachability, back/same-column routes, merges and folding, work focus, label ownership and cleaning, band navigation, guard rows, span summaries, trailing spaces');
 }
 
+// ---- 7. Layout A: branch labels, card rows, and the six-phase strip ------------------------------
+{
+  const incoming = ['REST / WS', 'HTTPS + WS'];
+  const outgoing = ['只读扫描', '发送事件', 'Z 服务', '工作记录'];
+  const board = {
+    ...arch,
+    nodes: [n('a', 'Web', 'client'), n('b', 'CLI', 'client'), n('api', 'HTTP / WS', 'gateway'),
+      ...outgoing.map((_, i) => n(`c${i}`, `模块 ${i}`, 'core')), n('db', '数据库', 'storage')],
+    edges: [
+      ...incoming.map((label, i) => ({ source: i ? 'b' : 'a', target: 'api', label })),
+      ...outgoing.map((label, i) => ({ source: 'api', target: `c${i}`, label, kind: i === 1 ? 'guard' : 'call' })),
+      { source: 'c0', target: 'db', label: '写入' },
+    ],
+  };
+  for (const [W, H] of [[110, 16], [140, 18], [160, 20]]) {
+    const sc = archScene(W, H, 'api', board);
+    assert.equal(sc.worldWidth, W);
+    const lines = plain(view(sc, W, H, false, 0, 0));
+    const card = (id) => sc.cards.find((c) => c.id === id);
+    const api = card('api');
+    // Inspect the actual cells in each gap, not UTF-16 offsets into rows with CJK text.
+    for (const [left, right, labels, ids] of [
+      [card('a'), api, incoming, ['a', 'b']],
+      [api, card('c0'), outgoing, ['c0', 'c1', 'c2', 'c3']],
+    ]) {
+      const x = left.x + left.width, gap = right.x - x;
+      assert.ok(gap <= 22 && left.width <= 28);
+      const trunks = new Set();
+      for (let y = 1; y < sc.worldHeight; y++) {
+        const cells = Array.from({ length: gap }, (_, i) => cellAt(lines, x + i, y));
+        cells.forEach((ch, i) => { if (ch === '│' || ch === '┆') trunks.add(i); });
+        const row = cells.filter((ch) => ch !== '\u0000wide-tail').join('');
+        const i = ids.findIndex((id) => card(id).y + 1 === y);
+        if (i >= 0) assert.ok(row.includes(labels[i]), `${W} missing ${labels[i]} on branch: ${row}`);
+        assert.match(i < 0 ? row : row.replace(labels[i], ''), /^[ ─┄│┆╭╮╰╯┤├┼▶]*$/, `stray label: ${row}`);
+        for (const ch of [cells[0], cells.at(-1)]) assert.match(ch, /^[ ─┄▶]$/, `label touching card: ${row}`);
+      }
+      assert.deepEqual([...trunks], [left === api ? 2 : gap - 3], `${W}: one trunk per fan`);
+    }
+  }
+  // With no horizontal room the side fallback used to write through the target's corners.
+  const tight = { ...board, nodes: board.nodes.slice(0, 3), edges: board.edges.slice(0, 2) };
+  const small = archScene(31, 8, 'api', tight);
+  const rows = plain(view(small, 31, 8, false, 0, 0));
+  const target = small.cards.find((c) => c.id === 'api');
+  for (const y of [target.y, target.y + target.height - 1]) {
+    assert.equal(cellAt(rows, target.x - 1, y), ' ', `no side-label fragment: ${rows[y]}`);
+  }
+  const bypass = { ...board, nodes: board.nodes.slice(0, 2), edges: [{ source: 'a', target: 'b', label: '读' }] };
+  assert.ok(!show(view(archScene(18, 10, 'a', bypass), 18, 10)).includes('读'), 'skip side labels in a three-cell slot');
+  const loop = { ...board, edges: [...board.edges, { source: 'db', target: 'api', label: '回写' }],
+    nodes: [...board.nodes, n('other', '其他', 'storage')] };
+  assert.equal(archScene(140, 18, 'api', loop).worldWidth, 140, 'expansion leaves space for return lanes');
+  pass('Layout A ARCH: 2→1 / 1→4 shared trunks, full branch labels, clear card margins');
+}
+{
+  const parent = n('root', 'a very long title that will not fit', undefined,
+    { child_board_id: 'canvas-flow', spec: { responsibility: '副标题说明' } });
+  const board = { ...arch, nodes: [parent], edges: [] };
+  const tall = archScene(140, 18, 'root', board);
+  const lines = plain(view(tall, 140, 18));
+  assert.equal(tall.cards[0].y, 0, 'rank-only map has no header row');
+  assert.match(lines[1], /… +\+3 ┃$/);
+  assert.ok(lines[2].includes('副标题说明'));
+  const narrow = archScene(31, 12, 'root', { ...board, nodes: [parent, n('b', 'B')], edges: [{ source: 'root', target: 'b' }] });
+  assert.match(plain(view(narrow, 31, 12))[2], /^┃ 副标… \+3 ┃/, 'right-aligned badge shares the subtitle row');
+  pass('Layout A ARCH: no empty header, tall cards keep subtitles beside or below badges');
+}
+{
+  const label = '点 Logo / 切维度';
+  const board = { ...journey, nodes: [n('a', '首页'), n('b', 'B'.repeat(28))], edges: [{ source: 'a', target: 'b', label }] };
+  const tree = (W) => buildJourneyScene({ snapshot, board, collapsedIds: new Set(), viewportWidth: W, viewportHeight: 18 });
+  const wide = plain(view(tree(140), 140, 18))[1];
+  assert.ok(wide.includes(label) && wide.includes('B'.repeat(28)), wide);
+  assert.equal(tree(64).worldWidth, 64);
+  pass('Layout A JOURNEY: wide labels and titles use available space');
+}
+{
+  const phases = ['调研', '改造', '验证', '审阅', '执行', '其他'].map((title, i) => ({
+    kind: ['explore', 'implement', 'verify', 'review', 'execute', 'other'][i], title, status: 'ok',
+    summary: `${title}阶段的完整说明超过单个盒子的宽度`,
+  }));
+  phases[1].detail = '处理横向布局';
+  const scene = (H, opts = {}) => workScene(140, H, { runs: [{ ...run, phases }], ...opts });
+  const sc = scene(12);
+  const out = view(sc, 140, 12, false, 0, 0);
+  assert.equal(sc.worldWidth, 140);
+  assert.equal(out.canScroll.right, false);
+  const hits = out.hits.filter((h) => h.target.kind === 'phase');
+  assert.equal(hits.length, 6);
+  const widths = hits.map((h) => h.width);
+  assert.ok(Math.max(...widths) - Math.min(...widths) <= 1, 'shrink the widest summaries first');
+  const lines = plain(out);
+  for (const [i, h] of hits.entries()) {
+    assert.ok(lines[h.y].includes(`${'①②③④⑤⑥'[i]} ${phases[i].title} ✓`));
+    assert.equal(cellAt(lines, h.x + h.width - 1, h.y), i === 1 ? '┓' : '╮');
+  }
+  const info = lines.indexOf('当前阶段 · 改造：处理横向布局');
+  assert.ok(info > hits[1].y + 2 && info < lines.indexOf(run.macro_summary));
+  const text = (H, opts) => plain(view(scene(H, opts), 140, H, false, 0, 0)).join('\n');
+  assert.ok(text(18, { selectedPhaseIndex: 0 }).includes(`当前阶段 · 调研：${phases[0].summary}`));
+  assert.ok(!text(11).includes('当前阶段') && !text(18, { spansExpanded: true }).includes('当前阶段'));
+  phases[0].summary = run.macro_summary;
+  assert.ok(!text(18, { selectedPhaseIndex: 0 }).includes('当前阶段'));
+  pass('Layout A WORK: six complete boxes at 140, selected detail/summary only when useful');
+}
+
+// ---- 8. Independent fan-outs in the same column -------------------------------------------------
+{
+  const fixture = (owners) => ({
+    ...arch,
+    nodes: [
+      ...[...new Set(owners)].sort().map((i) => n(`s${i}`, `源${i}`, 'gateway')),
+      ...owners.map((_, i) => n(`t${i}`, `目标${i}`, 'core')),
+    ],
+    edges: owners.map((owner, i) => ({ source: `s${owner}`, target: `t${i}`, label: `分支 ${i}` })),
+  });
+  const check = (board, width, step) => {
+    const sc = archScene(width, 18, 's0', board);
+    const lines = plain(view(sc, sc.worldWidth, sc.worldHeight, false, 0, 0));
+    const sources = sc.cards.filter((c) => c.col === 0);
+    const left = sources[0].x + sources[0].width;
+    const right = sc.cards.find((c) => c.col === 1).x;
+    const trunks = new Map();
+    for (const source of sources) {
+      const edges = board.edges.filter((e) => e.source === source.id);
+      const targets = edges.map((e) => sc.cards.find((c) => c.id === e.target));
+      // A non-branch row just inside the farthest elbow identifies this source's vertical leg.
+      const far = targets.reduce((a, b) => Math.abs(a.y - source.y) > Math.abs(b.y - source.y) ? a : b);
+      const y = far.y + 1 + Math.sign(source.y - far.y);
+      const xs = [];
+      for (let x = left + 2; x <= right - 4; x++) if (cellAt(lines, x, y) === '│') xs.push(x);
+      assert.equal(xs.length, 1, `${source.id}: expected one outer leg on ${lines[y]}`);
+      trunks.set(source.id, xs[0]);
+      if (width < 110) continue;
+      for (const [i, target] of targets.entries()) {
+        const row = lines[target.y + 1];
+        assert.match(cellAt(lines, xs[0], target.y + 1), /^[╭╰├┼]$/, `branch on ${source.id}'s own trunk`);
+        assert.ok(row.includes(`─${edges[i].label}─`), `label clear of trunk and border: ${row}`);
+        assert.equal(cellAt(lines, right - 1, target.y + 1), '▶');
+      }
+    }
+    const xs = [...trunks.values()].sort((a, b) => a - b);
+    assert.deepEqual(xs, sources.map((_, i) => left + 2 + i * step), `${width}: separate source trunks`);
+    if (width >= 110) {
+      // Source 1 faces target 5, but they belong to different fans. Their elbows must not join.
+      const y = sources.find((c) => c.id === 's1').y + 1;
+      assert.equal(cellAt(lines, xs[0] + 1, y), ' ', `unrelated branches joined: ${lines[y]}`);
+    }
+  };
+  const pair = fixture([1, 1, 0, 0, 0, 0]);
+  for (const width of [110, 140, 160]) check(pair, width, 2);
+  check(pair, 31, 1);
+  check(fixture([0, 0, 1, 1, 2, 2]), 31, 1);
+  pass('ARCH: interleaved fan-outs keep distinct source trunks and clean branch labels');
+}
+
 console.log(`\n${passed} groups passed`);
