@@ -9,6 +9,7 @@ import type { SetupClientId } from './setup/index.js';
 const usage = `glasspipe [dir] [--no-open] [--json] [--port N]
 glasspipe status | stop [--json]
 glasspipe mcp [--port N]
+glasspipe tui [dir] [--port N] [--view work|journey|arch] [--once] [--width N] [--height N]
 glasspipe setup [--client codex,claude,cursor,agy] [--dry-run] [--yes] [--json] [--undo receipt]`;
 function invalid(): never {
   throw new CliError(2, usage);
@@ -20,18 +21,19 @@ const flags = {
   status: { json: bool },
   stop: { json: bool },
   mcp: { port: str },
+  tui: { port: str, view: str, once: bool, width: str, height: str },
   setup: { client: str, 'dry-run': bool, yes: bool, json: bool, undo: str },
   daemon: { port: str, host: str, 'state-dir': str },
 };
 function parse(args: string[]) {
-  const command = ['status', 'stop', 'mcp', 'setup', 'daemon'].includes(args[0])
+  const command = ['status', 'stop', 'mcp', 'setup', 'daemon', 'tui'].includes(args[0])
     ? (args.shift() as keyof typeof flags)
     : 'open';
   try {
     const { values, positionals } = parseArgs({
       args,
-      options: { ...flags.open, ...flags.setup, ...flags.daemon },
-      allowPositionals: command === 'open',
+      options: { ...flags.open, ...flags.setup, ...flags.daemon, ...flags.tui },
+      allowPositionals: command === 'open' || command === 'tui',
     });
     if (Object.keys(values).some((key) => !Object.hasOwn(flags[command], key))) invalid();
     if (positionals.length > 1 || Object.values(values).includes('')) invalid();
@@ -84,6 +86,23 @@ async function main(args: string[]) {
   const { command, values, dir, port } = parse(args);
   const output = (data: unknown, text: string) => console.log(values.json ? JSON.stringify(data) : text);
   switch (command) {
+    case 'tui': {
+      const { view, once } = values;
+      if (view !== undefined && view !== 'work' && view !== 'journey' && view !== 'arch') invalid();
+      const size = (raw?: string) => {
+        if (raw === undefined) return;
+        if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 4096) invalid();
+        return Number(raw);
+      };
+      const width = size(values.width);
+      const height = size(values.height);
+      if (!once && !(process.stdin.isTTY && process.stdout.isTTY))
+        throw new CliError(2, '交互模式需要终端，请使用 glasspipe tui --once 输出快照。');
+      const { runTui } = await import('./tui/index.js');
+      const project = await register(dir, port);
+      await runTui(Number(new URL(project.url).port || 80), project.project_id, { once, view, width, height });
+      break;
+    }
     case 'daemon':
       if (values.host !== undefined && values.host !== host) invalid();
       await runDaemon(port ?? 3100, resolve(String(values['state-dir'] ?? stateRoot)));
