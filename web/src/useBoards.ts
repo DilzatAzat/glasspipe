@@ -8,7 +8,8 @@ import type {
   SnapshotPayload,
 } from './pipeline'
 import { pushProjectUrl } from './projectRoute'
-import { ApiError, browserTransport, type BoardMessage, type Transport } from './transport'
+import { ApiError, defaultTransport, type BoardMessage, type Transport } from './transport'
+import { mergeSignals } from './abort'
 
 export type Connection = 'connected' | 'reconnecting' | 'disconnected'
 export type ProjectTarget = { project_id: string } | { project_dir: string }
@@ -30,8 +31,10 @@ const routeCodes = ['INVALID_SELECTOR', ...projectCodes]
 
 // The registry can change without a broadcast to this project. Read it only
 // while a selector is visible and keep the snapshot list as a fallback.
-export function useProjectList(enabled: boolean, transport: Transport = browserTransport) {
+export function useProjectList(enabled: boolean, transport: Transport = defaultTransport) {
   const [projects, setProjects] = useState<ProjectSummary[]>()
+  // The IDE host is bound to one folder and cannot list or switch projects.
+  enabled &&= transport.capabilities.canSwitchProject
   useEffect(() => {
     if (!enabled) {
       setProjects(undefined)
@@ -53,7 +56,10 @@ export function useProjectList(enabled: boolean, transport: Transport = browserT
 }
 
 // Each set of actions belongs to one route lifetime, even across A → B → A.
-function createSession(projectId: string | null, transport: Transport, render: (state: View) => void) {
+export function createSession(projectId: string | null, transport: Transport, render: (state: View) => void) {
+  // The IDE host talks to a loopback daemon, so the browser's internet status says nothing about it.
+  const browser = transport.capabilities.mode === 'browser'
+  const online = () => !browser || navigator.onLine
   let view = initial
   let generation = 0
   let lifetime: AbortController
@@ -89,8 +95,10 @@ function createSession(projectId: string | null, transport: Transport, render: (
     disconnect()
     pending?.abort()
     lifetime.abort()
-    window.removeEventListener('online', connect)
-    window.removeEventListener('offline', reconnect)
+    if (browser) {
+      window.removeEventListener('online', connect)
+      window.removeEventListener('offline', reconnect)
+    }
   }
   function showRouteError(error: ApiError) {
     stop()
@@ -193,8 +201,8 @@ function createSession(projectId: string | null, transport: Transport, render: (
     const token = generation,
       id = projectId,
       socket = socketGeneration
-    patch({ connection: navigator.onLine ? 'reconnecting' : 'disconnected' })
-    if (navigator.onLine) {
+    patch({ connection: online() ? 'reconnecting' : 'disconnected' })
+    if (online()) {
       timer = window.setTimeout(
         () => {
           if (current(token, id) && socket === socketGeneration) connect()
@@ -204,7 +212,7 @@ function createSession(projectId: string | null, transport: Transport, render: (
     }
   }
   function subscribe(id: string) {
-    if (!navigator.onLine) return reconnect()
+    if (!online()) return reconnect()
     const token = generation,
       socket = socketGeneration
     const live = () => current(token, id) && socketGeneration === socket
@@ -231,8 +239,10 @@ function createSession(projectId: string | null, transport: Transport, render: (
   function start(onDefault: (id: string) => void) {
     lifetime = new AbortController()
     render(initial)
-    window.addEventListener('online', connect)
-    window.addEventListener('offline', reconnect)
+    if (browser) {
+      window.addEventListener('online', connect)
+      window.addEventListener('offline', reconnect)
+    }
     if (projectId !== null) connect()
     else {
       const token = generation
@@ -248,9 +258,11 @@ function createSession(projectId: string | null, transport: Transport, render: (
       id = projectId,
       epoch = streamEpoch
     if (!id || !current(token, id)) throw cancelled()
-    const url = new URL(path, window.location.origin)
+    // Only path and query are sent, so the base just parses relative paths (webviews have no http origin).
+    const url = new URL(path, 'http://localhost')
     url.searchParams.set('project_id', id)
-    const signal = init?.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal
+    const merged = init?.signal ? mergeSignals(init.signal, lifetime.signal) : undefined
+    const signal = merged?.signal ?? lifetime.signal
     try {
       const result = await transport.request<T & { project_id: string }>(url.pathname + url.search, {
         ...init,
@@ -268,10 +280,11 @@ function createSession(projectId: string | null, transport: Transport, render: (
         } else if (error.status === 409 && error.code === 'REQUEST_REVISION_CONFLICT') {
           error.message = '待办已更新，请查看最新状态后再操作。'
           void hydrate()
-        } else if (projectCodes.includes(error.code))
-          showRouteError(error)
+        } else if (projectCodes.includes(error.code)) showRouteError(error)
       }
       throw error
+    } finally {
+      merged?.release()
     }
   }
 
@@ -367,7 +380,7 @@ function createSession(projectId: string | null, transport: Transport, render: (
 export function useBoards(
   routeProjectId: string | null,
   onResolvedDefault: (id: string) => void,
-  transport: Transport = browserTransport,
+  transport: Transport = defaultTransport,
 ) {
   const [view, render] = useState(initial)
   const [session, setSession] = useState(() => createSession(routeProjectId, transport, render))

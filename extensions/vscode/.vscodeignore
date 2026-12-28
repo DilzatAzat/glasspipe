@@ -1,0 +1,9 @@
+**
+!package.json
+!README.md
+!LICENSE
+!dist/extension.cjs
+!media/activitybar.svg
+!media/web/**
+media/web/**/*.map
+media/web/**/.*

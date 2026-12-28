@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { X } from 'lucide-react'
+import { ExternalLink, X } from 'lucide-react'
 import type {
   AiRequest,
   MacroPhase,
@@ -86,7 +86,9 @@ function Description({ text }: { text: string }) {
 }
 type Pin = Pick<AiRequest, 'id' | 'revision'>
 export function NodeInspector(props: Props) {
-  const { board, node, hit, snapshot: s, actions, close, intervene, drafts } = props
+  const { board, node, hit, snapshot: s, actions, close, drafts } = props
+  const host = actions.transport.capabilities
+  const intervene = props.intervene && !host.readonly
   const cases = node.error_cases ?? [],
     initial = errorIndex(node, hit)
   const [index, select] = useState<number | null>(
@@ -292,7 +294,7 @@ export function NodeInspector(props: Props) {
                 {!s.is_demo && changed && (
                   <Button onClick={() => inspect(request)}>审改动 ({paths.length})</Button>
                 )}
-                {!s.is_demo && !compose && (
+                {!s.is_demo && !compose && !host.readonly && (
                   <Button intent="primary" onClick={() => edit(true)}>
                     提要求
                   </Button>
@@ -319,7 +321,17 @@ export function NodeInspector(props: Props) {
           ))}
         </div>
       </div>
-      {s.is_demo ? (
+      {host.readonly ? (
+        host.canOpenInBrowser && (
+          <div className="drawer-actions host-actions">
+            <Button size="md" onClick={() => actions.transport.openInBrowser?.()}>
+              <ExternalLink size={15} />
+              在浏览器打开
+            </Button>
+            <small>在浏览器中提要求或验收改动</small>
+          </div>
+        )
+      ) : s.is_demo ? (
         <p className="demo">示例只读，切换到本地项目即可提要求。</p>
       ) : review ? (
         request?.state === 'review' &&

@@ -1,11 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
-import { CircleHelp, Check, ChevronDown, Ellipsis, Inbox, PanelLeft, Search } from 'lucide-react'
+import {
+  CircleHelp,
+  Check,
+  ChevronDown,
+  Ellipsis,
+  ExternalLink,
+  Inbox,
+  PanelLeft,
+  Search,
+} from 'lucide-react'
 import { useProjectList, type BoardActions, type ProjectTarget } from './useBoards'
 import { requestHit, type Hierarchy, type Navigate } from './hierarchy'
 import { title } from './model'
 import type { WorkContext } from './workContext'
 import type { ProjectSummary } from './pipeline'
 import { projectHref } from './projectRoute'
+import { brandIcon } from './host'
 
 export function ProjectLinks({
   projects,
@@ -55,7 +65,8 @@ interface Props {
 }
 export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, toggle }: Props) {
   const { project_id, project_name, is_demo, projects, requests, boards } = graph.snapshot
-  const registry = useProjectList(menu === 'project', actions.transport)
+  const host = actions.transport.capabilities
+  const registry = useProjectList(menu === 'project' && host.canSwitchProject, actions.transport)
   const [dir, setDir] = useState(''),
     [error, fail] = useState(''),
     [pending, busy] = useState(false)
@@ -104,13 +115,19 @@ export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, 
           <PanelLeft size={18} />
         </button>
         <button className="brand" onClick={() => go(graph.home?.board_id || '')}>
-          <img src="/pipeline.svg" width="31" alt="" />
+          <img src={brandIcon()} width="31" alt="" />
           <span>Glasspipe</span>
         </button>
-        <button className="project" onClick={() => pop('project')}>
-          <strong>{is_demo ? '示例 · 只读' : project_name}</strong>
-          <ChevronDown size={15} />
-        </button>
+        {host.canSwitchProject ? (
+          <button className="project" onClick={() => pop('project')}>
+            <strong>{is_demo ? '示例 · 只读' : project_name}</strong>
+            <ChevronDown size={15} />
+          </button>
+        ) : (
+          <span className="project" title={project_name}>
+            <strong>{is_demo ? '示例 · 只读' : project_name}</strong>
+          </span>
+        )}
       </div>
       <button className="search" aria-label="搜索" onClick={() => pop('search')}>
         <Search size={18} />
@@ -132,6 +149,16 @@ export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, 
           <Inbox size={18} />
           {reviewCount > 0 && `待确认 ${reviewCount}`}
         </button>
+        {host.canOpenInBrowser && (
+          <button
+            className="open-browser"
+            title="在浏览器打开"
+            aria-label="在浏览器打开"
+            onClick={() => actions.transport.openInBrowser?.()}
+          >
+            <ExternalLink size={17} />
+          </button>
+        )}
         <button aria-label="帮助" onClick={() => pop('help')}>
           <CircleHelp size={18} />
         </button>
@@ -139,7 +166,7 @@ export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, 
           <Ellipsis size={21} />
         </button>
       </div>
-      {menu === 'project' && (
+      {menu === 'project' && host.canSwitchProject && (
         <div className="popover projects">
           <h3>切换项目</h3>
           <ProjectLinks
@@ -182,13 +209,16 @@ export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, 
         <div className="popover more">
           <h3>地图操作</h3>
           <p>实线表示业务关系，虚线表示部署或旁路。蓝线标出当前路径。</p>
-          <p>点击卡片进入下一级，＋展开分支，文档图标查看详情或提要求。</p>
+          <p>
+            点击卡片进入下一级，＋展开分支，文档图标
+            {host.readonly ? '查看详情。提要求请在浏览器打开。' : '查看详情或提要求。'}
+          </p>
           <p>⌘ / Ctrl K 搜索，Esc 关闭面板或返回上一层。</p>
         </div>
       )}
       {menu === 'more' && (
         <div className="popover more">
-          {!is_demo && (
+          {!is_demo && !host.readonly && (
             <button disabled={pending} onClick={() => run()}>
               {pending ? '正在读取…' : '重新扫描代码线索'}
             </button>
@@ -202,6 +232,9 @@ export function BoardHeader({ context, graph, actions, go, menu, setMenu, list, 
             {list ? '返回图形地图' : '切换无障碍文字列表'}
           </button>
           <button onClick={() => pop('activity')}>全部 AI 待办与记录</button>
+          {host.canOpenInBrowser && (
+            <button onClick={() => actions.transport.openInBrowser?.()}>在浏览器打开</button>
+          )}
           <p>
             {actions.connection !== 'connected'
               ? 'MCP 连接状态未知'

@@ -101,7 +101,9 @@ export function WorkSummary({
           <RunTime run={run} />
           {run.total_cost_label && <small>{run.total_cost_label}</small>}
           {notes && <small>{notes}</small>}
-          {!snapshot.is_demo && run.source !== 'session' && <DeleteRun {...{ run, actions }} />}
+          {!snapshot.is_demo && !actions.transport.capabilities.readonly && run.source !== 'session' && (
+            <DeleteRun {...{ run, actions }} />
+          )}
         </div>
         <h1>
           {run.status === 'running' && actions.connection !== 'connected' ? '断开前：' : ''}

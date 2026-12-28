@@ -32,6 +32,7 @@ import {
 } from './model'
 import { layout } from './layout'
 import { formatOverlayBadge, type NodeRunOverlay } from './runs'
+import { useHost } from './host'
 
 function icon(n: Step, guard: boolean) {
   if (n.state_effect === 'return') return Undo2
@@ -83,6 +84,7 @@ export function MapView({
 }: Props) {
   const surface = useRef<HTMLDivElement>(null)
   const initial = useRef(true)
+  const detailLabel = useHost().capabilities.readonly ? '查看详情' : '查看详情 / 提要求'
   const [size, resize] = useState([0, 0])
   const tree = board.view_mode === 'tree'
   const t = useMemo(() => topology(board), [board])
@@ -234,8 +236,8 @@ export function MapView({
         {canExpand && (
           <button
             className="step-detail"
-            title="查看详情 / 提要求"
-            aria-label={`${text} · 查看详情 / 提要求`}
+            title={detailLabel}
+            aria-label={`${text} · ${detailLabel}`}
             onClick={() => details(n)}
           >
             <FileText size={16} />
