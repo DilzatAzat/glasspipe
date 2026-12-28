@@ -1,6 +1,20 @@
 import { StringDecoder } from 'node:string_decoder';
 
-export type Mouse = { kind: 'mouse'; action: 'click' | 'wheelUp' | 'wheelDown'; col: number; row: number };
+const mouseActions = {
+  '0': 'click',
+  '64': 'wheelUp',
+  '65': 'wheelDown',
+  '66': 'wheelLeft',
+  '67': 'wheelRight',
+  '68': 'wheelLeft',
+  '69': 'wheelRight',
+} as const;
+export type Mouse = {
+  kind: 'mouse';
+  action: (typeof mouseActions)[keyof typeof mouseActions];
+  col: number;
+  row: number;
+};
 export type Key =
   | Mouse
   | 'up'
@@ -36,12 +50,34 @@ export class Input {
   private pending = '';
   private pasting = false;
   private inString = false;
+  private x10Bytes = 0;
   private timer?: NodeJS.Timeout;
   constructor(private emit: (key: Key) => void) {}
 
   push(chunk: Buffer) {
     clearTimeout(this.timer);
-    this.pending += this.decoder.write(chunk);
+    // Stop decoding at a possible X10 prefix. Cb/Cx/Cy are three raw bytes,
+    // not three UTF-8 characters. Only the CSI parser can arm this skip (not paste/OSC).
+    while (chunk.length) {
+      if (this.x10Bytes) {
+        const n = Math.min(chunk.length, this.x10Bytes);
+        this.x10Bytes -= n;
+        chunk = chunk.subarray(n);
+        continue;
+      }
+      const start = chunk.indexOf('\x1b[M');
+      let end = start < 0 ? chunk.length : start + 3;
+      if (this.pending === '\x1b[' && chunk.indexOf('M') === 0) end = 1;
+      if (this.pending === '\x1b' && chunk.indexOf('[M') === 0) end = 2;
+      this.pending += this.decoder.write(chunk.subarray(0, end));
+      chunk = chunk.subarray(end);
+      this.consume();
+    }
+    if (this.x10Bytes || (!this.inString && !this.pasting && this.pending === '\x1b'))
+      this.timer = setTimeout(() => this.flush(), 45);
+  }
+
+  private consume() {
     while (this.pending) {
       if (this.pasting) {
         const end = this.pending.indexOf('\x1b[201~');
@@ -57,7 +93,7 @@ export class Input {
       // OSC and DCS replies may span reads. Discard the payload as it arrives,
       // keeping only a possible split ST (ESC followed by a backslash).
       if (this.inString) {
-        const end = /[\x07\x9c\x03]|\x1b\\/.exec(this.pending);
+        const end = /[\x07\x03]|\x1b\\/.exec(this.pending);
         if (!end) {
           this.pending = this.pending.endsWith('\x1b') ? '\x1b' : '';
           return;
@@ -67,11 +103,8 @@ export class Input {
         if (end[0] === '\x03') this.emit('ctrl-c');
         continue;
       }
-      if (this.pending === '\x1b') {
-        this.timer = setTimeout(() => this.flush(), 45);
-        return;
-      }
-      const stringStart = /^(?:\x1b[P\]]|[\x90\x9d])/.exec(this.pending);
+      if (this.pending === '\x1b') return;
+      const stringStart = /^\x1b[P\]]/.exec(this.pending);
       if (stringStart) {
         this.pending = this.pending.slice(stringStart[0].length);
         this.inString = true;
@@ -79,20 +112,24 @@ export class Input {
       }
       // Consume a whole ECMA-48 sequence, including private parameters and
       // intermediates. Only dispatch exact known keys (also accept SS3 arrows).
-      const csi = /^(?:\x1b[O\[]|\x9b)([\x30-\x3f]*[\x20-\x2f]*)([\x40-\x7e])?/.exec(this.pending);
+      const csi = /^\x1b[O\[]([\x30-\x3f]*[\x20-\x2f]*)([\x40-\x7e])?/.exec(this.pending);
       if (csi) {
         if (!csi[2] && csi[0].length === this.pending.length) return;
         this.pending = this.pending.slice(csi[0].length);
         if (!csi[2]) continue;
+        if (csi[0] === '\x1b[M') {
+          this.x10Bytes = 3;
+          return;
+        }
         const code = csi[1] + csi[2];
-        const mouse = /^<(0|64|65);(\d+);(\d+)M$/.exec(code);
+        const mouse = /^<(0|6[4-9]);(\d+);(\d+)M$/.exec(code);
         if (mouse && !csi[0].startsWith('\x1bO')) {
           const col = Number(mouse[2]),
             row = Number(mouse[3]);
           if (Number.isSafeInteger(col) && Number.isSafeInteger(row) && col > 0 && row > 0) {
             this.emit({
               kind: 'mouse',
-              action: mouse[1] === '0' ? 'click' : mouse[1] === '64' ? 'wheelUp' : 'wheelDown',
+              action: mouseActions[mouse[1] as keyof typeof mouseActions],
               col: col - 1,
               row: row - 1,
             });
@@ -122,6 +159,7 @@ export class Input {
 
   flush() {
     clearTimeout(this.timer);
+    this.x10Bytes = 0;
     const esc = this.pending === '\x1b';
     this.pending = '';
     if (esc) this.emit('esc');

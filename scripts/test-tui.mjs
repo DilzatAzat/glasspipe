@@ -281,7 +281,7 @@ class SpatialFixture extends State {
 async function interactions(snapshot, api) {
   const data = structuredClone(snapshot);
   data.boards.live.nodes.push({ id: 'c', title: '缓存' }, { id: 'd', title: '结果' });
-  data.runs.push({ ...data.runs[0], id: 'two', title: '第二次运行' });
+  data.runs.push({ ...data.runs[0], id: 'two', title: '第二次运行', macro_summary: '第二次结论', spans: [] });
   const state = new SpatialFixture(data, api, 'arch');
   const draw = () => render(state, 56, 20);
   for (const [w, h] of [
@@ -330,6 +330,26 @@ async function interactions(snapshot, api) {
   await mouse(state, 5, 4, 'wheelUp');
   draw();
   assert.equal(state.scrollY, 0);
+  await mouse(state, 5, 4, 'wheelRight');
+  draw();
+  assert.equal(state.scrollX, 3);
+  assert.equal(state.scrollY, 0);
+  await mouse(state, 5, 4, 'wheelLeft');
+  assert.equal(state.scrollX, 0);
+  render(state, 56, 50);
+  await mouse(state, 5, 4, 'wheelDown');
+  render(state, 56, 50);
+  assert.equal(state.scrollX, 3);
+  await mouse(state, 5, 4, 'wheelUp');
+  assert.equal(state.scrollX, 0);
+  // Resize first (resumes following), then click the visible sliver of b.
+  draw();
+  for (let i = 0; i < 8; i++) await press(state, 'L');
+  draw();
+  await mouse(state, 54, 3);
+  draw();
+  assert.equal(state.row.node.id, 'b');
+  assert(state.scrollX + 56 >= 95);
   pass('full-width layout A, CJK modal margins, spatial arrows/hjkl, camera tracking, pan and wheel');
 
   const tab = async (label) => {
@@ -437,10 +457,21 @@ async function interactions(snapshot, api) {
   assert.equal(state.row.node.id, 'login');
   await tab('工作白盒');
   work();
-  await press(state, 'e');
   for (let i = 0; i < 3; i++) await press(state, 'right');
-  assert.equal(state.row.run.id, 'two');
+  assert.equal(state.row.run.id, 'one');
+  const preview = work();
+  assert.match(preview[1], /登录体验/);
+  assert.match(preview.at(-1), /Enter 切换到 Codex · 第二次运行/);
+  await press(state, 'e');
+  await press(state, 'd');
+  const detail = render(state, 140, 24).join('\n');
+  assert.match(detail, /正在改善登录流程/);
+  assert.match(detail, /raw-command/);
+  assert.doesNotMatch(detail, /第二次结论/);
+  await press(state, 'esc');
   state.update(structuredClone(data));
+  assert.match(work().at(-1), /Enter 切换到 Codex · 第二次运行/);
+  assert.equal(state.row.run.id, 'one');
   assert(state.spansExpanded, 'WS update must not activate a highlighted run');
   await press(state, 'enter');
   assert.equal(state.row.run.id, 'two');
@@ -448,6 +479,249 @@ async function interactions(snapshot, api) {
   await tab('系统架构');
   assert.equal(state.view, 'arch');
   pass('work phase, raw spans, run selection, mouse and spatial Enter jump to a module');
+}
+
+// Standalone shell builds have a phase-only stub. Model stable opaque identities,
+// changing screen positions and clipped hits; also exercise the real layout after merge.
+class ReflowFixture extends State {
+  buildScene(w, h) {
+    if (this.view !== 'work') return super.buildScene(w, h);
+    const run = this.data.runs[0];
+    const phases = run.phases.map((_, index) => ({ kind: 'phase', index }));
+    const modules = run.touched_modules.map(({ board_id, node_id }, index) => ({
+      kind: 'module',
+      board_id,
+      node_id,
+      index,
+    }));
+    const targets = [...phases, ...modules];
+    const ids = targets.map((t) =>
+      t.kind === 'phase' ? `step-${t.index}` : JSON.stringify([t.node_id, t.board_id]),
+    );
+    const cards = targets.map((t, i) => ({
+      id: ids[i],
+      x: t.index * 24,
+      y: t.kind === 'phase' ? 0 : 5 + (this.data.runs.length - 1) * 15,
+      width: 20,
+      height: 3,
+      col: t.index,
+      row: t.kind === 'phase' ? 0 : 1,
+      neighbors: { left: ids[i - 1], right: ids[i + 1], down: ids[phases.length], up: ids[0] },
+    }));
+    const focusedId = ids.includes(this.workFocus) ? this.workFocus : ids[this.selectedPhaseIndex];
+    return {
+      view: 'work',
+      cards,
+      focusedId,
+      worldWidth: Math.max(w, 72),
+      worldHeight: 48,
+      render({ scrollX, scrollY }) {
+        const hits = cards.flatMap((c, i) => {
+          const x = Math.max(0, c.x - scrollX),
+            y = Math.max(0, c.y - scrollY);
+          const width = Math.min(w, c.x + c.width - scrollX) - x;
+          const height = Math.min(h, c.y + c.height - scrollY) - y;
+          return width > 0 && height > 0 ? [{ x, y, width, height, target: targets[i] }] : [];
+        });
+        return {
+          lines: Array(h).fill(''),
+          hits,
+          scrollX,
+          scrollY,
+          canScroll: { up: scrollY > 0, down: scrollY + h < 48, left: scrollX > 0, right: scrollX + w < 72 },
+        };
+      },
+    };
+  }
+}
+
+async function liveFocus(snapshot, api) {
+  const data = structuredClone(snapshot);
+  const run = data.runs[0];
+  run.touched_modules.push({ board_id: 'journey', node_id: 'home', title: '打开首页', span_count: 1 });
+  data.requests.push({ ...data.requests[0], id: 'second', node_id: 'home' });
+  const reordered = structuredClone(data);
+  reordered.runs[0].touched_modules[1].span_count = 5;
+  reordered.runs[0].touched_modules.reverse();
+  const writes = [];
+  const fake = {
+    ...api,
+    updateRequest: async (m, status) => writes.push([m.id, m.board_id, m.node_id, status]),
+    createRequest: async (d) => writes.push([d.board_id, d.node_id, d.instruction]),
+  };
+  const engines = [ReflowFixture];
+  if (existsSync(join(root, 'cli/src/tui/canvas.ts'))) engines.push(State);
+  for (const Engine of engines) {
+    const s = new Engine(data, fake);
+    s.connected = true;
+    const draw = () => render(s, 140, 18, true).map(stripAnsi);
+    draw();
+    await press(s, 'down');
+    draw();
+    assert.equal(s.row.node.id, 'login');
+    const focus = s.workFocus;
+    s.update(reordered);
+    assert.match(draw().at(-1), /用户登录/);
+    assert.equal(s.scene.focusedId, focus);
+    assert.equal(s.workFocus, focus);
+    const card = s.scene.cards.find((c) => c.id === focus);
+    const hit = s.viewport.hits.find((h) => h.x === card.x - s.scrollX && h.y === card.y - s.scrollY);
+    assert.deepEqual(hit.target, { kind: 'module', board_id: 'journey', node_id: 'login', index: 1 });
+    assert.deepEqual(s.workTarget, hit.target);
+    assert.equal(s.row.board.board_id, 'journey');
+    assert.equal(s.row.node.id, 'login');
+    await press(s, 'a');
+    assert.deepEqual(writes.pop(), ['req', 'journey', 'login', 'done']);
+    await press(s, 'r');
+    assert.equal(s.panel.target.node.id, 'login');
+    await s.handle({ text: '核对身份' });
+    s.update(data); // Submit before the scheduled redraw.
+    await press(s, 'enter');
+    assert.deepEqual(writes.pop(), ['journey', 'login', '核对身份']);
+    s.update(reordered);
+    await press(s, 'enter');
+    assert.equal(s.view, 'journey');
+    assert.equal(s.row.node.id, 'login');
+    pass(
+      `${Engine.name}: two reviews, reordered modules keep focus, footer, approval, draft and Enter aligned`,
+    );
+  }
+
+  const s = new ReflowFixture(data, fake);
+  s.connected = true;
+  const draw = () => render(s, 56, 14);
+  draw();
+  await mouse(s, 50, 2); // third phase, partially clipped at the right edge
+  draw();
+  assert.equal(s.selectedPhaseIndex, 2);
+  assert(s.scrollX + 56 >= 68);
+  const small = structuredClone(data);
+  small.runs[0].phases.pop();
+  s.update(small);
+  draw();
+  assert.equal(s.selectedPhaseIndex, 1);
+  assert.deepEqual(s.workTarget, { kind: 'phase', index: 1 });
+  assert.equal(s.workFocus, s.scene.focusedId);
+  await press(s, 'down');
+  const shifted = structuredClone(data);
+  shifted.runs.push({ ...run, id: 'extra' });
+  s.update(shifted);
+  draw();
+  assert(s.scrollY > 0 && s.workTarget.node_id === 'login');
+  await mouse(s, 1, 3, 'wheelDown');
+  draw();
+  const manual = s.scrollY;
+  s.update(data);
+  draw();
+  assert.equal(s.scrollY, manual);
+  assert.equal(s.workTarget, undefined);
+  await press(s, 'a');
+  assert.match(s.notice, /重新选择/);
+  render(s, 60, 14);
+  assert.equal(s.workTarget.node_id, 'login');
+  await press(s, 'g');
+  const missingReview = structuredClone(data);
+  missingReview.requests.shift();
+  s.update(missingReview);
+  await press(s, 'x');
+  assert.match(s.notice, /重新选择/);
+  assert(!s.panel);
+  s.update(data);
+  draw();
+  // Even with valid reviews on both modules, a stale action must never use a different row.
+  for (const key of ['a', 'x', 'r']) {
+    s.index = s.rows.findIndex((row) => row.node?.id === 'home');
+    await press(s, key);
+    assert.match(s.notice, /重新选择/);
+    assert(!s.panel);
+    draw();
+  }
+  await press(s, 'r');
+  await s.handle({ text: '不要发给其他模块' });
+  const missingNode = structuredClone(data);
+  missingNode.boards.journey.nodes.shift();
+  s.update(missingNode);
+  await press(s, 'enter');
+  assert.match(s.notice, /重新选择/);
+  assert(!s.panel);
+  const missingModule = structuredClone(data);
+  missingModule.runs[0].touched_modules.shift();
+  s.update(missingModule);
+  draw();
+  assert.equal(s.workTarget.kind, 'phase');
+  await press(s, 'r');
+  assert(!s.panel);
+  assert.deepEqual(writes, []);
+  pass(
+    'clipped phase click, phase fallback, live reflow vs manual camera, hidden/removed target and stale diff',
+  );
+}
+
+async function panelsAndTree(snapshot, api) {
+  const data = structuredClone(snapshot);
+  data.boards.live.nodes[0].child_board_id = 'form';
+  data.boards.form.dimension = 'architecture';
+  data.boards.form.view_mode = 'tree';
+  data.boards.form.nodes.push({ id: 'next', title: '下一步' });
+  data.boards.form.edges.push({ source: 'save', target: 'next' });
+  const sent = [];
+  const s = new State(data, { ...api, createRequest: async (d) => sent.push(d) }, 'arch');
+  s.connected = true;
+  await press(s, 'enter');
+  const draw = () => render(s, 100, 20);
+  draw();
+  assert.equal(s.view, 'arch');
+  assert.equal(s.scene.view, 'journey');
+  await press(s, 'z');
+  assert(s.collapsedIds.has('save'));
+  await press(s, 'esc');
+  await press(s, '?');
+  assert.match(draw().join('\n'), /按住 Shift \/ Option 拖动可选择文字/);
+  await press(s, 'esc');
+  for (const key of ['r', '/']) {
+    await press(s, key);
+    await s.handle({ text: '保留草稿' });
+    const tiny = render(s, 56, 4);
+    assert.match(tiny.at(-1), /窗口太小，按 Esc 关闭/);
+    assert(!s.editing && !s.modal);
+    await s.handle({ text: '不能输入' });
+    await press(s, 'enter');
+    bounds(render(s, 8, 10), 8, 10);
+    await press(s, 'backspace');
+    assert.equal(s.panel.text, '保留草稿');
+    assert.deepEqual(sent, []);
+    if (key === '/') await press(s, 'esc');
+    else {
+      draw();
+      await mouse(s, 0, 0);
+    }
+    assert(!s.panel);
+    draw();
+  }
+  await clickNode(s, 'b');
+  await press(s, 'r');
+  assert.equal(s.panel.text, '');
+  await press(s, 'esc');
+  await clickNode(s, 'a');
+  await press(s, 'r');
+  assert.equal(s.panel.text, '保留草稿');
+  await press(s, 'enter');
+  assert.equal(sent[0].instruction, '保留草稿');
+  await press(s, 'r');
+  assert.equal(s.panel.text, '');
+  await press(s, 'esc');
+  await press(s, '2');
+  await press(s, 'r');
+  await press(s, 'tab');
+  await s.handle({ text: '范围草稿' });
+  draw();
+  await mouse(s, 0, 0);
+  await press(s, 'r');
+  assert.equal(s.panel.text, '范围草稿');
+  assert.equal(s.panel.scope, 1);
+  pass(
+    'architecture tree drill, help, tiny modal guard, per-target drafts restored on reopen and cleared on success',
+  );
 }
 
 async function units() {
@@ -511,6 +785,27 @@ async function units() {
     { kind: 'mouse', action: 'wheelDown', col: 1, row: 5 },
   ]);
   pass('SGR split clicks and wheel up/down use zero-based terminal cells');
+  for (const code of [66, 67, 68, 69]) {
+    for (const byte of Buffer.from(`\x1b[<${code};10;5M`)) controls.push(Buffer.from([byte]));
+    assert.deepEqual(events.splice(0), [
+      { kind: 'mouse', action: code % 2 ? 'wheelRight' : 'wheelLeft', col: 9, row: 4 },
+    ]);
+  }
+  for (const report of ['\x1b[M a!', '\x1b[M#1&']) {
+    controls.push(Buffer.from(report));
+    for (let i = 1; i < report.length; i++) {
+      controls.push(Buffer.from(report.slice(0, i)));
+      controls.push(Buffer.from(report.slice(i)));
+    }
+    for (const byte of Buffer.from(report)) controls.push(Buffer.from([byte]));
+  }
+  assert.deepEqual(events, []);
+  controls.push(Buffer.from([27, 91, 77, 32, 0xc2, 0xa2, 106]));
+  controls.push(Buffer.from('\x1b[M a'));
+  await sleep(65);
+  controls.push(Buffer.from('k\x1b[200~\x1b[M a!\x1b[201~'));
+  assert.deepEqual(events.splice(0), [{ text: 'j' }, { text: 'k' }, { text: ' [M a!', paste: true }]);
+  pass('horizontal and Shift wheels; X10 split, raw bytes, timeout and bracketed paste isolation');
   controls.push(Buffer.from('\x1b[<0;0;1M\x1b[<1;1;1M\x1b[<2;3;5M\x1b[<32;4;3M\x1b[<64;1;1m\x1b[<0;3;1x'));
   controls.push(Buffer.from('j\x1b[A\x1b[6~'));
   assert.deepEqual(events, [{ text: 'j' }, 'up', 'pageDown']);
@@ -618,6 +913,8 @@ async function units() {
     rescan: async () => writes.push('R'),
   };
   await interactions(snapshot, api);
+  await liveFocus(snapshot, api);
+  await panelsAndTree(snapshot, api);
   await originalText(snapshot, api);
   await clientLimits(snapshot);
   const state = new State(snapshot, api);

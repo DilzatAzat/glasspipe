@@ -93,8 +93,9 @@ const help = [
   'Tab 切换视图    ←↑↓→ / hjkl 选卡片',
   'HJKL 平移画布    空格 / z 折叠或展开分支',
   'Enter 下钻、跳转模块或查看详情',
-  'Esc 关闭浮层或返回上级    滚轮上下滚动',
+  'Esc 关闭浮层或返回上级    Shift + 滚轮横移',
   '单击选中，再点进入；点击浮层外关闭',
+  '按住 Shift / Option 拖动可选择文字',
   'd 详情与黑盒透视    e 展开或收起原始步骤',
   'v 源码    g git diff    [ / ] 切换文件',
   'j/k 滚动面板    PgUp/PgDn 翻页',
@@ -236,6 +237,9 @@ function context(s: State, width: number, arrows: string) {
 
 function footer(s: State, width: number, color: boolean) {
   if (s.notice) return paint(fit(s.notice, width), gold, color);
+  const preview = s.previewRun;
+  if (preview && !s.panel)
+    return paint(fit(`Enter 切换到 ${preview.harness} · ${preview.title}`, width), cyan, color);
   const { node, board, run } = s.row ?? {};
   let summary = '';
   if (node && board)
@@ -291,13 +295,10 @@ function margins(row: string, left: number, right: number) {
   return [pad(before, left), after];
 }
 
-function overlay(s: State, out: string[], width: number, color: boolean) {
+function overlay(s: State, out: string[], width: number, color: boolean, w: number, h: number) {
   const height = out.length;
-  const w = Math.min(width - 2, Math.round(width * 0.84));
-  const h = Math.min(height - 2, Math.round(height * 0.84));
   const x = Math.floor((width - w) / 2),
     y = Math.floor((height - h) / 2);
-  if (w < 8 || h < 3) return;
   const close = { x: x + w - 5, y, width: 3, height: 1 };
   s.modal = { box: { x, y, width: w, height: h }, close };
   const [title, ...body] = modalLines(s, w - 4, h - 1);
@@ -317,6 +318,9 @@ function overlay(s: State, out: string[], width: number, color: boolean) {
 }
 
 export function render(s: State, cols: number, rows: number, color = false): string[] {
+  const w = Math.min(cols - 2, Math.round(cols * 0.84));
+  const h = Math.min(rows - 2, Math.round(rows * 0.84));
+  s.modalTooSmall = w < 8 || h < 3;
   const height = Math.max(0, rows - 3);
   const frame = height && cols ? s.canvas(cols, height, color) : undefined;
   const can = frame?.canScroll;
@@ -336,6 +340,8 @@ export function render(s: State, cols: number, rows: number, color = false): str
   }
   out.push(footer(s, cols, color));
   s.modal = undefined;
-  if (s.panel) overlay(s, out, cols, color);
+  if (s.panel && s.modalTooSmall) {
+    if (rows > 0) out[rows - 1] = paint(fit('窗口太小，按 Esc 关闭', cols), gold, color);
+  } else if (s.panel) overlay(s, out, cols, color, w, h);
   return out.slice(0, rows);
 }
