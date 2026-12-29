@@ -769,6 +769,82 @@ export interface MacroPhase {
 - `scripts/build-mcp-app.mjs` bundles `web/dist` into a single self-contained HTML file (`server/dist/mcp-app/viewer.html`, copied to `cli/dist/mcp-app/viewer.html` by `build-release.mjs`), injecting `window.__GLASSPIPE_HOST__ = { mode: 'mcp-app', logo: 'data:image/svg+xml;base64,...' }` and escaping `</style>` / `</script>`.
 - `npm run test:mcp-app` runs both `scripts/test-mcp-app-server.mjs` (HTTP + stdio proxy + resource + tools + sandbox + WS sync) and `scripts/test-mcp-app-web.mjs` (guest JSON-RPC handshake + hydration + reads/writes + theme + resize + teardown + 0 banned words).
 
+---
+
+## 11. V1.6 Addendum — Native MCP Real-Time Sync Loop, Drift Visibility & Out-of-the-Box SOP
+
+> Frozen single source of truth shared between `server/`, `cli/`, `web/`, `skills/glasspipe/`, `plugins/`, and `docs/`.
+> Connects the user's existing AI client model directly to Glasspipe over MCP with zero extra LLM API keys and zero writes into target repositories: code changes trigger automatic map updates before an AI turn ends, and board feedback (`REQ-xx`) flows directly into the AI's next prompt.
+
+### 11.1 Server Additions (`server/src/store.ts`, `server/src/tools.ts`, `server/src/server.ts`)
+1. **Atomic Board Deletion (`store.deleteBoard` + MCP `delete_board`)**:
+   - `BoardStore.deleteBoard(boardId)` rejects read-only `demo` (`403 DEMO_READ_ONLY`), rejects unknown `board_id` (`StoreError`), deletes the board, clears any `child_board_id === boardId` links on surviving boards, writes atomically, and increments `revision`.
+   - MCP tool `delete_board({ project_id?, board_id })` enforces daemon project isolation (`pinnedProjectId` / explicit `project_id`), deletes the obsolete board (e.g. when a feature/module is retired), refreshes freshness, broadcasts `board_updated`, and returns `{ ok: true, project_id, deleted_board_id, cleared_links, remaining_boards }`.
+2. **On-Demand Freshness Refresh (`GET /api/boards?project_id=<id>&refresh=1`)**:
+   - When `refresh=1` is passed on `GET /api/boards` (and project is non-demo), server calls `projects.refresh(ctx, true)` before snapshotting so `glasspipe hook` and `glasspipe drift` always read millisecond-accurate `node_freshness`.
+
+### 11.2 Bidirectional Native Client Hooks (`cli/src/hook.ts`)
+Command: `glasspipe hook <claude|codex|agy> <stop|prompt>`
+- Reads JSON payload from `stdin` (bounded 500ms timeout, 256 KB cap). Always **fail-open** (`{}` + exit `0`) on malformed JSON, timeout, offline daemon, or unmapped directories so hooks NEVER hang or break a client.
+- **Zero-overhead unmapped fast path**: resolves workspace dir (`payload.cwd || payload.workspacePaths?.[0] || process.cwd()`), canonicalizes via `realpathSync`, reads `<stateRoot>/projects.json` (matching the longest registered `project_dir` containing `cwd`). If unregistered or `<stateRoot>/projects/<id>/boards.json` has `0` boards → outputs `{}` immediately without starting a daemon.
+- **Code → Board (`stop` event)**:
+  - **Loop guard**:
+    - `claude` / `codex`: if `payload.stop_hook_active === true` → `{}`.
+    - `agy`: if `payload.continuationActive === true` OR (`payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL'`) → `{}`.
+  - Fetches `GET /api/boards?project_id=<id>&refresh=1` from the running daemon (1.8s timeout). If unreachable → `{}`.
+  - Collects `missing` and `stale` nodes from `snapshot.node_freshness` (excluding `planned` and `unverified`). If `0` drifted nodes → records clean state in `<stateRoot>/hook-state/<id>.json` (`0600`) and outputs `{}`.
+  - Computes deterministic `driftSig = sha256(head_commit + '|' + sortedDirtyFiles + '|' + sortedMissingKeys + '|' + sortedStaleKeys)`.
+  - If `<stateRoot>/hook-state/<id>.json` already recorded `last_drift_sig === driftSig` → outputs `{}` (prevents nagging on repeated pure-Q&A turns when code did not change).
+  - Otherwise persists `last_drift_sig` atomically (`0600`) and emits:
+    - `claude` / `codex`: `{ "decision": "block", "reason": "<Chinese sync prompt naming project_id, missing/stale counts, top 5 drifted nodes & reasons, directing check_drift -> upsert_nodes / remove_node_ids / delete_board>" }`
+    - `agy`: `{ "decision": "continue", "reason": "<same prompt>" }`
+- **Board → Code (`prompt` event)**:
+  - For `agy`: ONLY triggers when `payload.invocationNum === 0` (or undefined); any `invocationNum > 0` returns `{}` immediately.
+  - Reads `<stateRoot>/projects/<id>/requests.json` directly (<2ms, no daemon needed). Filters `state === 'open'`. If empty → `{}`.
+  - Computes `reqSig = sha256(open.map(r => `${r.id}:${r.revision}`).sort().join('|'))`.
+  - Extracts user prompt text (`payload.prompt || payload.lastUserInput || ''`). Injects when either this session has not seen `reqSig` yet OR the prompt explicitly mentions Glasspipe/board (`glasspipe|地图|画板|看板|架构图|标的那处|REQ-\d+`), then records `prompt_sessions[sessionKey] = reqSig` (LRU capped at 20).
+  - Emits up to 5 open requests (`REQ-xx · 模块「<node_title>」（<scope_label>）：<instruction>`) instructing the AI to call `claim_request({ project_id, request_id })` when handling the feedback:
+    - `claude` / `codex`: `{ "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": "..." } }`
+    - `agy`: `{ "injectSteps": [{ "systemMessage": { "systemMessage": "..." } }] }`
+
+### 11.3 Upgraded `glasspipe setup` (MCP + Skill + Live-Sync Hooks) & Undo (`cli/src/setup/`)
+- `SetupAction['kind']` expands to `'mcp' | 'skill' | 'hooks'`. `glasspipe setup` installs all three by default (`--no-hooks` skips hooks).
+- Hook files per client (user-level only, NEVER inside target repos):
+  - `claude`: `~/.claude/settings.json` (`hooks.Stop` + `hooks.UserPromptSubmit`, preserving all existing hooks such as Botmux or custom user hooks)
+  - `codex`: `${CODEX_HOME:-~/.codex}/hooks.json` (`hooks.Stop` + `hooks.UserPromptSubmit`, preserving existing entries)
+  - `agy`: `~/.gemini/config/hooks.json` (named top-level `"glasspipe"` object with `"Stop"` and `"PreInvocation"`, preserving existing `"botmux"` / `"feishu-mirror"` / custom keys)
+  - `cursor`: MCP + Skill only (no hooks action).
+- Idempotency, conflict protection, and `--undo`:
+  - Exact matching Glasspipe hook entries report `noop` with unchanged file bytes/mtimes.
+  - A pre-existing Glasspipe hook pointing to a different command reports `conflict` without overwriting.
+  - Receipts (`schema: 1`, `0600`) record only hashes and metadata (NEVER user config contents). `--undo` verifies `afterHash` and removes ONLY Glasspipe's injected hook entries (deleting the file if `beforeHash === null`), verifying `inverseHash` against `beforeHash` so non-Glasspipe hooks remain byte-for-byte intact.
+
+### 11.4 Diagnostics CLI (`glasspipe drift` & `glasspipe doctor`)
+- `glasspipe drift [dir] [--json] [--port N]`: queries `/api/boards?project_id=<id>&refresh=1` (or inspects local registry if unmapped), reports `{ project_id, head_commit, ok_count, stale_count, missing_count, planned_count, open_requests, missing: [...], stale: [...] }`. Exit codes: `0` clean, `1` drifted, `3` unmapped/stopped.
+- `glasspipe doctor [dir] [--json] [--port N]`: reports end-to-end live-sync readiness:
+  1. Daemon status (`running/stopped`, port, version, `mcp_sessions`)
+  2. Each detected client (`codex`, `claude`, `cursor`, `agy`): `mcp`, `skill`, `hooks` status (`ok` / `missing` / `conflict` / `n/a`)
+  3. Current project map status (`registered`, `board_count`, `ok/stale/missing`, `open_requests`)
+  4. Actionable 1-line next steps when anything is incomplete.
+
+### 11.5 Cross-Surface Real-Time Drift Visibility (TUI + Web + IDE + MCP App)
+- **Zero banned jargon words**: strictly 0 occurrences of `锚点`, `处待核对`, `定位失效`, `扫描发现`, `分支续接`, `任务包`, `存为备忘` across all UI, CLI, and built bundles.
+- **TUI (`cli/src/tui/`)**:
+  - `node_freshness` carries `reason?: string`.
+  - Cards on non-demo projects show `!缺失` (`error` tone + `error` border when unselected) for `state === 'missing'` and `△变动` (`branch` tone) for `state === 'stale'`.
+  - Header/context strip shows compact live drift summary (`⚠ M 源码缺失 · S 源码已变`) whenever `missing + stale > 0`.
+  - Detail panel shows exact `fresh.reason` and sync hint when a `missing`/`stale` node is selected.
+- **Web / IDE Sidebar / MCP App (`web/src/`)**:
+  - Cards on non-demo projects show clean drift badge (`源码缺失` in red / `源码已变` in amber, `title={fresh.reason}`) and subtle `data-drift` styling.
+  - Top bar / `WorkspaceBar` displays compact drift summary when `missing + stale > 0`, with 1-click copy sync prompt (`用 Glasspipe check_drift 并把看板同步到最新源码`) and jump to first drifted node.
+  - `NodeInspector` shows the exact `fresh.reason` cleanly for `missing` and `stale` nodes.
+
+### 11.6 Standardized GitHub SOP & Plugin Sync
+- `skills/glasspipe/SKILL.md` updated for `delete_board`, automatic `Stop` hook drift sync, `prompt` hook request pickup, and `glasspipe doctor`; `npm run build:plugins` updates all 3 plugin bundles.
+- New bilingual guide `docs/guides/live-sync.md` & `docs/guides/zh/live-sync.md`, linked from `README.md`, `README_zh.md`, `docs/i18n/README.{zh-TW,ja,ko,es}.md`, and existing guides (`ai-clients`, `workflows`, `terminal-tui`).
+- Out-of-the-box 3-step SOP at the top of every README: `Install CLI` → `glasspipe setup` (MCP + Skill + Live-Sync Hooks) & restart AI client → `glasspipe doctor` + `glasspipe tui` (live bidirectional sync active by default).
+
+
 
 
 
