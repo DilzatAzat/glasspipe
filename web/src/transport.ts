@@ -1,4 +1,5 @@
 import type { ApiErrorBody, LiveActivity, PipelineBoard, SnapshotPayload } from './pipeline'
+import { createMcpAppTransport } from './mcpApp'
 
 export type BoardMessage = Partial<SnapshotPayload> & {
   type: 'snapshot' | 'activity_updated' | 'board_updated' | 'requests_updated' | 'runs_updated'
@@ -7,11 +8,13 @@ export type BoardMessage = Partial<SnapshotPayload> & {
 }
 
 export interface HostCapabilities {
-  readonly mode: 'browser' | 'ide'
+  readonly mode: 'browser' | 'ide' | 'mcp-app'
   readonly readonly: boolean
   readonly canSwitchProject: boolean
   readonly canOpenSource: boolean
   readonly canOpenInBrowser: boolean
+  /** The host chat accepts a follow-up message from the page (MCP Apps `ui/message`). */
+  readonly canSendMessage?: boolean
 }
 
 export type IdeHostState =
@@ -23,6 +26,8 @@ export type IdeHostState =
       folder_name: string
       /** Verified loopback origin of the daemon, for copyable HTTP/MCP snippets. */
       origin?: string
+      /** Where the host asked the page to open first (MCP Apps tool arguments). */
+      initialTarget?: { view?: 'journey' | 'architecture' | 'runs'; board_id?: string; node_id?: string }
     }
   | {
       generation: number
@@ -42,6 +47,8 @@ export interface Transport {
   selectFolder?(): void
   refreshHost?(): void
   subscribeHostState?(cb: (state: IdeHostState) => void): () => void
+  /** Sends text into the host chat as the user's next message. */
+  sendMessage?(text: string): Promise<void>
   /**
    * Origin to show in copyable HTTP/MCP snippets: the page origin in the browser, the host's
    * verified loopback origin in the IDE (undefined until a project is bound).
@@ -442,6 +449,8 @@ export function createVscodeTransport(
 
 function detectTransport(): Transport {
   if (typeof window === 'undefined') return browserTransport
+  // MCP Apps iframe (§10.3): every call goes to the parent window; never fetch or WebSocket.
+  if (window.__GLASSPIPE_HOST__?.mode === 'mcp-app') return createMcpAppTransport()
   if (window.__GLASSPIPE_HOST__?.mode === 'vscode' && typeof window.acquireVsCodeApi === 'function')
     return createVscodeTransport(window.acquireVsCodeApi())
   return browserTransport
