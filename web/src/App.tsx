@@ -58,6 +58,22 @@ interface Replay {
   locations: Map<string, MapMemory>
 }
 type InitialTarget = Extract<IdeHostState, { status: 'ready' }>['initialTarget']
+/**
+ * Where the host's first target lands: the named board, or (without board_id) the current
+ * view's root board. A node is opened only if that board has it; no other board is guessed.
+ */
+export function initialFocus(
+  boards: SnapshotPayload['boards'],
+  root: PipelineBoard | undefined,
+  target: InitialTarget,
+): { board: string; node?: string } | undefined {
+  if (!target || target.view === 'runs') return
+  const b = target.board_id ? boards[target.board_id] : root
+  if (!b) return
+  const node = target.node_id && b.nodes.some((n) => n.id === target.node_id) ? target.node_id : undefined
+  if (!target.board_id && !node) return
+  return { board: b.board_id, node }
+}
 function Workspace({
   snapshot: s,
   actions,
@@ -245,11 +261,8 @@ function Workspace({
   useEffect(() => {
     if (targeted.current) return
     targeted.current = true
-    const id = initialTarget?.board_id
-    const b = id ? s.boards[id] : undefined
-    if (!b || initialTarget?.view === 'runs') return
-    const nodeId = b.nodes.some((n) => n.id === initialTarget?.node_id) ? initialTarget?.node_id : undefined
-    go(b.board_id, nodeId)
+    const focus = initialFocus(s.boards, root, initialTarget)
+    if (focus) go(focus.board, focus.node)
   }, [])
   useEffect(() => {
     if (replay && !overlayRun) {

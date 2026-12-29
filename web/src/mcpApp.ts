@@ -19,6 +19,8 @@ export const POLL_MS = 5000
 export const RESIZE_DEBOUNCE_MS = 100
 export const MIN_HEIGHT = 360
 export const MAX_HEIGHT = 900
+/** A host that never answers must not freeze the page: every request settles within this. */
+export const RPC_TIMEOUT_MS = 15000
 const READ_TOOL = 'glasspipe_app_read'
 const MUTATE_TOOL = 'glasspipe_app_mutate'
 
@@ -32,6 +34,9 @@ const isObject = (v: unknown): v is Json => !!v && typeof v === 'object' && !Arr
 const str = (v: unknown, max = 500) => (typeof v === 'string' && v && v.length <= max ? v : undefined)
 const aborted = () => new DOMException('请求已取消', 'AbortError')
 const isAbort = (e: unknown) => (e as Error | undefined)?.name === 'AbortError'
+const isTimeout = (e: unknown) => (e as Error | undefined)?.name === 'TimeoutError'
+/** Ids are any non-empty string, as the server accepts. */
+const id = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
 const notAllowed = () =>
   new ApiError(400, { code: 'INVALID_INPUT', error: '对话内嵌视图不支持此操作。', retryable: false })
 const hostFailed = (write: boolean) =>
@@ -40,6 +45,10 @@ const hostFailed = (write: boolean) =>
     error: '对话宿主没有完成这次请求，请稍后重试。',
     retryable: !write,
   })
+const timedOut = (write: boolean) =>
+  write
+    ? new ApiError(0, { code: 'TIMEOUT', error: '未收到确认，请核对最新状态；未自动重试', retryable: false })
+    : new ApiError(0, { code: 'TIMEOUT', error: '对话宿主没有及时回应，请稍后重试。', retryable: true })
 
 class HostError extends Error {
   readonly code?: number
@@ -54,8 +63,8 @@ const VIEWS = ['journey', 'architecture', 'runs'] as const
 function targetOf(v: Json): Target {
   const t: Target = {}
   if (VIEWS.includes(v.view as Target['view'] & string)) t.view = v.view as Target['view']
-  const board = str(v.board_id, 200)
-  const node = str(v.node_id, 200)
+  const board = id(v.board_id)
+  const node = id(v.node_id)
   if (board) t.board_id = board
   if (node) t.node_id = node
   return t
@@ -120,35 +129,76 @@ const clockOf = ({ instance_id, stream_id, seq }: Clock): Clock => ({ instance_i
 interface Subscriber {
   generation: number
   project: string
+  /** Set once this subscription has seen a snapshot it can trust; until then any read confirms it. */
+  confirmed: boolean
   clock?: Clock
   receive: (m: BoardMessage) => void
   disconnected: () => void
+}
+type Envelope = { ok: true; project_id: string; data: unknown }
+interface BoardsRead {
+  generation: number
+  epoch: number
+  promise: Promise<Envelope>
+}
+export interface McpAppOptions {
+  /** Upper bound for any single host request (default {@link RPC_TIMEOUT_MS}). */
+  rpcTimeoutMs?: number
+}
+
+/** Detaches one caller from a shared promise when its own signal aborts. */
+function withSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(aborted())
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(aborted())
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(
+      (v) => {
+        signal.removeEventListener('abort', abort)
+        resolve(v)
+      },
+      (e) => {
+        signal.removeEventListener('abort', abort)
+        reject(e)
+      },
+    )
+  })
 }
 
 export function createMcpAppTransport(
   target: Pick<Window, 'addEventListener' | 'removeEventListener'> = window,
   parent: Pick<Window, 'postMessage'> = window.parent,
+  options: McpAppOptions = {},
 ): Transport {
+  const rpcTimeout = options.rpcTimeoutMs ?? RPC_TIMEOUT_MS
   const doc = typeof document === 'undefined' ? undefined : document
   let state: IdeHostState = { generation: 0, status: 'loading', message: '正在等待对话传入项目…' }
   let torn = false
   let sequence = 0
   let subscription = 0
-  let requested: Target = {}
+  /** Arguments of the tool call that opened this view (§10.3). Never used to bind a project. */
+  let requested: Target & { project_id?: string } = {}
   let link: string | undefined
   /** Snapshot from the tool result, served once to the first boards read. */
   let cached: SnapshotPayload | undefined
   let latest: SnapshotPayload | undefined
-  let boardsReads = 0
+  /**
+   * True while `latest` reflects the host's last answer. A failed boards read clears it, so a
+   * resubscription after a disconnect waits for a fresh read instead of replaying old data.
+   */
+  let trusted = false
+  /** Bumped by every write, so a boards read started before it is never reused after it. */
+  let epoch = 0
+  let reading: BoardsRead | undefined
   let theme: string | undefined
   let applied: string[] = []
   let pollTimer: Timer | undefined
-  let polling = false
-  let pollAgain = false
   let resize: ResizeObserver | undefined
   let resizeTimer: Timer | undefined
   let lastSize = ''
-  const pending = new Map<number, { bound: boolean; resolve: (v: unknown) => void; reject: (e: unknown) => void }>()
+  /** `settle` clears the timeout and abort listener and removes the entry, exactly once. */
+  const pending = new Map<number, { bound: boolean; settle: (error: unknown, value?: unknown) => void }>()
   const subscribers = new Map<number, Subscriber>()
   const watchers = new Set<(state: IdeHostState) => void>()
   const ready = () => (state.status === 'ready' ? state : undefined)
@@ -160,58 +210,58 @@ export function createMcpAppTransport(
   function notify(method: string, params?: Json) {
     post(params ? { method, params } : { method })
   }
-  /** `bound` calls belong to the current project and are cancelled when it changes. */
+  /**
+   * One JSON-RPC request. `bound` calls belong to the current project and are cancelled when it
+   * changes. Every path (reply, error, abort, timeout, rebind, teardown) settles it exactly once;
+   * a reply that arrives later finds no entry and is ignored.
+   */
   function call(method: string, params: Json, bound = false, signal?: AbortSignal): Promise<unknown> {
     if (torn || signal?.aborted) return Promise.reject(aborted())
-    const id = ++sequence
+    const rpc = ++sequence
     return new Promise((resolve, reject) => {
-      const abort = () => {
-        if (pending.delete(id)) reject(aborted())
-      }
+      const abort = () => pending.get(rpc)?.settle(aborted())
+      const timer = setTimeout(
+        () => pending.get(rpc)?.settle(new DOMException('对话宿主没有及时回应', 'TimeoutError')),
+        rpcTimeout,
+      )
       signal?.addEventListener('abort', abort, { once: true })
-      pending.set(id, {
+      pending.set(rpc, {
         bound,
-        resolve: (v) => {
+        settle: (error, value) => {
+          if (!pending.delete(rpc)) return
+          clearTimeout(timer)
           signal?.removeEventListener('abort', abort)
-          resolve(v)
-        },
-        reject: (e) => {
-          signal?.removeEventListener('abort', abort)
-          reject(e)
+          if (error === undefined) resolve(value)
+          else reject(error)
         },
       })
-      post({ id, method, params })
+      post({ id: rpc, method, params })
     })
   }
   function cancel(all: boolean) {
-    for (const [id, entry] of pending)
-      if (all || entry.bound) {
-        pending.delete(id)
-        entry.reject(aborted())
-      }
+    for (const entry of [...pending.values()]) if (all || entry.bound) entry.settle(aborted())
   }
   function setState(next: IdeHostState) {
     state = next
     for (const cb of watchers) cb(state)
   }
 
-  async function tool(name: string, args: Json, write: boolean, signal?: AbortSignal) {
+  async function tool(name: string, args: Json, write: boolean, signal?: AbortSignal): Promise<Envelope> {
     let result: unknown
     try {
       result = await call('tools/call', { name, arguments: args }, true, signal)
     } catch (error) {
       if (isAbort(error)) throw error
-      throw hostFailed(write)
+      throw isTimeout(error) ? timedOut(write) : hostFailed(write)
     }
     const envelope = toolEnvelope(result)
-    if (envelope?.ok === true && typeof envelope.project_id === 'string')
-      return envelope as { ok: true; project_id: string; data: unknown }
+    if (envelope?.ok === true && typeof envelope.project_id === 'string') return envelope as Envelope
     if (envelope?.ok === false) {
       const error = isObject(envelope.error) ? envelope.error : {}
       throw new ApiError(typeof envelope.status === 'number' ? envelope.status : 500, {
         error: str(error.error),
         code: str(error.code, 100),
-        project_id: str(error.project_id, 200),
+        project_id: id(error.project_id),
         // A failed write is never replayed automatically.
         retryable: write ? false : typeof error.retryable === 'boolean' ? error.retryable : undefined,
       })
@@ -225,13 +275,42 @@ export function createMcpAppTransport(
     if (!bound || generation !== bound.generation) return
     if (!isObject(data) || data.project_id !== bound.project_id || !isObject(data.boards)) return
     const snapshot = data as unknown as SnapshotPayload
-    if (advanced(latest, snapshot)) latest = snapshot
-    for (const sub of subscribers.values()) {
+    trusted = true
+    if (!latest || advanced(latest, snapshot)) latest = snapshot
+    for (const sub of [...subscribers.values()]) {
       if (sub.generation !== generation || sub.project !== snapshot.project_id) continue
-      if (!advanced(sub.clock, snapshot)) continue
+      // A fresh read always confirms a waiting subscription, even at the same seq.
+      if (sub.confirmed && !advanced(sub.clock, snapshot)) continue
+      sub.confirmed = true
       sub.clock = clockOf(snapshot)
       sub.receive({ ...snapshot, type: 'snapshot' })
     }
+  }
+  /**
+   * The one boards read in flight. Polls, visibility refreshes and page reads join it, unless a
+   * write landed after it started: then a new read replaces it so callers see the write.
+   */
+  function readBoards(bound: Ready): Promise<Envelope> {
+    if (reading && reading.generation === bound.generation && reading.epoch === epoch) return reading.promise
+    const generation = bound.generation
+    const promise = tool(READ_TOOL, { project_id: bound.project_id, op: 'boards' }, false).then(
+      (envelope) => {
+        if (state.generation === generation && envelope.project_id === bound.project_id)
+          observe(envelope.data, generation)
+        return envelope
+      },
+      (error) => {
+        if (state.generation === generation && !isAbort(error)) trusted = false
+        throw error
+      },
+    )
+    const entry: BoardsRead = { generation, epoch, promise }
+    reading = entry
+    const clear = () => {
+      if (reading === entry) reading = undefined
+    }
+    promise.then(clear, clear)
+    return promise
   }
   function stopTimer() {
     clearTimeout(pollTimer)
@@ -249,32 +328,30 @@ export function createMcpAppTransport(
   async function poll() {
     pollTimer = undefined
     const bound = ready()
-    if (torn || !bound || !subscribers.size) return
-    if (polling) {
-      pollAgain = true
-      return
-    }
-    polling = true
+    // Checked at dispatch time: a hidden page sends nothing, whatever queued this poll.
+    if (torn || !bound || !subscribers.size || hidden()) return
     const generation = bound.generation
     try {
-      const envelope = await tool(READ_TOOL, { project_id: bound.project_id, op: 'boards' }, false)
-      if (envelope.project_id === bound.project_id) observe(envelope.data, generation)
+      await readBoards(bound)
     } catch (error) {
+      // A timeout counts as a lost connection; the session reconnects with backoff.
       if (!torn && !isAbort(error) && state.generation === generation)
-        for (const [key, sub] of subscribers)
+        for (const [key, sub] of [...subscribers])
           if (sub.generation === generation) {
             subscribers.delete(key)
             sub.disconnected()
           }
     } finally {
-      polling = false
-      if (pollAgain && !torn) {
-        pollAgain = false
-        void poll()
-      } else schedule()
+      if (state.generation === generation) schedule()
     }
   }
   const onVisibility = () => (hidden() ? stopTimer() : refresh())
+
+  /** After a write: later boards reads must start fresh, and one refresh shows the change. */
+  function changed() {
+    epoch++
+    refresh()
+  }
 
   // ---- host context: theme and whitelisted CSS variables ----
   function clearVariables(root: HTMLElement) {
@@ -323,16 +400,18 @@ export function createMcpAppTransport(
   // ---- host → guest notifications ----
   function onToolInput(params: Json) {
     const args = isObject(params.arguments) ? params.arguments : {}
-    requested = targetOf(args)
+    requested = { ...targetOf(args), project_id: id(args.project_id) }
   }
   function onToolResult(result: Json) {
     const glasspipe = isObject(result._meta) && isObject(result._meta.glasspipe) ? result._meta.glasspipe : undefined
     const envelope = toolEnvelope(result)
     const info = { ...glasspipe, ...envelope }
-    const project_id = result.isError === true ? undefined : str(info.project_id, 200)
+    // The project comes only from the result, never from the tool input.
+    const project_id = result.isError === true ? undefined : id(info.project_id)
     if (!project_id) {
       cancel(false)
       link = cached = latest = undefined
+      trusted = false
       const detail = firstText(result)
       return setState({
         generation: state.generation + 1,
@@ -346,7 +425,8 @@ export function createMcpAppTransport(
         ? (candidate as unknown as SnapshotPayload)
         : undefined
     const url = loopbackUrl(info.url)
-    const initialTarget = { ...requested, ...targetOf(info) }
+    const { project_id: _input, ...asked } = requested
+    const initialTarget = { ...asked, ...targetOf(info) }
     const current = ready()
     if (
       current &&
@@ -361,6 +441,8 @@ export function createMcpAppTransport(
     cancel(false)
     link = url
     cached = latest = snapshot
+    trusted = !!snapshot
+    reading = undefined
     setState({
       generation: state.generation + 1,
       status: 'ready',
@@ -383,7 +465,8 @@ export function createMcpAppTransport(
     doc?.removeEventListener('visibilitychange', onVisibility)
     cancel(true)
     subscribers.clear()
-    cached = latest = undefined
+    cached = latest = reading = undefined
+    trusted = false
   }
 
   function onMessage(event: MessageEvent) {
@@ -395,9 +478,8 @@ export function createMcpAppTransport(
       if (typeof id !== 'number') return
       const entry = pending.get(id)
       if (!entry) return
-      pending.delete(id)
-      if (isObject(message.error)) entry.reject(new HostError(message.error))
-      else entry.resolve(message.result)
+      if (isObject(message.error)) entry.settle(new HostError(message.error))
+      else entry.settle(undefined, message.result)
       return
     }
     const params = isObject(message.params) ? message.params : {}
@@ -468,17 +550,24 @@ export function createMcpAppTransport(
         if (snapshot.project_id === bound.project_id) return Promise.resolve(snapshot as T)
       }
       const generation = bound.generation
-      if (boards) boardsReads++
-      return tool(name, { project_id: bound.project_id, ...args }, write, init?.signal ?? undefined)
-        .then((envelope) => {
-          if (state.generation !== generation || envelope.project_id !== bound.project_id) throw aborted()
-          if (boards) observe(envelope.data, generation)
-          if (write) refresh()
-          return envelope.data as T
-        })
-        .finally(() => {
-          if (boards) boardsReads--
-        })
+      const signal = init?.signal ?? undefined
+      const settled = boards
+        ? withSignal(readBoards(bound), signal)
+        : tool(name, { project_id: bound.project_id, ...args }, write, signal).then(
+            (envelope) => {
+              if (write) changed()
+              return envelope
+            },
+            (error) => {
+              // The write may have landed: re-read so the page can show its result. Never resend it.
+              if (write && error instanceof ApiError && error.code === 'TIMEOUT') changed()
+              throw error
+            },
+          )
+      return settled.then((envelope) => {
+        if (state.generation !== generation || envelope.project_id !== bound.project_id) throw aborted()
+        return envelope.data as T
+      })
     },
     subscribe(projectId, receive, disconnected) {
       const bound = ready()
@@ -487,18 +576,19 @@ export function createMcpAppTransport(
         return () => {}
       }
       const key = ++subscription
-      const sub: Subscriber = { generation: bound.generation, project: projectId, receive, disconnected }
+      const sub: Subscriber = { generation: bound.generation, project: projectId, confirmed: false, receive, disconnected }
       subscribers.set(key, sub)
-      const known = latest?.project_id === projectId ? latest : undefined
+      const known = trusted && latest?.project_id === projectId ? latest : undefined
       if (known) {
+        // The host's answer is still current (first hydration, no failure since): confirm at once.
         queueMicrotask(() => {
-          if (subscribers.get(key) !== sub || !advanced(sub.clock, known)) return
+          if (subscribers.get(key) !== sub || sub.confirmed) return
+          sub.confirmed = true
           sub.clock = clockOf(known)
           receive({ ...known, type: 'snapshot' })
         })
         schedule()
-      } else if (boardsReads) schedule()
-      else refresh()
+      } else refresh() // joins a boards read already in flight; its failure reports a disconnect
       return () => {
         if (subscribers.delete(key) && !subscribers.size) stopTimer()
       }

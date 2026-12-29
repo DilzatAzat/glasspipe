@@ -23,9 +23,11 @@ await build({
     contents:
       "export * from './src/mcpApp'\n" +
       "export { hostRead, hostMutate, ApiError } from './src/transport'\n" +
-      "export { chatMessage } from './src/NodeInspector'",
+      "export { chatMessage } from './src/NodeInspector'\n" +
+      "export { createSession } from './src/useBoards'\n" +
+      "export { initialFocus } from './src/App'",
     resolveDir: web,
-    loader: 'ts',
+    loader: 'tsx',
   },
   bundle: true,
   platform: 'node',
@@ -99,7 +101,9 @@ function fakeDocument() {
 }
 
 const guest = require(join(out, 'guest.cjs'))
-const { createMcpAppTransport, hostVariables, loopbackUrl, toolEnvelope, chatMessage, ApiError } = guest
+const { createMcpAppTransport, hostVariables, loopbackUrl, toolEnvelope, chatMessage, ApiError, createSession, initialFocus, RPC_TIMEOUT_MS } = guest
+// createSession schedules through window.setTimeout; resolve it at call time so mock timers apply.
+globalThis.window ??= globalThis
 const flush = async () => {
   for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r))
 }
@@ -131,7 +135,7 @@ const ok = (data, project_id = 'proj-a') => {
 }
 
 /** A stand-in MCP Apps host: answers `ui/initialize`, `tools/call`, `ui/open-link`, `ui/message`. */
-function harness({ context = { theme: 'light' }, tools } = {}) {
+function harness({ context = { theme: 'light' }, tools, options } = {}) {
   const doc = fakeDocument()
   globalThis.document = doc
   const sent = []
@@ -145,7 +149,7 @@ function harness({ context = { theme: 'light' }, tools } = {}) {
     for (const fn of [...listeners]) fn({ data, source })
   }
   const reply = (id, result) => deliver({ jsonrpc: '2.0', id, result })
-  const transport = createMcpAppTransport(target, parent)
+  const transport = createMcpAppTransport(target, parent, options)
   const calls = (name) => sent.filter((m) => m.method === 'tools/call' && (!name || m.params.name === name))
   const handshake = async () => {
     const init = sent.find((m) => m.method === 'ui/initialize')
@@ -259,26 +263,59 @@ test('tool-result hydrates the first boards read from _meta with zero round-trip
   assert.equal((await second).seq, 4)
 })
 
-test('tool-result without _meta falls back to glasspipe_app_read boards (content[0].text JSON)', async () => {
+// The server's real result: compact structuredContent plus a human summary (never JSON text).
+const summary = 'Alpha · 1 张地图：J · 0 条待确认 · 0 项运行中\nhttp://127.0.0.1:3100/?project=proj-a'
+
+test('host strips only _meta: real structuredContent binds and the first boards read uses glasspipe_app_read', async () => {
   const h = harness()
   await h.handshake()
   const states = []
   h.transport.subscribeHostState((s) => states.push(s))
-  // Host stripped _meta and structuredContent: only the text JSON survives.
   h.toolResult({
-    content: [
-      { type: 'text', text: JSON.stringify({ project_id: 'proj-a', project_name: 'Alpha', url: 'http://127.0.0.1:3100/' }) },
-    ],
+    content: [{ type: 'text', text: summary }],
+    structuredContent: {
+      project_id: 'proj-a', project_name: 'Alpha', view: 'journey', board_id: null, node_id: null,
+      url: 'http://127.0.0.1:3100/?project=proj-a', is_demo: false, board_count: 1, run_count: 0, review_count: 0,
+    },
   })
   assert.equal(states.at(-1).status, 'ready')
-  assert.equal(states.at(-1).initialTarget, undefined)
+  assert.equal(states.at(-1).project_id, 'proj-a')
+  assert.deepEqual(states.at(-1).initialTarget, { view: 'journey' }, 'null board/node are ignored')
   const read = h.transport.request('/api/boards?project_id=proj-a')
   await flush()
   assert.deepEqual(h.calls()[0].params, { name: 'glasspipe_app_read', arguments: { project_id: 'proj-a', op: 'boards' } })
-  // Reply carries only the mirrored text envelope.
+  // Bridge tools may also come back with only the mirrored JSON text.
   const env = { ok: true, project_id: 'proj-a', data: snapshot(7) }
   h.reply(h.calls()[0].id, { content: [{ type: 'text', text: JSON.stringify(env) }] })
   assert.equal((await read).seq, 7)
+})
+
+test('host strips _meta and structuredContent: a clear error, never bound from the tool input', async () => {
+  const h = harness()
+  await h.handshake()
+  h.deliver({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-input',
+    params: { arguments: { project_id: 'proj-a', view: 'architecture', node_id: 'n1' } },
+  })
+  const states = []
+  h.transport.subscribeHostState((s) => states.push(s))
+  h.toolResult({ content: [{ type: 'text', text: summary }] })
+  assert.equal(states.at(-1).status, 'error')
+  assert.match(states.at(-1).message, /无法打开项目地图/)
+  await assert.rejects(h.transport.request('/api/boards?project_id=proj-a'), (e) => e.code === 'HOST_NOT_READY')
+  assert.equal(h.calls().length, 0, 'nothing is read for a project the result did not name')
+})
+
+test('board and node ids of any length are kept (server only requires non-empty)', async () => {
+  const h = harness()
+  await h.handshake()
+  const states = []
+  h.transport.subscribeHostState((s) => states.push(s))
+  const long = 'n'.repeat(400)
+  bind(h, { snapshot: snapshot(1) }, { board_id: 'b'.repeat(300), node_id: long })
+  assert.equal(states.at(-1).initialTarget.node_id, long)
+  assert.equal(states.at(-1).initialTarget.board_id.length, 300)
 })
 
 test('a tool-result for no project or an error result shows an error state', async () => {
@@ -585,6 +622,295 @@ test('polling every 5000ms emits snapshot only when (instance_id, stream_id, seq
   } finally {
     mock.timers.reset()
   }
+})
+
+const failure = (status = 503, code = 'PROJECT_OFFLINE') => ({
+  isError: true,
+  structuredContent: { ok: false, status, error: { error: 'offline', code, project_id: 'proj-a', retryable: false } },
+})
+/** Run `fn` with mocked setTimeout/setInterval; always restores real timers. */
+async function withClock(fn) {
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  try {
+    await fn()
+  } finally {
+    mock.timers.reset()
+  }
+}
+const advance = async (ms) => {
+  mock.timers.tick(ms)
+  await flush()
+}
+
+test('P1-1: a dropped boards reply times out, reports a disconnect and polling recovers', () =>
+  withClock(async () => {
+    const h = harness({ options: { rpcTimeoutMs: 1000 } })
+    await h.handshake()
+    bind(h)
+    let disconnected = 0
+    h.transport.subscribe('proj-a', () => {}, () => disconnected++)
+    await flush()
+    await advance(5000)
+    assert.equal(h.calls().length, 1, 'first poll sent')
+    const lost = h.calls()[0].id
+    await advance(1000)
+    assert.equal(disconnected, 1, 'the timeout counts as a lost connection')
+    // The session resubscribes; polling is not stuck behind the dropped call.
+    const frames = []
+    h.transport.subscribe('proj-a', (f) => frames.push(f), () => disconnected++)
+    await flush()
+    assert.equal(h.calls().length, 2, 'resubscribe reads again at once')
+    // The late reply to the dropped call is ignored and changes nothing.
+    h.reply(lost, ok(snapshot(99)))
+    await flush()
+    assert.equal(frames.length, 0)
+    await h.serve(() => ok(snapshot(4)))
+    assert.deepEqual(frames.map((f) => f.seq), [4])
+    await advance(5000)
+    assert.equal(h.calls().length, 3, 'cadence resumes')
+  }))
+
+test('P1-1: every request settles on timeout; late replies are ignored; writes are never resent', () =>
+  withClock(async () => {
+    const h = harness({ options: { rpcTimeoutMs: 1000 } })
+    await h.handshake()
+    bind(h)
+    await h.transport.request('/api/boards?project_id=proj-a') // cache
+    const read = h.transport.request('/api/file?path=a.ts&project_id=proj-a')
+    const readChecked = assert.rejects(read, (e) => e instanceof ApiError && e.code === 'TIMEOUT' && e.retryable === true)
+    const write = h.transport.request('/api/requests/R?project_id=proj-a', { method: 'DELETE' })
+    const writeChecked = assert.rejects(
+      write,
+      (e) => e instanceof ApiError && e.status === 0 && e.code === 'TIMEOUT' && e.retryable === false && e.message === '未收到确认，请核对最新状态；未自动重试',
+    )
+    const chat = h.transport.sendMessage('hi')
+    const chatChecked = assert.rejects(chat, (e) => e.name === 'TimeoutError')
+    await flush()
+    const [fileCall, writeCall] = h.calls()
+    const chatCall = h.sent.find((m) => m.method === 'ui/message')
+    await advance(999)
+    assert.equal(h.calls('glasspipe_app_mutate').length, 1)
+    await advance(1)
+    await Promise.all([readChecked, writeChecked, chatChecked])
+    for (const m of [fileCall, writeCall, chatCall]) h.reply(m.id, ok({ late: true }))
+    await flush()
+    assert.equal(h.calls('glasspipe_app_mutate').length, 1, 'the write is not resent')
+
+    // Initialization that never answers ends in an error state, not a spinner.
+    const g = harness({ options: { rpcTimeoutMs: 1000 } })
+    const states = []
+    g.transport.subscribeHostState((s) => states.push(s.status))
+    await advance(1000)
+    assert.equal(states.at(-1), 'error')
+    g.reply(g.sent[0].id, { hostContext: { theme: 'dark' } })
+    await flush()
+    assert.ok(!g.sent.some((m) => m.method === 'ui/notifications/initialized'), 'late init reply ignored')
+  }))
+
+test('P1-1: abort, rebind and teardown clear timers and listeners; nothing fires afterwards', () =>
+  withClock(async () => {
+    const h = harness({ options: { rpcTimeoutMs: 1000 } })
+    await h.handshake()
+    bind(h)
+    const controller = new AbortController()
+    const signal = controller.signal
+    let listeners = 0
+    const add = signal.addEventListener.bind(signal)
+    const remove = signal.removeEventListener.bind(signal)
+    signal.addEventListener = (...a) => (listeners++, add(...a))
+    signal.removeEventListener = (...a) => (listeners--, remove(...a))
+    const aborted = h.transport.request('/api/search?q=x&project_id=proj-a', { signal })
+    const abortedChecked = assert.rejects(aborted, (e) => e.name === 'AbortError')
+    await flush()
+    controller.abort()
+    await abortedChecked
+    assert.equal(listeners, 0, 'abort listener removed')
+    // Replied: listener removed too.
+    const c2 = new AbortController()
+    let l2 = 0
+    const a2 = c2.signal.addEventListener.bind(c2.signal), r2 = c2.signal.removeEventListener.bind(c2.signal)
+    c2.signal.addEventListener = (...a) => (l2++, a2(...a))
+    c2.signal.removeEventListener = (...a) => (l2--, r2(...a))
+    const answered = h.transport.request('/api/search?q=y&project_id=proj-a', { signal: c2.signal })
+    await flush()
+    h.reply(h.calls().at(-1).id, ok({ hits: [] }))
+    await answered
+    assert.equal(l2, 0)
+
+    // Rebinding to another project cancels the old project's calls.
+    const stale = h.transport.request('/api/search?q=z&project_id=proj-a')
+    const staleChecked = assert.rejects(stale, (e) => e.name === 'AbortError')
+    await flush()
+    bind(h, { snapshot: snapshot(1, { project_id: 'proj-b' }), project_id: 'proj-b' }, { project_id: 'proj-b' })
+    await staleChecked
+    // Teardown settles what is left; the timeout firing later does nothing.
+    const left = h.transport.request('/api/activity?project_id=proj-b')
+    const leftChecked = assert.rejects(left, (e) => e.name === 'AbortError')
+    await flush()
+    h.deliver({ jsonrpc: '2.0', id: 'td', method: 'ui/resource-teardown' })
+    await leftChecked
+    const sent = h.sent.length
+    await advance(60000)
+    assert.equal(h.sent.length, sent)
+  }))
+
+test('P1-2: after a failure, resubscribing waits for a fresh read and confirms even at the same seq', () =>
+  withClock(async () => {
+    const h = harness()
+    await h.handshake()
+    bind(h) // _meta snapshot seq 3
+    const frames = []
+    let disconnected = 0
+    const subscribe = () => h.transport.subscribe('proj-a', (f) => frames.push(f.seq), () => disconnected++)
+    subscribe()
+    await flush()
+    assert.deepEqual(frames, [3], 'first hydration from _meta confirms at once')
+    // Three failed rounds: the old snapshot is never replayed as a recovery.
+    for (let round = 1; round <= 3; round++) {
+      if (round === 1) await advance(5000)
+      await h.serve(() => failure())
+      assert.equal(disconnected, round)
+      subscribe()
+      await flush()
+      assert.deepEqual(frames, [3], `round ${round}: no stale confirmation`)
+    }
+    // Recovery at the very same seq still emits one confirmation frame.
+    await h.serve(() => ok(snapshot(3)))
+    assert.deepEqual(frames, [3, 3])
+    // ...and only once: a later poll at the same seq stays quiet.
+    await advance(5000)
+    await h.serve(() => ok(snapshot(3)))
+    assert.deepEqual(frames, [3, 3])
+  }))
+
+test('P1-2: with the real session, PROJECT_OFFLINE is shown instead of a false "connected"', () =>
+  withClock(async () => {
+    const h = harness()
+    await h.handshake()
+    bind(h)
+    const views = []
+    const session = createSession('proj-a', h.transport, (v) => views.push(v))
+    const stop = session.start(() => {})
+    await flush()
+    assert.equal(views.at(-1).connection, 'connected')
+    assert.equal(views.at(-1).snapshot.seq, 3)
+    // First poll fails: the session goes to reconnecting.
+    await advance(5000)
+    await h.serve(() => failure())
+    assert.equal(views.at(-1).connection, 'reconnecting')
+    // Backoff elapses: it resubscribes and re-reads; no stale frame may claim recovery.
+    await advance(1000)
+    assert.notEqual(views.at(-1).connection, 'connected', 'old cache is not a recovery')
+    await h.serve(() => failure())
+    const last = views.at(-1)
+    assert.equal(last.routeError?.code, 'PROJECT_OFFLINE', 'the real error reaches the page')
+    assert.equal(last.connection, 'disconnected')
+    stop()
+
+    // Same flow, but the host recovers at the same seq: the session reconnects.
+    const g = harness()
+    await g.handshake()
+    bind(g)
+    const seen = []
+    const stop2 = createSession('proj-a', g.transport, (v) => seen.push(v)).start(() => {})
+    await flush()
+    await advance(5000)
+    await g.serve(() => failure(503, 'DAEMON_DRAINING'))
+    assert.equal(seen.at(-1).connection, 'reconnecting')
+    await advance(1000)
+    await g.serve(() => ok(snapshot(3)))
+    assert.equal(seen.at(-1).connection, 'connected')
+    assert.equal(seen.at(-1).routeError, undefined)
+    stop2()
+  }))
+
+test('P2-1: hidden → visible → hidden during a read sends no extra read', () =>
+  withClock(async () => {
+    const h = harness()
+    await h.handshake()
+    bind(h)
+    h.transport.subscribe('proj-a', () => {}, () => {})
+    await flush()
+    await advance(5000)
+    assert.equal(h.calls().length, 1, 'poll in flight')
+    const flip = (v) => {
+      h.doc.visibilityState = v
+      h.doc.fire('visibilitychange')
+    }
+    flip('hidden')
+    flip('visible')
+    flip('hidden')
+    await flush()
+    assert.equal(h.calls().length, 1, 'the visible flash joined the read in flight')
+    await h.serve(() => ok(snapshot(4)))
+    await advance(60000)
+    assert.equal(h.calls().length, 1, 'nothing while hidden')
+    flip('visible')
+    await flush()
+    assert.equal(h.calls().length, 2, 'exactly one refresh on return')
+  }))
+
+test('P2-1: rescan then the session hydrate share one boards read', () =>
+  withClock(async () => {
+    const h = harness()
+    await h.handshake()
+    bind(h)
+    const views = []
+    const session = createSession('proj-a', h.transport, (v) => views.push(v))
+    const stop = session.start(() => {})
+    await flush()
+    const rescan = session.actions.rescanProject()
+    await flush()
+    // The host answers the write with a newer seq than the page has.
+    await h.serve(() => ok({ project_id: 'proj-a', seq: 9 }))
+    await flush()
+    await h.serve(() => ok(snapshot(9)))
+    await rescan
+    await flush()
+    const ops = h.calls().map((m) => m.params.arguments.op)
+    assert.deepEqual(ops, ['rescan', 'boards'], 'one fresh read after the write, not two')
+    assert.equal(views.at(-1).snapshot.seq, 9)
+    stop()
+  }))
+
+test('P2-1: a boards read started before a write is not reused after it', () =>
+  withClock(async () => {
+    const h = harness()
+    await h.handshake()
+    bind(h)
+    await h.transport.request('/api/boards?project_id=proj-a') // cache
+    const before = h.transport.request('/api/boards?project_id=proj-a')
+    await flush()
+    const write = h.transport.request('/api/requests/R?project_id=proj-a', { method: 'DELETE' })
+    await flush()
+    h.reply(h.calls().find((m) => m.params.name === 'glasspipe_app_mutate').id, ok({ deleted: true }))
+    await write
+    const after = h.transport.request('/api/boards?project_id=proj-a')
+    await flush()
+    assert.equal(h.calls('glasspipe_app_read').length, 2, 'a new read for callers after the write')
+    await h.serve((_, args) => ok(snapshot(args.op === 'boards' ? 5 : 0)))
+    await Promise.all([before, after])
+  }))
+
+test('P2-2: initialFocus opens a node on the view root when board_id is missing, never guesses elsewhere', () => {
+  const boards = {
+    live: { board_id: 'live', title: 'L', nodes: [{ id: 'api' }, { id: 'web' }], edges: [] },
+    child: { board_id: 'child', title: 'C', nodes: [{ id: 'deep' }], edges: [] },
+  }
+  const root = boards.live
+  assert.deepEqual(initialFocus(boards, root, { view: 'architecture', node_id: 'api' }), { board: 'live', node: 'api' })
+  assert.equal(initialFocus(boards, root, { view: 'architecture', node_id: 'deep' }), undefined, 'not on the root: no guess')
+  assert.equal(initialFocus(boards, root, { view: 'architecture' }), undefined, 'view alone is handled by the initial view')
+  assert.deepEqual(initialFocus(boards, root, { board_id: 'child', node_id: 'deep' }), { board: 'child', node: 'deep' })
+  assert.deepEqual(initialFocus(boards, root, { board_id: 'child', node_id: 'nope' }), { board: 'child', node: undefined })
+  assert.equal(initialFocus(boards, root, { board_id: 'missing', node_id: 'api' }), undefined)
+  assert.equal(initialFocus(boards, root, { view: 'runs', node_id: 'api' }), undefined)
+  assert.equal(initialFocus(boards, undefined, { node_id: 'api' }), undefined)
+  assert.equal(initialFocus(boards, root, undefined), undefined)
+})
+
+test('P1-1: the default RPC timeout is finite', () => {
+  assert.equal(RPC_TIMEOUT_MS, 15000)
 })
 
 test('ui/resource-teardown stops polling, cancels pending calls and removes listeners', async () => {
