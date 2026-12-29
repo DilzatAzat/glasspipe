@@ -325,7 +325,8 @@ export interface GitBranches {
     ahead: number;
     behind: number;
   }[];
-  worktrees: { path: string; branch: string | null; head: string; current: boolean }[];
+  /** A bare repository's own entry has neither a branch nor a HEAD. */
+  worktrees: { path: string; branch: string | null; head: string | null; current: boolean }[];
 }
 export interface GitCommit {
   hash: string;

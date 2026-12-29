@@ -39,16 +39,20 @@ export function gitContext(s: State, width: number, color: boolean) {
   for (const tab of gitTabs) {
     const label = `[${gitTabLabels[tab]}]`;
     const size = displayWidth(label);
-    if (x + size > width) break;
+    const gap = x ? 1 : 0;
+    if (x + gap + size > width) break;
+    text += ' '.repeat(gap);
+    x += gap;
     g.tabs.push({ x, y: 1, width: size, height: 1, tab });
-    text += paint(label, tab === g.tab ? selected : dim, color) + ' ';
-    x += size + 1;
+    text += paint(label, tab === g.tab ? selected : dim, color);
+    x += size;
   }
   const st = g.status;
+  const stale = g.tab === 'changes' && st && s.gitStale ? '刷新失败，数据可能过期 · ' : '';
   const summary =
     g.tab === 'changes'
       ? st?.is_git
-        ? `已暂存 ${st.staged_count} · 未暂存 ${st.unstaged_count} · 新文件 ${st.untracked_count}`
+        ? `${stale}已暂存 ${st.staged_count} · 未暂存 ${st.unstaged_count} · 新文件 ${st.untracked_count}`
         : ''
       : g.tab === 'branches'
         ? g.branches?.is_git
@@ -58,7 +62,7 @@ export function gitContext(s: State, width: number, color: boolean) {
           ? `最近 ${g.log.commits.length} 条提交`
           : '';
   const room = Math.max(0, width - x);
-  return text + paint(spread('', summary, room), dim, color);
+  return text + paint(spread('', summary, room), stale ? gold : dim, color);
 }
 
 // ---- body: list (left or top) + detail pane (right or bottom) ----
@@ -168,7 +172,8 @@ function pane(s: State, width: number): { title: Line; body: Line[] } {
     }
     body.push(line(''), line(`工作树 (${b?.worktrees.length ?? 0})`, cyan));
     for (const w of b?.worktrees ?? []) {
-      body.push(line(`${w.current ? '* ' : '  '}${w.branch ?? `分离 ${w.head.slice(0, 7)}`}`, w.current ? green : undefined));
+      const name = w.branch ?? (w.head ? `分离 ${w.head.slice(0, 7)}` : 'bare 仓库 · 无 HEAD');
+      body.push(line(`${w.current ? '* ' : '  '}${name}`, w.current ? green : undefined));
       body.push(...wrap(`  ${w.path}`, width, dim));
     }
     return { title: line(branch ? `${branch.current ? '* ' : ''}${branch.name}` : '分支', cyan), body };
@@ -288,12 +293,13 @@ export function gitHints(s: State, width: number): { summary: string; hints: str
   const module = row.kind === 'group' ? row.module : row.module;
   const hints =
     row.kind === 'group'
-      ? [`s ${stage}整组`, 'c 提交', 'S 全部', 'P 推送', module ? 'Enter 跳到模块' : '', module ? 'r 提要求' : '', 'f 文件树']
+      ? [`s ${stage}整组`, 'c 提交', 'S 全部', s.gitStale ? '' : 'P 推送', module ? 'Enter 跳到模块' : '', module ? 'r 提要求' : '', 'f 文件树']
       : [
           `s ${stage}`,
           'c 提交',
-          hasWorkingChange(row.file) ? 'u 丢弃' : '',
-          'P 推送',
+          // Out-of-date status: never offer the irreversible actions that depend on it.
+          hasWorkingChange(row.file) && !s.gitStale ? 'u 丢弃' : '',
+          s.gitStale ? '' : 'P 推送',
           module ? 'Enter 跳到模块' : 'Enter 源码',
           'v 源码',
           row.file.staged && hasWorkingChange(row.file) ? 't 切换差异' : '',
@@ -324,17 +330,41 @@ export function hintRects(text: string, x0: number, y: number): (Rect & { key: K
 }
 
 // ---- overlays: file tree, commit message, confirmations ----
-export function gitModal(s: State, width: number, height: number): { title: string; body: Line[] } | undefined {
+/** `fixed`: the body is already exactly what fits; the modal must not page it. */
+export function gitModal(
+  s: State,
+  width: number,
+  height: number,
+): { title: string; body: Line[]; fixed?: boolean } | undefined {
   const p = s.panel;
   if (p?.kind === 'commit') {
+    // The message being typed and its cursor come first; staged files get what is left.
+    // The body is exactly the visible rows, so it never scrolls the cursor out of view.
+    const room = Math.max(1, height - 1);
     const st = s.git.status;
     const staged = st?.files.filter((f) => f.staged) ?? [];
-    const body: Line[] = [line(`已暂存 ${staged.length} 个文件`, cyan)];
-    const shown = staged.slice(0, Math.max(0, height - 6));
-    for (const f of shown) body.push(line(`  ${fileCode(f)} ${filePath(f)}`, green));
-    if (staged.length > shown.length) body.push(line(`  另有 ${staged.length - shown.length} 个文件`, dim));
-    body.push(line('提交说明', gold), ...wrap(`› ${p.text}▏`, width).slice(-3), line('Enter 提交 · Esc 取消', dim));
-    return { title: '提交', body };
+    const hint = line('Enter 提交 · Esc 取消', dim);
+    const input = wrap(`› ${p.text}▏`, width);
+    // Label + hint around the input when there is room; the cursor line always stays.
+    const frame = room >= 4 ? 2 : room >= 2 ? 1 : 0;
+    const shownInput = input.slice(-Math.max(1, Math.min(input.length, room - frame)));
+    const clipped = shownInput.length < input.length;
+    const editor: Line[] = [
+      ...(frame === 2 ? [line(clipped ? `提交说明 · 前面还有 ${input.length - shownInput.length} 行` : '提交说明', gold)] : []),
+      ...shownInput,
+      ...(frame ? [hint] : []),
+    ];
+    const left = room - editor.length;
+    const summary: Line[] = [];
+    if (left >= 1) {
+      summary.push(line(`已暂存 ${staged.length} 个文件`, cyan));
+      const fit = left - 1;
+      const files = staged.length > fit ? staged.slice(0, Math.max(0, fit - 1)) : staged;
+      for (const f of files) summary.push(line(`  ${fileCode(f)} ${filePath(f)}`, green));
+      if (files.length < staged.length && summary.length < left)
+        summary.push(line(`  另有 ${staged.length - files.length} 个文件`, dim));
+    }
+    return { title: '提交', body: [...summary, ...editor], fixed: true };
   }
   if (p?.kind === 'confirm') {
     if (p.action === 'discard')

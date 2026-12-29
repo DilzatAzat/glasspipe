@@ -17,6 +17,8 @@ import type {
 } from './model.js';
 
 const maxResponseBytes = 32 * 1024 * 1024;
+const indexWrite = 35_000;
+const longWrite = 125_000;
 
 export class ApiError extends Error {
   constructor(
@@ -140,29 +142,38 @@ export class Client {
   tree() {
     return this.json<FileTree>('/api/tree');
   }
+  // Write timeouts outlast the service's own (30 s for index writes, 120 s for commit, checkout
+  // and push), so the service always answers first: success, failure or "result unknown".
   gitStage(target: { paths?: string[]; all?: boolean }) {
-    return this.json<{ status: GitStatus }>('/api/git/stage', {}, 'POST', target);
+    return this.json<{ status: GitStatus }>('/api/git/stage', {}, 'POST', target, indexWrite);
   }
   gitUnstage(target: { paths?: string[]; all?: boolean }) {
-    return this.json<{ status: GitStatus }>('/api/git/unstage', {}, 'POST', target);
+    return this.json<{ status: GitStatus }>('/api/git/unstage', {}, 'POST', target, indexWrite);
   }
   gitDiscard(path: string, untracked: boolean) {
-    return this.json<{ status: GitStatus }>('/api/git/discard', {}, 'POST', {
-      path,
-      ...(untracked && { untracked: true }),
-    });
+    return this.json<{ status: GitStatus }>(
+      '/api/git/discard',
+      {},
+      'POST',
+      { path, ...(untracked && { untracked: true }) },
+      indexWrite,
+    );
   }
   gitCommit(message: string) {
-    return this.json<{ hash: string; subject: string; status: GitStatus }>('/api/git/commit', {}, 'POST', {
-      message,
-    });
+    return this.json<{ hash: string; subject: string; status: GitStatus }>(
+      '/api/git/commit',
+      {},
+      'POST',
+      { message },
+      longWrite,
+    );
   }
   gitCheckout(branch: string) {
-    return this.json<{ branch: string; status: GitStatus }>('/api/git/checkout', {}, 'POST', { branch });
+    return this.json<{ status: GitStatus }>('/api/git/checkout', {}, 'POST', { branch }, longWrite);
   }
-  // A push can wait on the network much longer than a local read.
-  gitPush() {
-    return this.json<{ output: string; status: GitStatus }>('/api/git/push', {}, 'POST', {}, 120000);
+  /** The service pushes only if the branch and HEAD still match what the user confirmed (else 409). */
+  gitPush(expected: { expected_branch: string; expected_head: string | null }) {
+    return this.json<{ output: string; status: GitStatus }>('/api/git/push', {}, 'POST', expected, longWrite);
   }
 }
 

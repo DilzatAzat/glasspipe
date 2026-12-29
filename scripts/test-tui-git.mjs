@@ -7,7 +7,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Client } from '../cli/dist/cli/tui/client.js';
+import { ApiError, Client } from '../cli/dist/cli/tui/client.js';
 import { State } from '../cli/dist/cli/tui/state.js';
 import { render } from '../cli/dist/cli/tui/render.js';
 import { displayWidth, stripAnsi } from '../cli/dist/cli/tui/width.js';
@@ -138,12 +138,32 @@ function fakeGit() {
     { hash: 'c0ffee0000', short_hash: 'c0ffee0', subject: '改进代码感知', author: 'Dev', relative_time: '2 小时前', files: ['src/scan.ts'], modules: [mod('scan', '代码感知')] },
     { hash: 'beef000000', short_hash: 'beef000', subject: '更新文档', author: 'Dev', relative_time: '1 天前', files: ['README.md'], modules: [] },
   ];
-  const status = () => statusOf(structuredClone(files), { branch });
-  const select = (t) => (t.all ? files : files.filter((f) => t.paths.includes(f.path)));
+  let head = 'abc1234';
+  const status = () => statusOf(structuredClone(files), { branch, head });
+  const reject = (message, status = 400) => {
+    throw new ApiError(status, 'INVALID_INPUT', message);
+  };
+  // Like the service (gitOps.ts stage()): stage takes files with a working-tree column,
+  // unstage files with an index column; any other path rejects the whole request.
+  const applicable = (f, unstage) => (unstage ? f.staged : f.unstaged || f.untracked);
+  const select = (t, unstage) => {
+    if (t.all) return files.filter((f) => applicable(f, unstage));
+    return t.paths.map((p) => {
+      const f = files.find((x) => x.path === p) ?? files.find((x) => unstage && x.orig_path === p && x.index === 'R');
+      if (!f || !applicable(f, unstage)) reject('File has no applicable changes');
+      return f;
+    });
+  };
   const api = {
     calls,
     pushes: 0,
     failCheckout: false,
+    /** Lets a test change the repository behind the TUI's back (another terminal). */
+    external(change) {
+      if (change.branch !== undefined) branch = change.branch;
+      if (change.head !== undefined) head = change.head;
+      if (change.files) files = change.files(files);
+    },
     gitStatus: async () => (calls.push(['status']), status()),
     gitDiff: async (t) => {
       calls.push(['diff', t]);
@@ -172,12 +192,19 @@ function fakeGit() {
     }),
     gitStage: async (t) => {
       calls.push(['stage', t]);
-      for (const f of select(t)) Object.assign(f, { staged: true, unstaged: false, untracked: false, index: f.untracked ? 'A' : f.index === ' ' ? 'M' : f.index, working: ' ' });
+      for (const f of select(t, false)) Object.assign(f, { staged: true, unstaged: false, untracked: false, index: f.untracked ? 'A' : f.index === ' ' ? 'M' : f.index, working: ' ' });
       return { project_id: 'proj', ok: true, status: status() };
     },
     gitUnstage: async (t) => {
       calls.push(['unstage', t]);
-      for (const f of select(t)) Object.assign(f, { staged: false, unstaged: true, index: ' ', working: 'M' });
+      const chosen = select(t, true);
+      // Unstaging only the new side of a rename leaves its staged deletion behind.
+      for (const f of chosen.filter((f) => f.index === 'R' && !t.all && !t.paths.includes(f.orig_path))) {
+        files.push(file(f.orig_path, { index: 'D', staged: true, modules: f.modules }));
+        Object.assign(f, { staged: false, untracked: true, index: '?', working: '?', orig_path: undefined });
+      }
+      for (const f of chosen.filter((f) => f.staged && f.index !== '?'))
+        Object.assign(f, { staged: false, unstaged: true, index: ' ', working: 'M', orig_path: undefined });
       return { project_id: 'proj', ok: true, status: status() };
     },
     gitDiscard: async (path, untracked) => {
@@ -195,13 +222,19 @@ function fakeGit() {
     gitCheckout: async (name) => {
       calls.push(['checkout', name]);
       if (api.failCheckout) {
-        const { ApiError } = await import('../cli/dist/cli/tui/client.js');
         throw new ApiError(409, 'CHECKOUT_CONFLICT', '工作区有未提交的改动，无法切换分支');
       }
       branch = name;
-      return { project_id: 'proj', ok: true, branch: name, status: status() };
+      return { project_id: 'proj', ok: true, status: status() };
     },
-    gitPush: async () => (calls.push(['push']), api.pushes++, { project_id: 'proj', ok: true, output: 'ok', status: status() }),
+    // Like T-1229-05: the service checks the confirmed branch and HEAD inside its lock.
+    gitPush: async (expected) => {
+      calls.push(['push', expected]);
+      if (expected?.expected_branch !== branch || expected?.expected_head !== head)
+        throw new ApiError(409, 'GIT_TARGET_CHANGED', 'Branch or HEAD changed');
+      api.pushes++;
+      return { project_id: 'proj', ok: true, output: 'ok', status: status() };
+    },
     file: async (source) => (calls.push(['file', source.path]), { kind: 'file', content: `// ${source.path}`, start_line: 1, truncated: false }),
     diff: async (path) => (calls.push(['mapdiff', path]), { path, diff: '-a\n+b', truncated: false, stats: { additions: 1, deletions: 1 } }),
     search: async () => ({ hits: [] }),
@@ -336,13 +369,15 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   assert.equal(s.gitChanges[s.git.index.changes].file.path, 'src/watch.ts', 'selection follows the file');
   await press(s, ' ');
   assert.deepEqual(last(api, 'unstage'), ['unstage', { paths: ['src/watch.ts'] }]);
-  // Group header: stage the whole module, then unstage it.
+  // Group header (B3): scan.ts is already staged, watch.ts is not. Staging the module sends only
+  // the file with working-tree changes; then everything is staged and s unstages both.
   s.git.index.changes = s.gitChanges.findIndex((r) => r.kind === 'group' && r.title === '代码感知');
   await press(s, 's');
-  assert.deepEqual(last(api, 'stage'), ['stage', { paths: ['src/scan.ts', 'src/watch.ts'] }]);
-  assert.match(s.notice, /已暂存 「代码感知」的 2 个文件/);
+  assert.deepEqual(last(api, 'stage'), ['stage', { paths: ['src/watch.ts'] }]);
+  assert.match(s.notice, /已暂存 「代码感知」的 1 个文件/);
   await press(s, 's');
   assert.deepEqual(last(api, 'unstage'), ['unstage', { paths: ['src/scan.ts', 'src/watch.ts'] }]);
+  assert.match(s.notice, /已取消暂存 「代码感知」的 2 个文件/);
   // Clicking the [ ] box stages that file.
   let rows = plain(s, 140, 24);
   const box = find(rows, 'notes.md');
@@ -663,7 +698,7 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   try {
     await client.gitStatus();
     await client.gitDiff({ path: 'a b.ts', staged: true });
-    await client.gitDiff({ commit: 'abc' });
+    await client.gitDiff({ commit: 'abc1234' });
     await client.gitBranches();
     await client.gitLog();
     await client.tree();
@@ -673,7 +708,7 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
     await client.gitDiscard('m.ts', false);
     await client.gitCommit('msg');
     await client.gitCheckout('dev');
-    await client.gitPush();
+    await client.gitPush({ expected_branch: 'main', expected_head: 'abc1234' });
   } finally {
     client.close();
     server.close();
@@ -682,7 +717,7 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   assert.deepEqual(seen, [
     { method: 'GET', path: '/api/git/status', query: q, body: '' },
     { method: 'GET', path: '/api/git/diff', query: { path: 'a b.ts', staged: '1', ...q }, body: '' },
-    { method: 'GET', path: '/api/git/diff', query: { commit: 'abc', ...q }, body: '' },
+    { method: 'GET', path: '/api/git/diff', query: { commit: 'abc1234', ...q }, body: '' },
     { method: 'GET', path: '/api/git/branches', query: q, body: '' },
     { method: 'GET', path: '/api/git/log', query: { limit: '25', ...q }, body: '' },
     { method: 'GET', path: '/api/tree', query: q, body: '' },
@@ -692,9 +727,367 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
     { method: 'POST', path: '/api/git/discard', query: q, body: { path: 'm.ts' } },
     { method: 'POST', path: '/api/git/commit', query: q, body: { message: 'msg' } },
     { method: 'POST', path: '/api/git/checkout', query: q, body: { branch: 'dev' } },
-    { method: 'POST', path: '/api/git/push', query: q, body: {} },
+    { method: 'POST', path: '/api/git/push', query: q, body: { expected_branch: 'main', expected_head: 'abc1234' } },
   ]);
   pass('debounced live status refresh, not-a-repo and legacy-service messages, Client paths/queries/bodies match the API contract');
+}
+
+/** A promise the test resolves by hand: a service call held in flight. */
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((a, b) => ((resolve = a), (reject = b)));
+  return { promise, resolve, reject };
+}
+const pickFile = (s, path) => {
+  s.git.index.changes = s.gitChanges.findIndex((r) => r.kind === 'file' && r.file.path === path);
+  assert(s.git.index.changes >= 0, path);
+};
+
+// B1. Push and discard confirmations are bound to the branch, HEAD and file they showed.
+{
+  // Another terminal switches branch while the push confirmation is open: it closes itself.
+  let { s, api } = await workbench(fakeGit(), 'git');
+  await press(s, '4');
+  await press(s, 'P');
+  assert.equal(s.panel?.kind, 'confirm');
+  api.external({ branch: 'other' });
+  await s.refreshGit();
+  assert.equal(s.panel, undefined, 'stale push confirmation closed by the refresh');
+  assert.equal(s.notice, '分支或提交已变化，已取消推送，请重新确认');
+  await press(s, 'y');
+  assert.equal(last(api, 'push'), undefined, 'zero pushes after the branch changed');
+
+  // The change lands between the last refresh and y: the re-check before sending catches it.
+  ({ s, api } = await workbench(fakeGit(), 'git'));
+  await press(s, '4');
+  await press(s, 'P');
+  api.external({ head: 'fff0000' });
+  await press(s, 'y');
+  assert.equal(last(api, 'push'), undefined, 'zero pushes after HEAD moved');
+  assert.equal(s.panel, undefined);
+  assert.match(s.notice, /已取消推送，请重新确认/);
+
+  // A status read that fails at y cancels too.
+  ({ s, api } = await workbench(fakeGit(), 'git'));
+  await press(s, '4');
+  await press(s, 'P');
+  const real = api.gitStatus;
+  api.gitStatus = async () => {
+    throw new ApiError(503, 'DAEMON_DRAINING', '服务正在重启');
+  };
+  await press(s, 'y');
+  api.gitStatus = real;
+  assert.equal(last(api, 'push'), undefined);
+  assert.match(s.notice, /无法确认 Git 状态.*已取消，请重新确认/);
+
+  // Unchanged: the push carries the confirmed branch and HEAD.
+  ({ s, api } = await workbench(fakeGit(), 'git'));
+  await press(s, '4');
+  await press(s, 'P');
+  await press(s, 'y');
+  assert.deepEqual(last(api, 'push'), ['push', { expected_branch: 'main', expected_head: 'abc1234' }]);
+  assert.equal(s.notice, '已推送 main');
+
+  // The service's own 409 (changed inside its lock) is explained, not retried.
+  ({ s, api } = await workbench(fakeGit(), 'git'));
+  await press(s, '4');
+  await press(s, 'P');
+  const realPush = api.gitPush;
+  api.gitPush = async (e) => (api.calls.push(['push', e]), Promise.reject(new ApiError(409, 'GIT_TARGET_CHANGED', 'changed')));
+  await press(s, 'y');
+  api.gitPush = realPush;
+  assert.equal(api.calls.filter((c) => c[0] === 'push').length, 1);
+  assert.equal(s.notice, '分支或提交已变化，未推送，请重新确认');
+
+  // Discard: the file changes state (staged elsewhere) while asked → the confirmation closes.
+  ({ s, api } = await workbench(fakeGit(), 'git'));
+  await press(s, '4');
+  pickFile(s, 'src/watch.ts');
+  await press(s, 'u');
+  assert.equal(s.panel?.kind, 'confirm');
+  api.external({ files: (fs) => fs.map((f) => (f.path === 'src/watch.ts' ? { ...f, index: 'M', working: 'M', staged: true } : f)) });
+  await s.refreshGit();
+  assert.equal(s.panel, undefined);
+  assert.match(s.notice, /src\/watch\.ts 的状态已变化，已取消丢弃/);
+  await press(s, 'y');
+  assert.equal(last(api, 'discard'), undefined);
+
+  // Write timeouts outlast the service's (120 s / 30 s).
+  const src = readFileSync(join(root, 'cli/src/tui/client.ts'), 'utf8');
+  assert.match(src, /const indexWrite = 35_000;/);
+  assert.match(src, /const longWrite = 125_000;/);
+  for (const m of ['gitCommit', 'gitCheckout', 'gitPush']) assert.match(src.slice(src.indexOf(`  ${m}(`)).split('\n  }')[0], /longWrite/, m);
+  for (const m of ['gitStage', 'gitUnstage', 'gitDiscard']) assert.match(src.slice(src.indexOf(`  ${m}(`)).split('\n  }')[0], /indexWrite/, m);
+  pass('B1: push/discard confirmations close when branch, HEAD or file change; y re-reads status; push sends expected_branch/head; 409 explained; write timeouts 125 s / 35 s');
+}
+
+// B2. Clicking a checkbox writes the clicked row, whatever the selection does meanwhile.
+{
+  const api = fakeGit();
+  const held = deferred();
+  const gitDiff = api.gitDiff;
+  api.gitDiff = (t) => (t.path === 'src/watch.ts' ? held.promise.then(() => gitDiff(t)) : gitDiff(t));
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  const rows = plain(s, 140, 24);
+  const watch = find(rows, 'src/watch.ts');
+  // Click watch.ts's [ ] while its diff is held; the stage goes out without waiting for it.
+  const clicking = s.handle({ kind: 'mouse', action: 'click', col: 3, row: watch.row });
+  await settle();
+  await press(s, 'k');
+  await clicking;
+  assert.deepEqual(last(api, 'stage'), ['stage', { paths: ['src/watch.ts'] }]);
+  held.resolve();
+  await settle();
+  // Never a write for whatever row the cursor ended on.
+  assert.equal(api.calls.filter((c) => c[0] === 'stage').length, 1);
+  pass('B2: checkbox click captures row and paths before any await; the diff preview never delays or retargets the write');
+}
+
+// B4. Unstaging a staged rename sends both paths (single file, module group, file tree).
+{
+  const renamed = (api) =>
+    api.external({ files: (fs) => [...fs.filter((f) => f.path !== 'src/scan.ts'), file('src/scan2.ts', { index: 'R', staged: true, orig_path: 'src/scan.ts', modules: [mod('scan', '代码感知')] })] });
+  let api = fakeGit();
+  renamed(api);
+  let { s } = await workbench(api, 'git');
+  await press(s, '4');
+  pickFile(s, 'src/scan2.ts');
+  await press(s, 's');
+  assert.deepEqual(last(api, 'unstage'), ['unstage', { paths: ['src/scan2.ts', 'src/scan.ts'] }]);
+  assert(!s.git.status.files.some((f) => f.path === 'src/scan.ts' && f.index === 'D'), 'no staged deletion left behind');
+  // Module group, all staged: the rename's original path is included once.
+  api = fakeGit();
+  renamed(api);
+  api.external({ files: (fs) => fs.map((f) => (f.path === 'src/watch.ts' ? { ...f, index: 'M', working: ' ', staged: true, unstaged: false } : f)) });
+  ({ s } = await workbench(api, 'git'));
+  await press(s, '4');
+  s.git.index.changes = s.gitChanges.findIndex((r) => r.kind === 'group' && r.title === '代码感知');
+  await press(s, 's');
+  assert.deepEqual(last(api, 'unstage'), ['unstage', { paths: ['src/scan2.ts', 'src/scan.ts', 'src/watch.ts'] }]);
+  // File tree.
+  api = fakeGit();
+  renamed(api);
+  ({ s } = await workbench(api, 'arch'));
+  await press(s, 'f');
+  s.panel.index = s.treeList.findIndex((r) => r.kind === 'file' && r.file.path === 'src/scan2.ts');
+  await press(s, 's');
+  assert.deepEqual(last(api, 'unstage'), ['unstage', { paths: ['src/scan2.ts', 'src/scan.ts'] }]);
+  // Staging a rename, or unstaging a copy, does not add the original path.
+  api = fakeGit();
+  api.external({ files: (fs) => [...fs, file('src/copy.ts', { index: 'C', staged: true, orig_path: 'src/api.ts' })] });
+  ({ s } = await workbench(api, 'git'));
+  await press(s, '4');
+  pickFile(s, 'src/copy.ts');
+  const paths = await (async () => {
+    const real = api.gitUnstage;
+    let seen;
+    api.gitUnstage = async (t) => ((seen = t.paths), real(t));
+    await press(s, 's');
+    api.gitUnstage = real;
+    return seen;
+  })();
+  assert.deepEqual(paths, ['src/copy.ts']);
+  pass('B4: unstaging an R rename sends [path, orig_path] in Git view, module group and tree; copies and stage are not expanded');
+}
+
+// B5. A file keeps its XY while its content changes: a fresh status re-reads its diff.
+{
+  const api = fakeGit();
+  let version = 1;
+  const gitDiff = api.gitDiff;
+  api.gitDiff = async (t) => (t.path ? { ...(await gitDiff(t)), diff: `@@ -1 +1 @@\n+内容 v${version}` } : gitDiff(t));
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  pickFile(s, 'src/watch.ts');
+  await s.handle('down');
+  await s.handle('up');
+  await settle();
+  assert.match(plain(s, 140, 24).join('\n'), /\+内容 v1/);
+  version = 2;
+  await s.refreshGit();
+  await settle();
+  assert.match(plain(s, 140, 24).join('\n'), /\+内容 v2/, 'new content after the status refresh');
+  // A failed diff is retried on the next look, not cached.
+  let fail = true;
+  api.gitDiff = async (t) => (fail && t.path ? Promise.reject(new ApiError(500, 'INTERNAL', '读取差异失败')) : { ...(await gitDiff(t)), diff: '+恢复' });
+  version = 3;
+  await s.refreshGit();
+  await settle();
+  assert.match(plain(s, 140, 24).join('\n'), /读取差异失败/);
+  fail = false;
+  await s.handle('down');
+  await s.handle('up');
+  await settle();
+  assert.match(plain(s, 140, 24).join('\n'), /\+恢复/);
+  // A late diff from before the refresh never overwrites the newer one.
+  const held = deferred();
+  api.gitDiff = async (t) => (t.path ? held.promise : gitDiff(t));
+  await s.refreshGit();
+  await settle();
+  api.gitDiff = async (t) => (t.path ? { ...(await gitDiff(t)), diff: '+最新' } : gitDiff(t));
+  await s.refreshGit();
+  await settle();
+  held.resolve({ project_id: 'proj', path: 'src/watch.ts', diff: '+过期', truncated: false, stats: { additions: 1, deletions: 0 } });
+  await settle();
+  const body = plain(s, 140, 24).join('\n');
+  assert.match(body, /\+最新/);
+  assert.doesNotMatch(body, /\+过期/);
+  // Commit diffs, keyed by full hash, stay cached.
+  await press(s, 'l');
+  const before = api.calls.filter((c) => c[0] === 'diff' && c[1].commit).length;
+  await s.refreshGit();
+  await settle();
+  assert.equal(api.calls.filter((c) => c[0] === 'diff' && c[1].commit).length, before);
+  pass('B5: fresh status invalidates file diff previews; failures retried; late diffs ignored; commit diffs stay cached');
+}
+
+// B6. A status read started before a write never overwrites the write's result.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  const held = deferred();
+  const real = api.gitStatus;
+  const before = await real();
+  api.gitStatus = async () => held.promise;
+  const reading = s.refreshGit();
+  api.gitStatus = real;
+  pickFile(s, 'src/watch.ts');
+  await press(s, 's');
+  assert.equal(s.git.status.staged_count, 3);
+  held.resolve(before);
+  await reading;
+  assert.equal(s.git.status.staged_count, 3, 'old GET discarded');
+  // A failed refresh marks the screen out of date and withholds discard and push.
+  api.gitStatus = async () => {
+    throw new ApiError(503, 'DAEMON_DRAINING', '服务正在重启');
+  };
+  await s.refreshGit();
+  assert(s.gitStale);
+  let rows = plain(s, 140, 24);
+  assert.match(rows[0], /\(过期\)/);
+  assert.match(rows[1], /刷新失败，数据可能过期/);
+  pickFile(s, 'src/api.ts');
+  rows = plain(s, 140, 24);
+  assert.doesNotMatch(rows.at(-1), /u 丢弃|P 推送/);
+  await press(s, 'u');
+  assert.equal(s.panel, undefined);
+  await press(s, 'P');
+  assert.equal(s.panel, undefined);
+  assert.equal(s.notice, '无法确认 Git 状态，请稍后重试');
+  api.gitStatus = real;
+  await s.refreshGit();
+  assert(!s.gitStale);
+  assert.doesNotMatch(plain(s, 140, 24)[0], /过期/);
+  pass('B6: writes invalidate in-flight status reads; failed refresh shows (过期) and 刷新失败 and withholds u/P');
+}
+
+// B7. A bare repository's worktree entry has no HEAD.
+{
+  const api = fakeGit();
+  const branches = api.gitBranches;
+  api.gitBranches = async () => {
+    const b = await branches();
+    return { ...b, worktrees: [{ path: '/repo.git', branch: null, head: null, current: false }, { path: '/repo', branch: null, head: 'abc1234def', current: true }] };
+  };
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'b');
+  const body = plain(s, 110, 18).join('\n');
+  assert.match(body, /bare 仓库 · 无 HEAD/);
+  assert.match(body, /分离 abc1234/);
+  frames(s, /工作树/);
+  pass('B7: worktree head: null renders as bare 仓库 · 无 HEAD; detached with a hash still shows it');
+}
+
+// B8. Tree marks from a two-character porcelain XY, and no stage decisions without a status.
+{
+  const api = fakeGit();
+  api.gitStatus = async () => {
+    throw new ApiError(503, 'DAEMON_DRAINING', '服务正在重启');
+  };
+  api.tree = async () => ({
+    project_id: 'proj',
+    truncated: false,
+    total: 5,
+    files: [
+      { path: 'n.md', git_status: '??', modules: [] },
+      { path: 's.ts', git_status: 'M ', staged: true, unstaged: false, modules: [] },
+      { path: 'w.ts', git_status: ' M', staged: false, unstaged: true, modules: [] },
+      { path: 'm.ts', git_status: 'MM', staged: true, unstaged: true, modules: [] },
+      { path: 'r.ts', git_status: 'R ', staged: true, unstaged: false, modules: [] },
+    ],
+  });
+  const { s } = await workbench(api, 'arch');
+  await press(s, 'f');
+  const marks = Object.fromEntries(s.treeList.filter((r) => r.kind === 'file').map((r) => [r.file.path, r.file]));
+  const { treeMark } = await import('../cli/dist/cli/tui/git.js');
+  assert.deepEqual(['n.md', 's.ts', 'w.ts', 'm.ts', 'r.ts'].map((p) => treeMark(marks[p])), ['?', '●', 'M', 'M', '●']);
+  // Without the status fields, XY alone decides.
+  assert.deepEqual(['??', 'M ', ' M', 'MM', 'R '].map((git_status) => treeMark({ path: 'x', git_status, modules: [] })), ['?', '●', 'M', 'M', '●']);
+  assert.match(plain(s, 120, 24).join('\n'), /\? n\.md/);
+  s.panel.index = s.treeList.findIndex((r) => r.kind === 'file' && r.file.path === 'n.md');
+  await press(s, 's');
+  assert.equal(s.notice, '正在刷新 Git 状态，请稍后再试');
+  assert.equal(last(api, 'stage'), undefined);
+  pass('B8: treeMark reads two-character XY (?? M  M MM R ); s without a fresh status says it is refreshing, never 没有改动');
+}
+
+// B9. 110×18 commit box: a long message keeps its last line and cursor in view.
+{
+  const api = fakeGit();
+  api.external({ files: (fs) => Array.from({ length: 15 }, (_, i) => file(`src/f${i}.ts`, { index: 'M', staged: true })) });
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'c');
+  await s.handle({ text: 'x'.repeat(210), paste: true });
+  await s.handle({ text: 'typed-end' });
+  for (const [w, h] of [[110, 18], [80, 14], [60, 12], [56, 9]]) {
+    const rows = plain(s, w, h);
+    // The message may wrap anywhere: join the box's inner text and look for its end + cursor.
+    const { box } = s.modal;
+    const inner = rows.slice(box.y + 1, box.y + box.height - 1).map((r) => r.slice(box.x + 2, box.x + box.width - 2).trimEnd());
+    assert.match(inner.join(''), /typed-end▏/, `${w}x${h}: end and cursor visible\n${rows.join('\n')}`);
+    bounds(render(s, w, h, true), w, h);
+  }
+  assert.match(plain(s, 110, 18).join('\n'), /Enter 提交 · Esc 取消/);
+  assert.equal(s.maxScroll, 0, 'the box never pages the editor away');
+  await press(s, 'backspace');
+  assert.match(plain(s, 110, 18).join('\n'), /typed-en▏/);
+  await press(s, 'enter');
+  assert.equal(last(api, 'commit')[1], 'x'.repeat(210) + 'typed-en');
+  pass('B9: commit box reserves the input and cursor first (110×18 and smaller); staged list uses the rest');
+}
+
+// Small fixes: 404 wording, checkout reply, narrow sub-tabs.
+{
+  const api = fakeGit();
+  api.gitDiff = async (t) => {
+    if (t.commit) throw new ApiError(404, 'NOT_FOUND', 'Unknown commit');
+    return { project_id: 'proj', path: t.path, diff: '', truncated: false, stats: { additions: 0, deletions: 0 } };
+  };
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'l');
+  const body = plain(s, 140, 20).join('\n');
+  assert.match(body, /Unknown commit/);
+  assert.doesNotMatch(body, /暂不支持/);
+  // Only a missing route means an older service.
+  const old = new State(snapshot(), { ...fakeGit(), gitStatus: async () => Promise.reject(new ApiError(404, 'NOT_FOUND', 'Not found: GET /api/git/status')) }, 'git');
+  await press(old, '4');
+  assert.match(plain(old, 120, 16).join('\n'), /暂不支持 Git 工作台/);
+  // Checkout: the branch comes from status.branch.
+  await press(s, 'b');
+  await press(s, 'j');
+  await press(s, 'enter');
+  assert.equal(s.git.status.branch, 'feat/tree');
+  // Sub-tabs never overrun narrow widths.
+  for (let w = 1; w <= 40; w++) {
+    const rows = render(s, w, 10, true);
+    for (const row of rows) assert(displayWidth(row) <= w, `${w}: ${stripAnsi(row)}`);
+  }
+  pass('404 for a real commit keeps its message (only Not found: <route> means unsupported); checkout reads status.branch; sub-tabs fit 1..40 cols');
 }
 
 // 12. 7 banned terms: 0 in TUI sources, the built TUI and the CLI entry.

@@ -88,15 +88,28 @@ type Panel =
     }
   | TreePanel
   | { kind: 'commit'; text: string }
-  | { kind: 'confirm'; action: 'discard'; path: string; untracked: boolean }
-  | { kind: 'confirm'; action: 'push'; branch: string };
+  | {
+      kind: 'confirm';
+      action: 'discard';
+      path: string;
+      untracked: boolean;
+      /** What the file looked like when the user was asked (`XY`). */
+      code: string;
+      branch: string | null;
+      head: string | null;
+    }
+  | { kind: 'confirm'; action: 'push'; branch: string; head: string | null };
 const lostWrite = '未收到确认，请核对最新状态；未自动重试';
 const gitCodes: Record<string, string> = {
   NOT_A_GIT_REPO: '当前项目不是 Git 仓库',
 };
+const unsupported = '项目服务暂不支持 Git 工作台，请更新 glasspipe 后重试';
+/** The service answers an unknown route with `Not found: <METHOD> <path>`. */
+const missingRoute = (e: ApiError) => e.status === 404 && /^Not found: [A-Z]+ \//.test(e.message);
 function gitError(e: unknown) {
   if (e instanceof ApiError) {
-    if (e.status === 404 && (e.code === 'NOT_FOUND' || !e.code)) return '项目服务暂不支持 Git 工作台，请更新 glasspipe 后重试';
+    // Only a missing route means an older service; a 404 for a commit or file is real.
+    if (missingRoute(e)) return unsupported;
     return gitCodes[e.code] ?? e.message;
   }
   return e instanceof Error ? e.message : '请求失败';
@@ -104,6 +117,10 @@ function gitError(e: unknown) {
 const validStatus = (v: unknown): v is GitStatus =>
   !!v && typeof v === 'object' && typeof (v as GitStatus).is_git === 'boolean' && Array.isArray((v as GitStatus).files ?? []);
 const readOnly = '示例项目只读，无法修改。';
+/** Paths to unstage: a staged rename also unstages its original path (its staged deletion). */
+function unstagePaths(files: GitFileEntry[]) {
+  return [...new Set(files.flatMap((f) => (f.index === 'R' && f.orig_path ? [f.path, f.orig_path] : [f.path])))];
+}
 const cycle = (index: number, delta: number, size: number) => (index + delta + size) % size;
 const message = (e: unknown) => (e instanceof Error ? e.message : '请求失败');
 
@@ -123,8 +140,13 @@ export class State {
   /** Called after background work (Git status, previews) so the terminal can repaint. */
   changed?: () => void;
   private gitTimer?: NodeJS.Timeout;
+  /** Bumped by every status read and every write: an older read never lands afterwards. */
   private gitToken = 0;
   private previewToken = 0;
+  /** Bumped by every fresh status: file diff previews read before it are out of date. */
+  private statusEpoch = 0;
+  /** The last status read failed: what is on screen may be out of date. */
+  gitStale = false;
   private changeCache?: { status?: GitStatus; boards: Snapshot['boards']; rows: ChangeRow[]; counts: ChangeCounts };
   private treeCache?: { key: unknown[]; rows: TreeRow[] };
   backButton?: Rect;
@@ -903,16 +925,31 @@ export class State {
     const token = ++this.gitToken;
     try {
       const status = await read.call(this.api);
-      if (token === this.gitToken && validStatus(status)) this.setStatus(status);
+      if (token !== this.gitToken) return;
+      if (validStatus(status)) this.setStatus(status);
+      else this.statusFailed('Git 状态格式不正确');
     } catch (e) {
-      if (token === this.gitToken) this.git.errors.changes = gitError(e);
+      if (token === this.gitToken) this.statusFailed(gitError(e));
+    }
+  }
+  /** Keeps the last status on screen, marked out of date; confirmations bound to it close. */
+  private statusFailed(error: string) {
+    this.git.errors.changes = error;
+    this.gitStale = true;
+    const p = this.panel;
+    if (p?.kind === 'confirm' && !this.writing) {
+      this.show();
+      this.notice = '无法确认 Git 状态，已取消操作，请稍后重试';
     }
   }
   private setStatus(status: GitStatus) {
     const g = this.git;
     const before = this.gitChanges[g.index.changes]?.key;
     g.status = status;
+    this.gitStale = false;
+    this.statusEpoch++;
     delete g.errors.changes;
+    this.recheckConfirm(status);
     const rows = this.gitChanges;
     const at = rows.findIndex((r) => r.key === before);
     // First look: select the first file so its diff shows at once, not a group header.
@@ -922,10 +959,25 @@ export class State {
     if (this.view !== 'git') this.scene = undefined;
     else void this.loadPreview();
   }
+  /** An open discard or push confirmation is void once its branch, HEAD or file changed. */
+  private recheckConfirm(status: GitStatus) {
+    const p = this.panel;
+    if (p?.kind !== 'confirm' || this.writing) return;
+    const branch = status.detached ? null : status.branch;
+    let changed = branch !== p.branch || status.head !== p.head;
+    if (p.action === 'discard') {
+      const f = status.files.find((x) => x.path === p.path);
+      changed ||= !f || !hasWorkingChange(f) || f.index + f.working !== p.code;
+    }
+    if (!changed) return;
+    this.show();
+    this.notice =
+      p.action === 'push' ? '分支或提交已变化，已取消推送，请重新确认' : `${p.path} 的状态已变化，已取消丢弃，请重新确认`;
+  }
   private async enterGit() {
     const g = this.git;
     g.diffScroll = 0;
-    if (!this.gitApi.gitStatus) g.errors.changes = '项目服务暂不支持 Git 工作台，请更新 glasspipe 后重试';
+    if (!this.gitApi.gitStatus) g.errors.changes = unsupported;
     await Promise.all([this.refreshGit(), this.loadTab(g.tab)]);
     await this.loadPreview();
   }
@@ -934,7 +986,7 @@ export class State {
     const g = this.git;
     const api = this.gitApi;
     if (!(tab === 'branches' ? api.gitBranches : api.gitLog)) {
-      g.errors[tab] = '项目服务暂不支持 Git 工作台，请更新 glasspipe 后重试';
+      g.errors[tab] = unsupported;
       return;
     }
     try {
@@ -981,7 +1033,8 @@ export class State {
       if (row?.kind === 'file') {
         staged = this.sideOf(row.file);
         const path = row.file.path;
-        key = `f:${path}:${staged}:${row.file.index}${row.file.working}`;
+        // A file keeps its XY while its content changes: each fresh status starts a new read.
+        key = `f:${path}:${staged}:${row.file.index}${row.file.working}:${this.statusEpoch}`;
         load = api.gitDiff ? () => api.gitDiff!.call(this.api, { path, staged }) : () => this.api.diff(path);
       }
     } else if (g.tab === 'log') {
@@ -995,7 +1048,8 @@ export class State {
       g.preview = undefined;
       return;
     }
-    if (g.preview?.key === key && (g.preview.data || g.preview.error)) return;
+    // A loaded preview is reused; a failed one is retried. Commits are keyed by full hash.
+    if (g.preview?.key === key && !g.preview.error) return;
     g.diffScroll = 0;
     const preview: NonNullable<typeof g.preview> = { key, staged };
     g.preview = preview;
@@ -1030,9 +1084,15 @@ export class State {
     const item = g.rows.find((r) => contains(r, col, row));
     if (!item) return;
     if (item.check && contains(item.check, col, row)) {
+      // Decide what to write from the row that was clicked, before anything can move the
+      // selection. The preview loads alongside and never delays or retargets the write.
+      const target = this.gitChanges[item.index];
+      const plan = target && this.stagePlan(target);
       g.index[g.tab] = item.index;
-      await this.loadPreview();
-      return this.toggleStage();
+      g.side = undefined;
+      void this.loadPreview().then(() => this.changed?.());
+      if (plan) return this.runStage(plan);
+      return;
     }
     const again = g.index[g.tab] === item.index;
     g.index[g.tab] = item.index;
@@ -1064,8 +1124,9 @@ export class State {
     if (k === 'P') {
       const st = g.status;
       if (!st?.is_git) return true;
-      if (!st.branch || st.detached) this.notice = '当前不在任何分支上，无法推送';
-      else this.show({ kind: 'confirm', action: 'push', branch: st.branch });
+      if (this.gitStale) this.notice = '无法确认 Git 状态，请稍后重试';
+      else if (!st.branch || st.detached) this.notice = '当前不在任何分支上，无法推送';
+      else this.show({ kind: 'confirm', action: 'push', branch: st.branch, head: st.head });
       return true;
     }
     if (g.tab === 'branches') {
@@ -1074,7 +1135,7 @@ export class State {
         if (b.current) this.notice = `已在分支 ${b.name} 上`;
         else
           await this.gitWrite(
-            () => this.gitApi.gitCheckout?.call(this.api, b.name),
+            (api) => api.gitCheckout?.call(this.api, b.name),
             `已切换到分支 ${b.name}`,
             () => this.loadTab('branches'),
           );
@@ -1094,15 +1155,16 @@ export class State {
     }
     const row = this.selectedChange();
     if (k === 's' || k === ' ') {
-      await this.toggleStage();
+      const plan = row && this.stagePlan(row);
+      if (plan) await this.runStage(plan);
       return true;
     }
     if (k === 'S') {
       const st = g.status;
       if (!st?.files.length) this.notice = '没有可暂存的改动';
       else if (st.files.every(fullyStaged))
-        await this.gitWrite(() => this.gitApi.gitUnstage?.call(this.api, { all: true }), '已取消暂存全部文件');
-      else await this.gitWrite(() => this.gitApi.gitStage?.call(this.api, { all: true }), '已暂存全部改动');
+        await this.gitWrite((api) => api.gitUnstage?.call(this.api, { all: true }), '已取消暂存全部文件');
+      else await this.gitWrite((api) => api.gitStage?.call(this.api, { all: true }), '已暂存全部改动');
       return true;
     }
     if (k === 'c') {
@@ -1115,7 +1177,19 @@ export class State {
     if (k === 'u') {
       if (row.kind === 'group') this.notice = '请选中单个文件再丢弃改动';
       else if (!hasWorkingChange(row.file)) this.notice = '这个文件没有未暂存的改动';
-      else this.show({ kind: 'confirm', action: 'discard', path: row.file.path, untracked: row.file.untracked });
+      else if (this.gitStale) this.notice = '无法确认 Git 状态，请稍后重试';
+      else {
+        const st = g.status!;
+        this.show({
+          kind: 'confirm',
+          action: 'discard',
+          path: row.file.path,
+          untracked: row.file.untracked,
+          code: row.file.index + row.file.working,
+          branch: st.detached ? null : st.branch,
+          head: st.head,
+        });
+      }
       return true;
     }
     if (k === 't') {
@@ -1151,24 +1225,65 @@ export class State {
     this.jump(m.board_id, m.node_id);
     return true;
   }
-  private async toggleStage() {
-    const row = this.selectedChange();
-    if (!row) return;
+  /**
+   * What `s` does to a row, fixed at the moment of the key or click. Not all staged: stage the
+   * files with working-tree changes (only those are valid for `git add`). All staged: unstage
+   * them, with a staged rename's original path so its deletion is unstaged too.
+   */
+  private stagePlan(row: ChangeRow) {
     const files = row.kind === 'group' ? row.files : [row.file];
-    const paths = [...new Set(files.map((f) => f.path))];
-    const label = row.kind === 'group' ? `「${row.title}」的 ${paths.length} 个文件` : paths[0];
-    if (files.every(fullyStaged))
-      return this.gitWrite(() => this.gitApi.gitUnstage?.call(this.api, { paths }), `已取消暂存 ${label}`);
-    return this.gitWrite(() => this.gitApi.gitStage?.call(this.api, { paths }), `已暂存 ${label}`);
+    const what = (n: number) => (row.kind === 'group' ? `「${row.title}」的 ${n} 个文件` : row.file.path);
+    if (files.every(fullyStaged)) {
+      const paths = unstagePaths(files);
+      return { unstage: true, paths, success: `已取消暂存 ${what(files.length)}` };
+    }
+    const paths = [...new Set(files.filter(hasWorkingChange).map((f) => f.path))];
+    return { unstage: false, paths, success: `已暂存 ${what(paths.length)}` };
+  }
+  private runStage(plan: { unstage: boolean; paths: string[]; success: string }) {
+    if (!plan.paths.length) return;
+    const paths = plan.paths;
+    return this.gitWrite(
+      (api) => (plan.unstage ? api.gitUnstage : api.gitStage)?.call(this.api, { paths }),
+      plan.success,
+    );
   }
   private async confirm(p: Extract<Panel, { kind: 'confirm' }>) {
+    if (this.writing) return;
+    if (this.data.is_demo) {
+      this.notice = readOnly;
+      return;
+    }
+    // The confirmation was for one branch, HEAD and file state: check that it still holds.
+    const read = this.gitApi.gitStatus;
+    if (!read) {
+      this.show();
+      this.notice = unsupported;
+      return;
+    }
+    const token = ++this.gitToken;
+    let status: GitStatus;
+    try {
+      const fresh = await read.call(this.api);
+      if (!validStatus(fresh)) throw new Error('Git 状态格式不正确');
+      status = fresh;
+    } catch (e) {
+      if (token === this.gitToken && this.panel === p) {
+        this.show();
+        this.notice = `无法确认 Git 状态（${gitError(e)}），已取消，请重新确认`;
+      }
+      return;
+    }
+    if (this.panel !== p) return;
+    if (token === this.gitToken) this.setStatus(status);
+    if (this.panel !== p) return; // closed by recheckConfirm: the target changed
     if (p.action === 'discard')
       return this.gitWrite(
-        () => this.gitApi.gitDiscard?.call(this.api, p.path, p.untracked),
+        (api) => api.gitDiscard?.call(this.api, p.path, p.untracked),
         `已丢弃 ${p.path} 的改动`,
       );
     return this.gitWrite(
-      () => this.gitApi.gitPush?.call(this.api),
+      (api) => api.gitPush?.call(this.api, { expected_branch: p.branch, expected_head: p.head }),
       `已推送 ${p.branch}`,
       () => this.loadTab('branches'),
       true,
@@ -1179,7 +1294,7 @@ export class State {
    * re-reads the status so the screen shows what actually happened.
    */
   private async gitWrite(
-    action: () => Promise<unknown> | undefined,
+    action: (api: Partial<Client>) => Promise<unknown> | undefined,
     success: string,
     after?: () => Promise<unknown>,
     slow = false,
@@ -1191,28 +1306,40 @@ export class State {
     }
     const panel = this.panel;
     this.writing = true;
+    // Any status read already in flight describes the repository before this write.
+    ++this.gitToken;
     this.notice = slow ? '正在推送…' : '正在执行…';
     try {
-      const result = (await action()) as { status?: GitStatus; hash?: string; subject?: string } | undefined;
+      const result = (await action(this.gitApi)) as { status?: GitStatus; hash?: string; subject?: string } | undefined;
+      ++this.gitToken;
       if (result === undefined) {
-        this.notice = '项目服务暂不支持 Git 工作台，请更新 glasspipe 后重试';
+        this.notice = unsupported;
         return;
       }
       // Commit and confirm overlays are done; the file tree stays open after staging from it.
       if (panel && panel === this.panel && panel.kind !== 'tree') this.show();
+      // The fresh status invalidates file previews (statusEpoch); reload them in the
+      // background so a slow diff never holds the write lock or delays the result.
       if (validStatus(result.status)) this.setStatus(result.status);
       else await this.refreshGit();
-      this.git.preview = undefined;
       if (this.git.log) delete this.git.log;
       await after?.();
       if (this.view === 'git') {
         if (this.git.tab === 'log') await this.loadTab('log');
-        await this.loadPreview();
+        void this.loadPreview().then(() => this.changed?.());
       }
       this.notice = result.hash ? `已提交 ${result.hash.slice(0, 7)} ${result.subject ?? ''}`.trim() : success;
     } catch (e) {
-      this.notice = e instanceof ApiError ? gitError(e) : lostWrite;
+      const notice =
+        e instanceof ApiError
+          ? e.status === 409 && slow
+            ? '分支或提交已变化，未推送，请重新确认'
+            : gitError(e)
+          : lostWrite;
+      // Closing the confirmation clears the footer: say what happened after it.
+      if (panel?.kind === 'confirm' && panel === this.panel) this.show();
       await this.refreshGit();
+      this.notice = notice;
     } finally {
       this.writing = false;
     }
@@ -1241,7 +1368,7 @@ export class State {
         this.notice = '请输入提交说明';
         return;
       }
-      return this.gitWrite(() => this.gitApi.gitCommit?.call(this.api, message), '已提交');
+      return this.gitWrite((api) => api.gitCommit?.call(this.api, message), '已提交');
     }
     if (p.kind === 'commit') p.text = next;
     else {
@@ -1314,14 +1441,26 @@ export class State {
       return;
     }
     if (k === 's' || k === ' ') {
+      // Staging decisions need a current status; the tree's own marks are only a hint.
+      if (!this.git.status || this.gitStale) {
+        this.notice = this.gitApi.gitStatus ? '正在刷新 Git 状态，请稍后再试' : unsupported;
+        void this.refreshGit().then(() => this.changed?.());
+        return;
+      }
       const entry = this.statusOf(path);
       if (!entry) {
         this.notice = '这个文件没有改动';
         return;
       }
-      return fullyStaged(entry)
-        ? this.gitWrite(() => this.gitApi.gitUnstage?.call(this.api, { paths: [path] }), `已取消暂存 ${path}`)
-        : this.gitWrite(() => this.gitApi.gitStage?.call(this.api, { paths: [path] }), `已暂存 ${path}`);
+      if (fullyStaged(entry)) {
+        const paths = unstagePaths([entry]);
+        return this.gitWrite((api) => api.gitUnstage?.call(this.api, { paths }), `已取消暂存 ${path}`);
+      }
+      if (!hasWorkingChange(entry)) {
+        this.notice = '这个文件没有未暂存的改动';
+        return;
+      }
+      return this.gitWrite((api) => api.gitStage?.call(this.api, { paths: [path] }), `已暂存 ${path}`);
     }
   }
 }

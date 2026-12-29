@@ -102,8 +102,8 @@ function modalLines(s: State, width: number, height: number) {
   if (workbench) {
     title = workbench.title;
     body = workbench.body;
-    // The tree keeps its own selection in view; it never scrolls as a page.
-    if (p?.kind === 'tree') {
+    // The tree keeps its own selection in view and the commit box its cursor: never paged.
+    if (p?.kind === 'tree' || workbench.fixed) {
       s.maxScroll = s.scroll = 0;
       return [line(title, cyan), ...body.slice(0, Math.max(1, height - 1))];
     }
@@ -195,7 +195,8 @@ function header(s: State, width: number, color: boolean) {
   const space = Math.max(0, width - displayWidth(tabs.join('')));
   const brand = space >= 18 ? 'Glasspipe │ ' : space >= 10 ? 'GP │ ' : '';
   const marker = s.view === 'git' ? '▸' : ' ';
-  const badge = gitBadge(s.git.status);
+  // A failed refresh keeps the last status visible but says it may be out of date.
+  const badge = gitBadge(s.git.status) + (s.git.status?.is_git && s.gitStale ? ' (过期)' : '');
   const fixed = displayWidth(brand + statusText) + 1;
   const git = [`Git${badge ? ' ' + badge : ''}`, 'Git', '']
     .map((label) => `${marker}[4${label ? ' ' + label : ''}]`)

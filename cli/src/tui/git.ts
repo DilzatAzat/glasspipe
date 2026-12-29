@@ -209,10 +209,20 @@ export function treeFiles(tree: FileTree | undefined, s: Snapshot, status?: GitS
     }
   return [...files.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
+/**
+ * The tree's Git mark from either form of `git_status`: one letter (merged from a fresh
+ * status) or a two-character porcelain `XY` straight from /api/tree. `?` new file, the
+ * working-tree letter for an unstaged change, `●` staged only, blank when clean.
+ */
 export function treeMark(f: TreeFile) {
-  if (f.git_status === '?') return '?';
-  if (f.unstaged) return f.git_status || 'M';
-  return f.staged ? '●' : ' ';
+  const code = f.git_status ?? '';
+  const blank = (c?: string) => !c || c === ' ' || c === '.';
+  if (code === '?' || code === '??') return '?';
+  const [x, y] = code.length === 2 ? [code[0], code[1]] : [undefined, code || undefined];
+  const unstaged = f.unstaged ?? (code.length === 2 ? !blank(y) : !!code && !f.staged);
+  const staged = f.staged ?? (code.length === 2 && !blank(x) && x !== '?');
+  if (unstaged) return (!blank(y) && y) || (!blank(x) && x) || 'M';
+  return staged ? '●' : ' ';
 }
 
 export function treeRows(
