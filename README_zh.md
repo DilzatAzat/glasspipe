@@ -8,7 +8,7 @@
 
 <br />
 
-[English](README.md) &nbsp;|&nbsp; **简体中文**
+[English](README.md) &nbsp;|&nbsp; **简体中文** &nbsp;|&nbsp; [繁體中文](docs/i18n/README.zh-TW.md) &nbsp;|&nbsp; [日本語](docs/i18n/README.ja.md) &nbsp;|&nbsp; [한국어](docs/i18n/README.ko.md) &nbsp;|&nbsp; [Español](docs/i18n/README.es.md)
 
 <br />
 
