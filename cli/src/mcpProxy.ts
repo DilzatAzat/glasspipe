@@ -10,6 +10,9 @@ import {
   CallToolResultSchema,
   GetPromptRequestSchema,
   ListPromptsRequestSchema,
+  ListResourcesRequestSchema,
+  ReadResourceRequestSchema,
+  ListResourceTemplatesRequestSchema,
   ListToolsRequestSchema,
   McpError,
   ErrorCode,
@@ -17,9 +20,11 @@ import {
 import { inspect, origin, version } from './control.js';
 import { ensureDaemon } from './daemon.js';
 
+const writeLost = 'Daemon session lost; write not replayed. Check its result before retrying.';
+
 export async function proxy(port?: number) {
   let daemon = await ensureDaemon(port);
-  const server = new Server({ name: 'glasspipe', version }, { capabilities: { tools: {}, prompts: {} } });
+  const server = new Server({ name: 'glasspipe', version }, { capabilities: { tools: {}, prompts: {}, resources: {} } });
   let closed = false;
   async function connect() {
     const current = await inspect(daemon.port);
@@ -27,7 +32,7 @@ export async function proxy(port?: number) {
       daemon = await ensureDaemon(port ?? (current.status === 'running' ? current.live.port : daemon.port));
     const info = server.getClientVersion();
     if (!info || closed) throw new Error('MCP client not connected');
-    const client = new Client(info);
+    const client = new Client(info, { capabilities: server.getClientCapabilities() });
     const transport = new StreamableHTTPClientTransport(new URL(origin(daemon.port) + '/mcp'), {
       fetch: (url, options) => fetch(url, { ...options, redirect: 'error' }),
     });
@@ -88,11 +93,8 @@ export async function proxy(port?: number) {
         }
         if (signal.aborted || !lost || attempt) throw e;
         // Only retry discovery, prompts and tools explicitly advertised as reads.
-        if (tool !== undefined && !session?.reads.has(tool))
-          throw new McpError(
-            ErrorCode.InternalError,
-            'Daemon session lost; write not replayed. Check its result before retrying.',
-          );
+        if (tool === 'glasspipe_app_mutate' || (tool !== undefined && !session?.reads.has(tool)))
+          throw new McpError(ErrorCode.InternalError, writeLost);
       }
     }
   }
@@ -106,8 +108,32 @@ export async function proxy(port?: number) {
       return result;
     }),
   );
-  server.setRequestHandler(CallToolRequestSchema, ({ params }, { signal }) =>
-    forward(signal, (s) => s.client.callTool(params, CallToolResultSchema, { signal }), params.name),
+  server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
+    try {
+      return await forward(signal, (s) => s.client.callTool(params, CallToolResultSchema, { signal }), params.name);
+    } catch (e) {
+      const write = params.name === 'glasspipe_app_mutate';
+      if ((!write && params.name !== 'glasspipe_app_read') || signal.aborted) throw e;
+      const result = {
+        ok: false, status: 503,
+        error: {
+          error: write ? writeLost : 'Daemon unavailable; could not read project.',
+          code: 'DAEMON_UNAVAILABLE',
+          project_id: params.arguments?.project_id,
+          retryable: !write,
+        },
+      };
+      return { isError: true, structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
+    }
+  });
+  server.setRequestHandler(ListResourcesRequestSchema, ({ params }, { signal }) =>
+    forward(signal, (s) => s.client.listResources(params, { signal })),
+  );
+  server.setRequestHandler(ReadResourceRequestSchema, ({ params }, { signal }) =>
+    forward(signal, (s) => s.client.readResource(params, { signal })),
+  );
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, ({ params }, { signal }) =>
+    forward(signal, (s) => s.client.listResourceTemplates(params, { signal })),
   );
   server.setRequestHandler(ListPromptsRequestSchema, ({ params }, { signal }) =>
     forward(signal, (s) => s.client.listPrompts(params, { signal })),

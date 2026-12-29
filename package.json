@@ -10,6 +10,8 @@
     "dev:web": "npm run dev --prefix web",
     "build": "npm run build --prefix server && if [ -f web/package.json ]; then npm run build --prefix web; else echo 'web/ not found, skipping'; fi",
     "start:server": "npm start --prefix server",
+    "build:mcp-app": "npm run build --prefix web && node scripts/build-mcp-app.mjs",
+    "test:mcp-app": "npm run build:release && node scripts/test-mcp-app-server.mjs && if [ -f scripts/test-mcp-app-web.mjs ]; then node scripts/test-mcp-app-web.mjs; fi",
     "build:release": "node scripts/build-release.mjs",
     "pack:cli": "npm run build:release && npm pack --prefix cli ./cli",
     "build:plugins": "node scripts/build-plugins.mjs",
