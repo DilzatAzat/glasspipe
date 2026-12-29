@@ -10,7 +10,7 @@ import type {
   WorkSceneInput,
 } from './canvasTypes.js';
 import { CellBuffer, cleanText, drawBox, fitText, glyphFor, textWidth, type BoxStyle, type Tone } from './canvas.js';
-import type { Board, Run, Snapshot, Step, View } from './model.js';
+import { drift, type Board, type Run, type Snapshot, type Step, type View } from './model.js';
 import type { ChangeCounts } from './git.js';
 
 /**
@@ -94,6 +94,10 @@ const subtitle = (n: Step) => n.spec?.responsibility || n.detail?.summary || n.t
 function nodeBadges(s: Snapshot, board: Board, n: Step, changes?: ChangeCounts): Badge[] {
   const key = `${board.board_id}:${n.id}`;
   const out: Badge[] = [];
+  // Drift comes first: it is the one badge that says this card no longer matches the code.
+  const d = drift(s, board, n);
+  if (d === 'missing') out.push({ text: '!缺失', tone: 'error' });
+  else if (d === 'stale') out.push({ text: '△变动', tone: 'branch' });
   // Uncommitted files of this module: ✎ in the working tree, ● staged for the next commit.
   const git = changes?.get(key);
   if (git?.unstaged) out.push({ text: `✎${git.unstaged}`, tone: 'branch' });
@@ -715,7 +719,7 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
       w: card.width,
       h: card.height,
       style: isSel ? 'bold' : planned ? 'dashed' : 'round',
-      border: isSel ? 'selected' : planned ? 'planned' : 'border',
+      border: isSel ? 'selected' : planned ? 'planned' : drift(s, board, n) === 'missing' ? 'error' : 'border',
       text: label(n),
       textTone: isSel ? 'title' : undefined,
       badges: nodeBadges(s, board, n, input.changes),
@@ -949,7 +953,7 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
       w,
       h,
       style: isSel ? 'bold' : planned ? 'dashed' : 'round',
-      border: isSel ? 'selected' : planned ? 'planned' : 'border',
+      border: isSel ? 'selected' : planned ? 'planned' : drift(s, board, t.node) === 'missing' ? 'error' : 'border',
       marker: journeyMarker(t.node),
       text: label(t.node),
       textTone: isSel ? 'title' : undefined,

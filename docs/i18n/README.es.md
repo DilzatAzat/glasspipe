@@ -18,6 +18,7 @@
 [![License](https://img.shields.io/badge/License-MIT-475569?style=flat-square)](https://github.com/DilzatAzat/glasspipe)
 
 <p align="center">
+  <a href="#inicio-rápido">Inicio rápido</a> ·
   <a href="#capturas">Capturas</a> ·
   <a href="#dónde-funciona">Dónde funciona</a> ·
   <a href="#instalación">Instalación</a> ·
@@ -34,6 +35,31 @@
 Glasspipe mantiene un mapa interactivo de tu repositorio vinculado a líneas reales de código fuente. Muestra cómo recorre el usuario la aplicación (incluyendo cada rama y mensaje de error), cómo se conectan los módulos y servicios, y qué parte del proyecto está modificando tu agente de IA en este momento.
 
 Glasspipe se integra directamente en las herramientas que ya usas: como **extensión de VS Code / Cursor**, **plugin MCP y MCP Apps** para Claude / Codex / Antigravity y **cliente de terminal** (`glasspipe tui`). No necesita una ventana de navegador aparte ni API keys adicionales de LLM, lee el repositorio en modo solo lectura y guarda su estado en `~/.glasspipe/` sin añadir archivos a tu proyecto.
+
+---
+
+<h2 id="inicio-rápido">Inicio rápido: 3 pasos, con sincronización en vivo</h2>
+
+```bash
+# 1. Instala la CLI (Node.js 20.19+ y Git)
+git clone https://github.com/DilzatAzat/glasspipe.git && cd glasspipe
+npm run install:all && npm run build:release
+TGZ=$(npm pack ./cli --pack-destination /tmp | tail -n 1) && npm install -g "/tmp/$TGZ" && rm -f "/tmp/$TGZ"
+
+# 2. Añade MCP + Skill + hooks de sincronización a tus clientes de IA y reinícialos
+glasspipe setup
+
+# 3. En tu proyecto: comprueba la conexión y abre el mapa
+cd /path/to/your/project
+glasspipe doctor
+glasspipe tui
+```
+
+Tras estos tres pasos, el mapa y el código se mantienen sincronizados en ambos sentidos:
+- **Cambia el código → se actualiza el mapa.** Si un turno de la IA deja tarjetas desfasadas, el hook `Stop` hace que la misma IA ejecute `check_drift` y corrija esas tarjetas antes de devolverte el control.
+- **Marcas el mapa → la IA lo resuelve.** Un cambio que dejas en una tarjeta (`REQ-01`) se añade a tu siguiente mensaje y la IA lo reclama y lo atiende.
+
+Las tarjetas desfasadas se señalan en todas las superficies (`源码缺失` / `源码已变`). `glasspipe setup --no-hooks` omite los hooks, `--undo` revierte el setup y `glasspipe drift` lista lo que está desfasado. Guía completa: **[Live Sync](../guides/live-sync.md)** ([中文](../guides/zh/live-sync.md)).
 
 ---
 
@@ -109,6 +135,7 @@ Muestra la arquitectura, los árboles de flujo y las ejecuciones de agentes dent
 | **Navegador** *(opcional)* | Revisión a pantalla completa o comparar repositorios | Un proyecto por pestaña (`/?project=<id>`), búsqueda `⌘K`, reproducción de ejecuciones | `glasspipe` |
 
 ### Guías paso a paso (English / 简体中文)
+- **[Live Sync: configuración en 3 pasos](../guides/live-sync.md)** ([中文](../guides/zh/live-sync.md))
 - **[TUI 2D en terminal y tmux de 4 paneles](../guides/terminal-tui.md)** ([中文](../guides/zh/terminal-tui.md))
 - **[Barra lateral de VS Code y Cursor (.vsix)](../guides/ide-sidebar.md)** ([中文](../guides/zh/ide-sidebar.md))
 - **[Vista en línea MCP Apps (`ui://`)](../guides/mcp-apps.md)** ([中文](../guides/zh/mcp-apps.md))
@@ -143,6 +170,8 @@ cd /path/to/your/project
 glasspipe tui           # TUI 2D interactiva en la terminal actual
 glasspipe tui --once    # Imprime un único fotograma y sale (útil para scripts)
 glasspipe               # Opcional: abrir en navegador
+glasspipe doctor        # Comprobar servicio, clientes y el mapa de este proyecto
+glasspipe drift         # Listar tarjetas que ya no coinciden con el código
 glasspipe status        # Comprobar si está activo
 glasspipe stop          # Detener el motor compartido de forma limpia
 ```
@@ -153,23 +182,25 @@ Si trabajas en tmux con agentes CLI, un diseño de 4 paneles funciona muy bien: 
 
 <h2 id="conectar-un-cliente-de-ia">Conectar un cliente de IA</h2>
 
-### Opción 1: `glasspipe setup`
-Detecta los clientes instalados y edita únicamente archivos de configuración **a nivel de usuario**. Conserva comentarios y formato en JSONC/TOML, omite entradas idénticas, no sobrescribe conflictos y genera un recibo para `--undo`.
+### Opción 1: `glasspipe setup` (recomendada)
+`glasspipe setup` detecta los clientes instalados y añade el servidor MCP, la Skill y los hooks de sincronización editando solo archivos de configuración **de usuario**. Conserva el formato JSONC/TOML y los hooks existentes, omite entradas idénticas, no sobrescribe configuraciones en conflicto e imprime la ruta de un recibo para `--undo`. Después reinicia los clientes y ejecuta `glasspipe doctor`.
 
 ```bash
 glasspipe setup --dry-run                       # Previsualizar cambios sin escribir
-glasspipe setup                                 # Escribir configuración MCP y Skill de usuario
+glasspipe setup                                 # MCP + Skill + hooks de sincronización
+glasspipe setup --no-hooks                      # Solo MCP y Skill
 glasspipe setup --client codex,claude,cursor,agy
 glasspipe setup --undo /path/to/receipt.json    # Revertir entradas no modificadas
+glasspipe doctor                                # Comprobar servicio, clientes y el mapa de este proyecto
 ```
 
-| Cliente | Configuración MCP | Directorio de Skill |
-|---|---|---|
-| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` |
-| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` |
-| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` |
-| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` |
-| **Claude Desktop / otros** | Comando stdio `glasspipe`, args `["mcp"]` | Compatible con `show_glasspipe` y `ui://glasspipe/viewer` |
+| Cliente | Configuración MCP | Directorio de Skill | Hooks de sincronización |
+|---|---|---|---|
+| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` | `${CODEX_HOME:-~/.codex}/hooks.json` |
+| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` | `~/.claude/settings.json` |
+| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` | — |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` | `~/.gemini/config/hooks.json` |
+| **Claude Desktop / otros** | Comando stdio `glasspipe`, args `["mcp"]` | Compatible con `show_glasspipe` y `ui://glasspipe/viewer` | — |
 
 ### Opción 2: Marketplaces de plugins
 *(Usa `glasspipe setup` o un paquete de plugin por cliente, no ambos, para evitar registros duplicados.)*
@@ -250,6 +281,7 @@ curl -fsS -X POST "$BASE/api/runs/$RUN/finish?project_id=$PROJECT" -H 'Content-T
 | Tool | `get_cold_start_context` | Devolver paquetes, puntos de entrada, errores y archivos frecuentes sin cubrir |
 | Tool | `sync_pipeline` / `upsert_nodes` | Reemplazar o actualizar incrementalmente tableros, nodos, aristas y trazas |
 | Tool | `check_drift` / `get_pipeline_context` | Verificar las tarjetas frente al código actual o leer el contexto completo |
+| Tool | `delete_board` | Eliminar un tablero que ya no se necesita y limpiar los enlaces hacia él |
 | Tool | `list_requests` / `claim_request` / `complete_request` | Listar, reclamar de forma atómica e informar sobre solicitudes en cola |
 | Tool | `start_run` / `record_span` / `finish_run` / `list_runs` | Registrar o consultar ejecuciones estructuradas |
 | Tool (solo app) | `glasspipe_app_read` / `glasspipe_app_mutate` | Herramientas de lectura/escritura con lista blanca (`visibility: ["app"]`) para el visor |
@@ -284,8 +316,8 @@ npm run install:all
 ./start.sh /path/to/your/project   # Modo desarrollo local
 npm run build:release              # Compilar server, web, cli y visor MCP App único
 npm run test:mcp-app               # MCP Apps servidor/stdio (7) + cliente (31)
-npm run test:tui-canvas            # Motor de lienzo y diseño 2D TUI (11)
-npm run test:tui                   # Pruebas de TUI, PTY, ratón SGR y servidor en vivo (30)
+npm run test:tui-canvas            # Motor de lienzo y diseño 2D TUI (12)
+npm run test:tui                   # Pruebas de TUI, PTY, ratón SGR y servidor en vivo (31)
 npm run test:vscode                # Puente de extensión VS Code / Cursor y VSIX (83)
 npm run test:plugins               # Validación de plugins de Codex, Claude Code y Antigravity
 npm run test:v13                   # Aislamiento del demonio, CLI y setup (284)
@@ -306,4 +338,5 @@ glasspipe/
 - [Visión del producto](../../docs/PRODUCT_VISION.md)
 - [Contrato de interfaz](../../docs/CONTRACT.md)
 - [Skill para agentes](../../skills/glasspipe/SKILL.md)
+- [Guía de Live Sync](../guides/live-sync.md)
 - Licencia: MIT

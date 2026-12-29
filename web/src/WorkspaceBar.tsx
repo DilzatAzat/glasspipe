@@ -1,9 +1,12 @@
-import { Activity, ArrowLeft, Boxes, Route } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Activity, ArrowLeft, Boxes, Check, Copy, Route, Send, TriangleAlert } from 'lucide-react'
 import { BOARD_DIMENSIONS, type BoardDimension } from './pipeline'
 import type { Hierarchy, Navigate } from './hierarchy'
 import type { WorkContext, Highlight } from './workContext'
 import { moduleKey, RUN_STATUS_LABELS } from './runs'
 import { StatusDot, Button } from './ui'
+import { driftSummary, SYNC_PROMPT } from './model'
+import { useHost } from './host'
 
 export const dimensions = {
   journey: {
@@ -35,6 +38,7 @@ interface Props {
 export function WorkspaceBar(props: Props) {
   const { context, view, switchTo } = props
   return (
+    <>
     <div className="map-nav">
       <div role="group" aria-label="视图维度" className="dimensions">
         {[...BOARD_DIMENSIONS, 'runs' as const].map((id) => {
@@ -51,6 +55,56 @@ export function WorkspaceBar(props: Props) {
         })}
       </div>
       {view !== 'runs' && <Context {...props} />}
+    </div>
+    <DriftBar graph={props.graph} go={props.go} />
+    </>
+  )
+}
+
+/** Live drift summary (docs/CONTRACT.md §11.5). Hidden on the demo and when the map matches the code. */
+function DriftBar({ graph, go }: Pick<Props, 'graph' | 'go'>) {
+  const host = useHost()
+  const [done, setDone] = useState('')
+  const { missing, stale, first } = driftSummary(graph.snapshot)
+  useEffect(() => {
+    if (!done) return
+    const timer = window.setTimeout(() => setDone(''), 2400)
+    return () => clearTimeout(timer)
+  }, [done])
+  if (!missing && !stale) return null
+  const parts = [missing && `${missing} 处源码缺失`, stale && `${stale} 处源码已变`].filter(Boolean).join(' · ')
+  const send = host.capabilities.canSendMessage && host.sendMessage
+  async function sync() {
+    try {
+      if (send) await host.sendMessage!(SYNC_PROMPT)
+      else await navigator.clipboard.writeText(SYNC_PROMPT)
+      setDone(send ? '已发送' : '已复制')
+    } catch {
+      setDone(send ? '发送失败' : '复制失败')
+    }
+  }
+  return (
+    <div className="drift-bar" role="status" data-missing={missing > 0}>
+      <button
+        className="drift-jump"
+        title={first ? '跳到第一处，查看具体原因' : undefined}
+        disabled={!first}
+        onClick={() => first && go(first.board_id, first.node_id)}
+      >
+        <TriangleAlert size={15} aria-hidden="true" />
+        <span>{parts}</span>
+      </button>
+      <Button
+        intent="quiet"
+        className="drift-sync"
+        title={SYNC_PROMPT}
+        aria-label={`${send ? '发给 AI' : '复制同步指令'}：${SYNC_PROMPT}`}
+        aria-live="polite"
+        onClick={sync}
+      >
+        {done === '已复制' || done === '已发送' ? <Check size={15} /> : send ? <Send size={15} /> : <Copy size={15} />}
+        <span>{done || (send ? '让 AI 同步' : '复制同步指令')}</span>
+      </Button>
     </div>
   )
 }

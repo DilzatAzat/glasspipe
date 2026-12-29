@@ -1,10 +1,10 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
 import type { RunStatus, SpanStatus } from './pipeline'
 
-type Tone = RunStatus | SpanStatus | 'review' | 'neutral'
-export function Badge({ tone = 'neutral', children }: { tone?: Tone; children: ReactNode }) {
+type Tone = RunStatus | SpanStatus | 'review' | 'neutral' | 'stale'
+export function Badge({ tone = 'neutral', title, children }: { tone?: Tone; title?: string; children: ReactNode }) {
   return (
-    <span className="badge" data-tone={tone}>
+    <span className="badge" data-tone={tone} title={title}>
       {children}
     </span>
   )

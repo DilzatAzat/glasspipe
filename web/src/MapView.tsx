@@ -20,8 +20,10 @@ import type { PipelineBoard as Board, PipelineNode as Step } from './pipeline'
 import type { Hierarchy } from './hierarchy'
 import { Badge } from './ui'
 import {
+  DRIFT_LABELS,
   dashed,
   directCount,
+  drift,
   effectLabel,
   journeySubtitle,
   label,
@@ -159,6 +161,9 @@ export function MapView({
     const Icon = icon(n, guard),
       status = graph.signals.get(`${board.board_id}:${n.id}`)
     const plan = planned(graph.snapshot, board, n)
+    const stale = drift(graph.snapshot, board, n)
+    const driftText = stale && DRIFT_LABELS[stale.state]
+    const driftTitle = stale && [driftText, stale.reason].filter(Boolean).join('：')
     const errors = n.error_cases || []
     const badge = errors.length > 1 ? `${errors.length} 条` : errors[0]?.code
     const codeBadge = badge && !title(n).includes(badge) && <Badge tone="error">{badge}</Badge>
@@ -184,7 +189,7 @@ export function MapView({
           ? '折叠分支'
           : '展开分支'
         : '查看详情'
-    const accessible = [text, actionLabel, runState && formatOverlayBadge(runState), status]
+    const accessible = [text, actionLabel, driftTitle, runState && formatOverlayBadge(runState), status]
       .filter(Boolean)
       .join(' · ')
     return (
@@ -192,7 +197,8 @@ export function MapView({
         <button
           className={`card ${kind} ${plan ? 'planned' : ''}`}
           data-effect={n.state_effect}
-          title={[n.title, description].filter(Boolean).join(' · ')}
+          data-drift={stale?.state}
+          title={[n.title, description, driftTitle].filter(Boolean).join(' · ')}
           onClick={action}
           aria-label={accessible}
           aria-expanded={!child && expandable ? expanded : undefined}
@@ -206,6 +212,11 @@ export function MapView({
               {effect && !text.includes(effect) && <Badge>{effect}</Badge>}
               {codeBadge}
               {plan && <Badge>规划中</Badge>}
+              {stale && (
+                <Badge tone={stale.state === 'missing' ? 'error' : 'stale'} title={driftTitle}>
+                  {driftText}
+                </Badge>
+              )}
             </span>
             {runState || status ? (
               <span className="marks">

@@ -25,6 +25,12 @@ glasspipe tui --once --width 140 --height 18
 
 When `--view` is omitted, `glasspipe tui` opens **Work** if the project has recent runs, otherwise **User Flows** (or **Architecture** if only an architecture board exists).
 
+### Live drift
+
+On a real project, cards that no longer match the code are marked: `!缺失` (red border) when the linked source is gone, `△变动` when it changed. The context bar shows the totals whenever there is any drift, for example `⚠ 2 源码缺失 · 3 源码已变`, and the detail panel (`d`) shows the exact reason plus how to sync. Planned cards and cards without linked code are never marked. The read-only demo shows none of this.
+
+Syncing happens automatically: with the hooks from `glasspipe setup`, the AI updates drifted cards before its turn ends. You can also ask it directly: *「用 Glasspipe check_drift 并把看板同步到最新源码」*. `glasspipe drift` lists the same cards from the shell. Details: **[Live Sync](live-sync.md)**.
+
 ---
 
 ## 2. Recommended tmux 4-Pane Setup
@@ -95,3 +101,4 @@ Useful tmux tips:
 - **`Not a TTY` error**: Run `glasspipe tui --once` in piped or non-interactive environments.
 - **Port already in use (exit code `4`)**: Another process owns port `3100`. Start or attach on a free port with `glasspipe tui --port 3101`.
 - **Board looks empty**: The repo has not been mapped yet. Ask your connected AI client to run `map_project` (see [Daily Workflows](workflows.md)).
+- **Cards stay marked `!缺失` / `△变动`**: Run `glasspipe doctor`. If the client's hooks are `missing`, run `glasspipe setup` and restart it; otherwise ask the AI to sync the map.

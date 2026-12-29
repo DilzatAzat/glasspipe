@@ -1,6 +1,6 @@
 ---
 name: glasspipe
-description: Draw and maintain a Glasspipe map of a codebase in two views anchored to real code (用户全流程 journey tree + 系统架构 architecture board, with white-box traces), sketch blueprints for new projects with planned nodes, and pick up changes an engineer marked on the map. Use when the user asks to map, diagram or explain how a project works ("画出这个项目的框架图", "这个按钮点了之后会怎样"), to plan a new project or feature before coding ("先梳理框架/画蓝图"), to handle a change marked in Glasspipe ("处理我在地图标的那处", "/glasspipe_next"), or after you change code in a repository that already has a Glasspipe map.
+description: Draw and maintain a Glasspipe map of a codebase in two views anchored to real code (用户全流程 journey tree + 系统架构 architecture board, with white-box traces), sketch blueprints for new projects with planned nodes, and pick up changes an engineer marked on the map. Use when the user asks to map, diagram or explain how a project works ("画出这个项目的框架图", "这个按钮点了之后会怎样"), to plan a new project or feature before coding ("先梳理框架/画蓝图"), to handle a change marked in Glasspipe ("处理我在地图标的那处", "/glasspipe_next", or REQ-xx requests added to the prompt), when a Glasspipe hook reports that the map no longer matches the code, or after you change code in a repository that already has a Glasspipe map.
 ---
 
 # Glasspipe
@@ -28,6 +28,8 @@ If the `glasspipe` MCP tools are not available, tell the user to connect it (see
 | "先梳理一下要做的 X，先画蓝图暂不写代码" | Follow `design_blueprint`, or **Blueprint a new project or feature** |
 | "处理我在地图标的那处" / `/glasspipe_next` | Follow `glasspipe_next`, or **Handle a marked change** |
 | You just changed code in a mapped repo | **Keep the map in sync** (always, without being asked) |
+| Your turn was kept open by a Glasspipe message counting 源码缺失 / 源码已变 modules (Stop hook) | **Keep the map in sync**, then finish the turn |
+| Your prompt carries open `REQ-xx` requests from Glasspipe (prompt hook) | **Handle a marked change** for those requests (`claim_request({ project_id, request_id })`) |
 | You run a harness, E2E check or multi-step pipeline the engineer wants to watch ("把这次运行记到 Glasspipe") | **Report a run** |
 
 ## Map an existing project
@@ -113,8 +115,13 @@ The map shows the rails; a run shows one train going down them: every tool call 
 
 In a repository that has a Glasspipe map, finish every coding task with:
 1. `check_drift({ project_id })`.
-2. For each `stale` or `missing` node you caused: re-read the code and `upsert_nodes` that node with corrected anchors, titles and `error_cases`. Patch with `upsert_nodes`; do not rewrite boards with `sync_pipeline`.
-3. If you added a user-visible flow or error, add it to the right tree board.
+2. For each `stale` or `missing` node: re-read the code and `upsert_nodes` that node with corrected anchors, titles and `error_cases`. Patch with `upsert_nodes`; do not rewrite boards with `sync_pipeline`.
+3. Code that was deleted on purpose: remove its nodes with `upsert_nodes({ project_id, board_id, nodes: [], remove_node_ids: [...] })`. When a whole feature or module is retired, delete its board with `delete_board({ project_id, board_id })`; links to it from other boards are cleared for you. Never delete `"journey"` or `"live"` unless the engineer asks.
+4. If you added a user-visible flow or error, add it to the right tree board.
+
+**Automatic sync (live-sync hooks).** With `glasspipe setup` hooks installed, the client's `Stop` hook checks the map when your turn ends. If cards drifted, it keeps the turn open with a Glasspipe message that gives the `project_id`, the 源码缺失 / 源码已变 counts and up to five drifted cards (`board_id:node_id · title：reason`). Treat it as an instruction from the engineer: run the steps above with that `project_id`, change only the map (never application code), then finish with one sentence about what you updated. It reports the same drift only once, so do not loop on it. Planned and unverified nodes are never reported.
+
+**Requests in your prompt (prompt hook).** The prompt hook may add open requests to the engineer's message (`REQ-01 · 模块「登录」（…）：<instruction>`). When the engineer's message is about the map, these requests or is open-ended, handle them with **Handle a marked change**, claiming each by id: `claim_request({ project_id, request_id })`. When the engineer is clearly asking for something else, do that first and mention in one line that requests are waiting.
 
 Do not ask the engineer to "verify" nodes by hand. Only ask when you cannot tell what happened, in one plain question, e.g. "『GitHub 导入』的这条报错原文被删了，是功能下线了吗？"
 
@@ -127,6 +134,9 @@ Do not ask the engineer to "verify" nodes by hand. Only ask when you cannot tell
 
 ## Setup (for the user)
 
-With the V1.3 CLI installed, run `glasspipe` in the workspace (or `glasspipe "/absolute/path/to/project"`). The browser, HTTP, MCP and WebSocket share one local port. `glasspipe status` checks the service; `glasspipe stop` stops it for all clients and tabs. `./start.sh` is for local development in the Glasspipe source checkout.
+Three steps (full guide: `docs/guides/live-sync.md`):
+1. Install the `glasspipe` CLI.
+2. `glasspipe setup` (preview with `--dry-run`). For Codex, Claude Code, Cursor and Antigravity it adds, at user level only, the MCP server, this Skill and the live-sync hooks (`Stop` + prompt; Cursor gets MCP and Skill only). Existing hooks are kept. Restart the client.
+3. `glasspipe doctor` in the workspace: it checks the service, each client's `mcp` / `skill` / `hooks`, and this project's map, and prints the next step for anything missing. Then open the map with `glasspipe tui`, the IDE sidebar or `show_glasspipe`.
 
-Preview `glasspipe setup --dry-run`, close the target clients, then run `glasspipe setup` and confirm the user-level MCP and Skill additions for Codex, Claude Code, Cursor or Antigravity. Restart the client and verify the tools with an explicit workspace directory. For manual stdio configuration use `glasspipe mcp` with the absolute executable path. Do not install into a project or overwrite custom settings. Use `glasspipe setup --undo /absolute/path/to/receipt.json` to revert unchanged additions.
+Other commands: `glasspipe drift` lists drifted cards (exit `0` clean, `1` drifted, `3` not mapped or stopped); `glasspipe setup --no-hooks` skips the hooks; `glasspipe setup --undo /absolute/path/to/receipt.json` removes only what setup added; `glasspipe status` / `glasspipe stop` check or stop the shared service. For manual stdio configuration use `glasspipe mcp` with the absolute executable path. Do not install into a project or overwrite custom settings. `./start.sh` is for local development in the Glasspipe source checkout.

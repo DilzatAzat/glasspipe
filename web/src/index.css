@@ -203,9 +203,35 @@ html[data-theme='dark'] [data-tone='review'] {
 html[data-theme='dark'] [data-tone='ok'] {
   --tint: #12352a;
 }
-html[data-theme='dark'] [data-tone='retry'] {
+html[data-theme='dark'] [data-tone='retry'],
+html[data-theme='dark'] [data-tone='stale'] {
   --tone: #f0c36a;
   --tint: #33280f;
+}
+/* Live drift (docs/CONTRACT.md §11.5) */
+html[data-theme='dark'] .slot:has(.card[data-drift='missing']) {
+  border-color: #7a3440;
+  box-shadow: inset 3px 0 0 var(--red);
+}
+html[data-theme='dark'] .slot:has(.card[data-drift='stale']) {
+  border-color: #6b5420;
+  box-shadow: inset 3px 0 0 #f0c36a;
+}
+html[data-theme='dark'] .drift-bar {
+  --drift-tint: #33280f;
+  --drift-ink: #f0c36a;
+}
+html[data-theme='dark'] .drift-bar[data-missing='true'] {
+  --drift-tint: #3a1a20;
+  --drift-ink: var(--red);
+}
+html[data-theme='dark'] .drift-reason {
+  background: #33280f;
+  color: #f0c36a;
+}
+html[data-theme='dark'] .drift-reason[data-drift='missing'] {
+  background: #3a1a20;
+  color: var(--red);
 }
 html[data-theme='dark'] .search-dialog,
 html[data-theme='dark'] .dimensions button[aria-pressed='true'] {

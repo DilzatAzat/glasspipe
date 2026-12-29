@@ -4,6 +4,8 @@
 
 Every Glasspipe surface—Terminal 2D TUI, VS Code / Cursor sidebar, MCP Apps chat, and browser—shares the same live state. Here are the four workflows teams use day to day.
 
+With the live-sync hooks installed by `glasspipe setup`, two of these workflows run by themselves: code changes trigger a map update before the AI's turn ends, and a request you queue on a card arrives in the AI's next prompt. See **[Live Sync](live-sync.md)**.
+
 ---
 
 ## Workflow 1: Understand an Unfamiliar Codebase in 3 Minutes
@@ -66,6 +68,8 @@ In Claude Code, Codex, Cursor, or Antigravity, say:
 *(Or run `/glasspipe:glasspipe_next`.)*
 
 The agent calls `claim_request` atomically (so two agents never grab the same item), edits only the targeted scope, syncs affected map cards, and calls `complete_request`.
+
+With the live-sync hooks, you can skip that message: the prompt hook adds up to five open requests (`REQ-01 · 模块「…」：…`) to your next prompt and the agent claims them. Mention `REQ-01` to add them again in the same session.
 
 ### Step 3 — Inspect `git diff` and approve or reopen
 The card lights up as waiting for review. Open its unified `git diff` (`g` in TUI, or click diff in IDE/MCP App/Web):

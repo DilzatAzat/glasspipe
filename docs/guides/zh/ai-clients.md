@@ -12,7 +12,8 @@ Glasspipe 支持 **Codex CLI**、**Claude Code**、**Cursor**、**Antigravity**�
 
 ```bash
 glasspipe setup --dry-run                       # 先看探测到的客户端和准备修改的文件
-glasspipe setup                                 # 确认后写入用户级 MCP 与 Skill
+glasspipe setup                                 # MCP + Skill + 实时同步钩子
+glasspipe setup --no-hooks                      # 只装 MCP 与 Skill
 glasspipe setup --client codex,claude,cursor,agy
 ```
 
@@ -26,14 +27,16 @@ glasspipe setup --client codex,claude,cursor,agy
   glasspipe setup --undo /absolute/path/to/receipt.json
   ```
 
+`setup` 默认同时安装实时同步钩子，之后看板和代码自动保持一致，不用额外操作：`Stop` 钩子在一轮回复结束前让 AI 更新对不上的卡片，提示词钩子把看板上待处理的要求（`REQ-xx`）附加到你的下一条消息。完整说明见 **[实时同步教程](live-sync.md)**。`--undo` 也会移除 Glasspipe 的钩子条目，同一文件里的其他钩子保持不变。
+
 ### `glasspipe setup` 对应的用户级配置路径
 
-| 客户端 | 用户级 MCP 配置 | Skill 文件路径 |
-|---|---|---|
-| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/SKILL.md` |
-| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/SKILL.md` |
-| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/SKILL.md` |
-| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/SKILL.md` |
+| 客户端 | 用户级 MCP 配置 | Skill 文件路径 | 实时同步钩子 |
+|---|---|---|---|
+| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/SKILL.md` | `${CODEX_HOME:-~/.codex}/hooks.json` |
+| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/SKILL.md` | `~/.claude/settings.json` |
+| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/SKILL.md` | — |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/SKILL.md` | `~/.gemini/config/hooks.json` |
 
 ---
 
@@ -87,4 +90,5 @@ agy plugin validate --strict ./plugins/antigravity/glasspipe
 
 1. 重启对应 AI 客户端。
 2. 检查工具列表里是否出现 `resolve_project`、`get_cold_start_context` 和 `show_glasspipe`。
-3. 对 AI 说一句：「用 Glasspipe 解析当前工作区目录」。正常情况下会返回当前项目的 `project_id` 和回环链接 `http://127.0.0.1:<port>/?project=<id>`。
+3. 对 AI 说一句：「用 Glasspipe 解析当前工作区目录」。正常情况下会返回当前项目的 `project_id` 和项目地址。
+4. 在项目目录运行 `glasspipe doctor`。每个客户端应显示 `mcp ok · skill ok · hooks ok`（Cursor 没有钩子，显示 `hooks n/a`）。`glasspipe drift` 列出和源码对不上的卡片。

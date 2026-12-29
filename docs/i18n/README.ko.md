@@ -18,6 +18,7 @@
 [![License](https://img.shields.io/badge/License-MIT-475569?style=flat-square)](https://github.com/DilzatAzat/glasspipe)
 
 <p align="center">
+  <a href="#빠른-시작">빠른 시작</a> ·
   <a href="#스크린샷">스크린샷</a> ·
   <a href="#실행-환경">실행 환경</a> ·
   <a href="#설치">설치</a> ·
@@ -34,6 +35,31 @@
 Glasspipe는 실제 소스 코드 줄에 연결된 저장소 인터랙티브 맵을 유지합니다. 사용자의 진입점부터 각 오류 분기까지의 흐름, 모듈 간 연결 구조, 그리고 AI 코딩 에이전트가 지금 수정 중인 영역을 바로 확인할 수 있습니다.
 
 Glasspipe는 이미 쓰고 있는 개발 도구에 바로 꽂아 쓰는 **확장 프로그램 · MCP 플러그인 · 터미널 클라이언트**입니다. VS Code / Cursor 사이드바 확장, Claude / Codex / Antigravity용 MCP 및 MCP Apps 플러그인, 그리고 터미널 `glasspipe tui`로 동작합니다. 별도의 브라우저 창이나 추가 LLM API 키가 필요 없으며, 대상 저장소는 읽기 전용으로만 접근하고 자체 데이터는 `~/.glasspipe/`에 보관해 프로젝트에 어떤 파일도 만들지 않습니다.
+
+---
+
+<h2 id="빠른-시작">빠른 시작: 3단계, 실시간 동기화 포함</h2>
+
+```bash
+# 1. CLI 설치 (Node.js 20.19+ 및 Git 필요)
+git clone https://github.com/DilzatAzat/glasspipe.git && cd glasspipe
+npm run install:all && npm run build:release
+TGZ=$(npm pack ./cli --pack-destination /tmp | tail -n 1) && npm install -g "/tmp/$TGZ" && rm -f "/tmp/$TGZ"
+
+# 2. AI 클라이언트에 MCP + Skill + 동기화 훅을 추가하고 클라이언트 재시작
+glasspipe setup
+
+# 3. 프로젝트에서 연결을 확인한 뒤 맵 열기
+cd /path/to/your/project
+glasspipe doctor
+glasspipe tui
+```
+
+세 단계를 마치면 맵과 코드가 양방향으로 자동 동기화됩니다.
+- **코드가 바뀌면 → 맵이 갱신됩니다.** AI 한 턴이 끝났을 때 코드와 맞지 않는 카드가 있으면, `Stop` 훅이 같은 AI에게 `check_drift`를 실행해 해당 카드를 고친 뒤 턴을 마치게 합니다.
+- **맵에서 요청하면 → AI가 처리합니다.** 카드에 남긴 수정 요청(`REQ-01`)은 다음 메시지에 첨부되고, AI가 바로 가져가 처리합니다.
+
+코드와 맞지 않는 카드는 모든 화면에 표시됩니다(`源码缺失` / `源码已变`). `glasspipe setup --no-hooks`는 훅을 건너뛰고, `--undo`는 setup을 되돌리며, `glasspipe drift`는 오래된 카드를 나열합니다. 자세한 내용: **[Live Sync 가이드](../guides/live-sync.md)** ([中文](../guides/zh/live-sync.md)).
 
 ---
 
@@ -109,6 +135,7 @@ Ghostty나 tmux 창 안에서 2D 아키텍처 맵, 사용자 흐름, 실행 현�
 | **브라우저** *(선택)* | 전체 화면 검토 또는 여러 저장소 나란히 비교 | 탭별 `/?project=<id>` 격리, `⌘K` 검색, 실행 리플레이 | `glasspipe` |
 
 ### 상세 가이드 (English / 简体中文)
+- **[Live Sync: 3단계 설정](../guides/live-sync.md)** ([中文](../guides/zh/live-sync.md))
 - **[터미널 2D TUI & tmux 4분할 가이드](../guides/terminal-tui.md)** ([中文](../guides/zh/terminal-tui.md))
 - **[VS Code / Cursor 사이드바 가이드 (.vsix)](../guides/ide-sidebar.md)** ([中文](../guides/zh/ide-sidebar.md))
 - **[MCP Apps 인라인 채팅 가이드 (`ui://`)](../guides/mcp-apps.md)** ([中文](../guides/zh/mcp-apps.md))
@@ -143,6 +170,8 @@ cd /path/to/your/project
 glasspipe tui           # 현재 터미널에서 실시간 2D TUI 실행
 glasspipe tui --once    # 한 프레임만 출력하고 종료 (스크립트/비-TTY용)
 glasspipe               # 선택: 브라우저에서 열기
+glasspipe doctor        # 서비스, 각 클라이언트, 이 프로젝트의 맵 점검
+glasspipe drift         # 코드와 맞지 않는 카드 나열
 glasspipe status        # 실행 상태 확인
 glasspipe stop          # 공용 엔진 종료
 ```
@@ -153,23 +182,25 @@ tmux에서 여러 CLI 에이전트를 함께 쓸 때는 4분할 구성이 편합
 
 <h2 id="ai-클라이언트-연결">AI 클라이언트 연결</h2>
 
-### 방법 1: `glasspipe setup`
-설치된 클라이언트를 감지해 **사용자 수준 설정 파일만** 업데이트합니다. JSONC / TOML 주석과 서식을 유지하고, 동일한 항목은 건너뛰며, 충돌이 있으면 덮어쓰지 않고 멈춥니다. 완료 후 `--undo`로 되돌릴 수 있는 영수증 경로를 출력합니다.
+### 방법 1: `glasspipe setup` (권장)
+`glasspipe setup`은 설치된 클라이언트를 감지해 MCP 서버, Skill, 동기화 훅을 **사용자 수준 설정 파일**에만 추가합니다. JSONC / TOML 서식과 기존 훅을 유지하고, 같은 내용은 다시 쓰지 않으며, 충돌하는 설정은 덮어쓰지 않고 멈추고, `--undo`용 영수증 경로를 출력합니다. 설치 후 클라이언트를 재시작하고 `glasspipe doctor`를 실행하세요.
 
 ```bash
 glasspipe setup --dry-run                       # 파일 수정 없이 변경 계획만 확인
-glasspipe setup                                 # 확인 후 사용자 수준 MCP 및 Skill 등록
+glasspipe setup                                 # MCP + Skill + 동기화 훅
+glasspipe setup --no-hooks                      # MCP와 Skill만
 glasspipe setup --client codex,claude,cursor,agy
 glasspipe setup --undo /path/to/receipt.json    # 수정되지 않은 항목 안전 롤백
+glasspipe doctor                                # 서비스, 각 클라이언트, 이 프로젝트의 맵 점검
 ```
 
-| 클라이언트 | MCP 설정 파일 | Skill 디렉터리 |
-|---|---|---|
-| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` |
-| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` |
-| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` |
-| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` |
-| **Claude Desktop 등** | stdio 명령 `glasspipe`, 인자 `["mcp"]` | `show_glasspipe` 및 `ui://glasspipe/viewer` 지원 |
+| 클라이언트 | MCP 설정 파일 | Skill 디렉터리 | 동기화 훅 |
+|---|---|---|---|
+| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` | `${CODEX_HOME:-~/.codex}/hooks.json` |
+| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` | `~/.claude/settings.json` |
+| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` | — |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` | `~/.gemini/config/hooks.json` |
+| **Claude Desktop 등** | stdio 명령 `glasspipe`, 인자 `["mcp"]` | `show_glasspipe` 및 `ui://glasspipe/viewer` 지원 | — |
 
 ### 방법 2: 플러그인 마켓플레이스
 *(중복 등록을 피하려면 같은 클라이언트에서 `glasspipe setup`과 플러그인 중 하나만 선택하세요.)*
@@ -250,6 +281,7 @@ curl -fsS -X POST "$BASE/api/runs/$RUN/finish?project_id=$PROJECT" -H 'Content-T
 | Tool | `get_cold_start_context` | 패키지 구조, 진입점, 오류 문자열, 미커버 핫 파일 반환 |
 | Tool | `sync_pipeline` / `upsert_nodes` | 보드·노드·엣지·내부 추적 단계 전체/부분 갱신 |
 | Tool | `check_drift` / `get_pipeline_context` | 현재 소스와 카드의 일치 여부 검사 또는 상세 컨텍스트 조회 |
+| Tool | `delete_board` | 더 이상 필요 없는 보드를 삭제하고 연결된 링크 정리 |
 | Tool | `list_requests` / `claim_request` / `complete_request` | 수정 요청 목록 조회, 원자적 선점, 완료 보고 |
 | Tool | `start_run` / `record_span` / `finish_run` / `list_runs` | 구조화된 실행 기록 전송 및 조회 |
 | Tool (앱 전용) | `glasspipe_app_read` / `glasspipe_app_mutate` | 샌드박스 뷰어가 호출하는 화이트리스트 읽기/쓰기 도구 (`visibility: ["app"]`) |
@@ -284,8 +316,8 @@ npm run install:all
 ./start.sh /path/to/your/project   # 로컬 개발 모드
 npm run build:release              # server, web, cli, 단일 파일 MCP App 빌드
 npm run test:mcp-app               # MCP Apps 서버/stdio (7) + 게스트 브리지 (31)
-npm run test:tui-canvas            # 2D TUI 레이아웃·캔버스 엔진 (11)
-npm run test:tui                   # TUI, PTY, SGR 마우스, 라이브 서버 테스트 (30)
+npm run test:tui-canvas            # 2D TUI 레이아웃·캔버스 엔진 (12)
+npm run test:tui                   # TUI, PTY, SGR 마우스, 라이브 서버 테스트 (31)
 npm run test:vscode                # VS Code / Cursor 확장 브리지 및 VSIX (83)
 npm run test:plugins               # Codex, Claude Code, Antigravity 플러그인 검증
 npm run test:v13                   # 데몬 격리, CLI, setup 전체 테스트 (284)
@@ -306,4 +338,5 @@ glasspipe/
 - [제품 비전](../../docs/PRODUCT_VISION.md)
 - [인터페이스 계약](../../docs/CONTRACT.md)
 - [Agent Skill](../../skills/glasspipe/SKILL.md)
+- [Live Sync 가이드](../guides/live-sync.md)
 - 라이선스: MIT

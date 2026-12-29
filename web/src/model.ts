@@ -42,6 +42,41 @@ export function effectLabel(n: Step) {
 export function planned(s: SnapshotPayload, b: Board, n: Step) {
   return n.planned || s.node_freshness[`${b.board_id}:${n.id}`]?.state === 'planned'
 }
+/** Drift as the live-sync hook sees it (docs/CONTRACT.md §11.5): planned and unverified never count. */
+export type Drift = 'missing' | 'stale'
+export const DRIFT_LABELS: Record<Drift, string> = { missing: '源码缺失', stale: '源码已变' }
+export const SYNC_PROMPT = '用 Glasspipe check_drift 并把看板同步到最新源码'
+export function drift(s: SnapshotPayload, b: Board, n: Step): { state: Drift; reason?: string } | undefined {
+  if (s.is_demo || n.planned) return undefined
+  const fresh = s.node_freshness[`${b.board_id}:${n.id}`]
+  return fresh && (fresh.state === 'missing' || fresh.state === 'stale')
+    ? { state: fresh.state, reason: fresh.reason }
+    : undefined
+}
+export interface DriftSummary {
+  missing: number
+  stale: number
+  /** First drifted node in board order, missing before stale. */
+  first?: { board_id: string; node_id: string }
+}
+export function driftSummary(s: SnapshotPayload): DriftSummary {
+  const out: DriftSummary = { missing: 0, stale: 0 }
+  if (s.is_demo) return out
+  let stale: DriftSummary['first']
+  for (const b of Object.values(s.boards))
+    for (const n of b.nodes) {
+      const d = drift(s, b, n)?.state
+      if (d === 'missing') {
+        out.missing += 1
+        out.first ??= { board_id: b.board_id, node_id: n.id }
+      } else if (d === 'stale') {
+        out.stale += 1
+        stale ??= { board_id: b.board_id, node_id: n.id }
+      }
+    }
+  out.first ??= stale
+  return out
+}
 export const side = (e: Edge) => e.kind === 'guard'
 export const dashed = (e: Edge) => side(e) || e.kind === 'deploy'
 export const label = (e: Edge) => e.label || ''

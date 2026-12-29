@@ -12,7 +12,8 @@ Quit the target AI clients before editing their config files, then preview the p
 
 ```bash
 glasspipe setup --dry-run                       # Inspect detected clients & planned edits
-glasspipe setup                                 # Apply user-level MCP + Skill config
+glasspipe setup                                 # MCP + Skill + live-sync hooks
+glasspipe setup --no-hooks                      # MCP + Skill only
 glasspipe setup --client codex,claude,cursor,agy
 ```
 
@@ -26,14 +27,16 @@ Safety guarantees:
   glasspipe setup --undo /absolute/path/to/receipt.json
   ```
 
+By default setup also installs the live-sync hooks, so the map and the code stay in step without extra commands: the `Stop` hook has the AI update drifted cards before a turn ends, and the prompt hook adds open map requests (`REQ-xx`) to your next message. Full guide: **[Live Sync](live-sync.md)**. `--undo` removes Glasspipe's hook entries too, and leaves every other hook in the file unchanged.
+
 ### User-Level Files Managed by `glasspipe setup`
 
-| Client | MCP Config Path | Skill Directory |
-|---|---|---|
-| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/SKILL.md` |
-| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/SKILL.md` |
-| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/SKILL.md` |
-| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/SKILL.md` |
+| Client | MCP Config Path | Skill Directory | Live-Sync Hooks |
+|---|---|---|---|
+| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/SKILL.md` | `${CODEX_HOME:-~/.codex}/hooks.json` |
+| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/SKILL.md` | `~/.claude/settings.json` |
+| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/SKILL.md` | — |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/SKILL.md` | `~/.gemini/config/hooks.json` |
 
 ---
 
@@ -87,4 +90,5 @@ For **Claude Desktop** or any client that takes a JSON MCP config:
 
 1. Restart your AI client.
 2. Check that `resolve_project`, `get_cold_start_context`, and `show_glasspipe` appear in the client's MCP tool list.
-3. Ask the AI: *"Use Glasspipe to resolve this workspace directory."* It should return your `project_id` and loopback URL (`http://127.0.0.1:<port>/?project=<id>`).
+3. Ask the AI: *"Use Glasspipe to resolve this workspace directory."* It should return your `project_id` and project URL.
+4. Run `glasspipe doctor` in the project. Each client should read `mcp ok · skill ok · hooks ok` (Cursor has no hooks, so `hooks n/a`). `glasspipe drift` lists cards that no longer match the code.

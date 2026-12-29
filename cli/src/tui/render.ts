@@ -1,4 +1,4 @@
-import { badges, labels, marks, status, track, views } from './model.js';
+import { badges, drift, driftLabels, driftSummary, driftText, labels, marks, nodeKey, status, syncPrompt, track, views } from './model.js';
 import type { State } from './state.js';
 import { displayWidth, stripAnsi } from './width.js';
 import { clamp, cyan, dim, fit, gold, green, line, paint, pad, red, selected, wrap, type Line } from './paint.js';
@@ -26,7 +26,14 @@ function detail(s: State, width: number): Line[] {
     const add = (value?: string, tone?: string) => {
       if (value) result.push(...wrap(value, width, tone));
     };
-    add(badges(data, board, node), gold);
+    // Drift goes first: the rest of the card may describe code that is no longer there.
+    const d = drift(data, board, node);
+    if (d) {
+      const reason = data.node_freshness[nodeKey(board, node)]?.reason;
+      add(`${d === 'missing' ? '!' : '△'} ${driftLabels[d]}${reason ? ' · ' + reason : ''}`, d === 'missing' ? red : gold);
+      add(`同步：在 AI 对话里说「${syncPrompt}」`, dim);
+    }
+    add(badges(data, board, node, false), gold);
     const task = s.review ?? marks(data, board, node)[0];
     if (task) {
       add(`${task.id} · ${task.state === 'review' ? '待确认' : '待办'}  ${task.instruction}`, gold);
@@ -245,7 +252,19 @@ function context(s: State, width: number, arrows: string, color: boolean) {
   }
   // In an 18-row strip a dim arrow is easy to miss: label the overflow and highlight it.
   const right = fit(arrows && width >= 72 ? `[滚动 ${arrows}]` : arrows, width);
-  return paint(pad(text, width - displayWidth(right)), dim, color) + paint(right, arrows ? gold : dim, color);
+  // Live drift sits just left of the scroll hint; it gives way before the arrows do.
+  const d = driftSummary(s.data);
+  const full = driftText(d);
+  const short = full && `⚠${d.missing ? ` 缺${d.missing}` : ''}${d.stale ? ` 变${d.stale}` : ''}`;
+  const room = width - displayWidth(right);
+  const gap = right ? 2 : 0;
+  const warn = [full, short].find((t) => t && displayWidth(t) + 2 + gap + Math.min(16, displayWidth(text)) <= room) ?? '';
+  const warnText = warn && ' ' + warn + ' '.repeat(gap);
+  return (
+    paint(pad(text, room - displayWidth(warnText)), dim, color) +
+    paint(warnText, d.missing ? red : gold, color) +
+    paint(right, arrows ? gold : dim, color)
+  );
 }
 
 function keyHints(s: State, width: number) {

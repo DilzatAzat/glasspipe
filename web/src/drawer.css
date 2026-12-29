@@ -252,3 +252,25 @@
   flex: 1;
   min-width: 120px;
 }
+/* Why this step no longer matches the code, at the top of the drawer. */
+.drift-reason {
+  display: grid;
+  gap: 2px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #fff5da;
+  color: #8a5408;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.drift-reason[data-drift='missing'] {
+  background: #fff0f1;
+  color: var(--red);
+}
+.drift-reason strong {
+  font-weight: 650;
+}
+.drift-reason small {
+  color: var(--soft);
+}

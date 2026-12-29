@@ -18,6 +18,7 @@
 [![License](https://img.shields.io/badge/License-MIT-475569?style=flat-square)](https://github.com/DilzatAzat/glasspipe)
 
 <p align="center">
+  <a href="#快速開始">快速開始</a> ·
   <a href="#實機截圖">實機截圖</a> ·
   <a href="#執行方式">執行方式</a> ·
   <a href="#安裝">安裝</a> ·
@@ -34,6 +35,31 @@
 Glasspipe 為程式碼庫維護一張跟著原始碼同步的互動地圖：使用者從入口到每一種錯誤怎麼走、各模組之間怎麼呼叫、AI 正在修改哪一塊程式碼，每張卡片都對應到真實程式碼行。
 
 Glasspipe 以**擴充套件與用戶端**的形式直接裝進你正在使用的開發環境：VS Code / Cursor 側邊欄擴充套件、Claude / Codex / Antigravity 的 MCP 外掛，以及終端機裡的 `glasspipe tui`。不需要另開瀏覽器，也不用額外設定大型語言模型 API Key；它對目標專案目錄只讀，資料隔離存放在 `~/.glasspipe/`，不會寫入任何檔案到你的專案裡。
+
+---
+
+<h2 id="快速開始">快速開始：三步裝好，內建即時同步</h2>
+
+```bash
+# 1. 安裝 CLI（需要 Node.js 20.19+ 與 Git）
+git clone https://github.com/DilzatAzat/glasspipe.git && cd glasspipe
+npm run install:all && npm run build:release
+TGZ=$(npm pack ./cli --pack-destination /tmp | tail -n 1) && npm install -g "/tmp/$TGZ" && rm -f "/tmp/$TGZ"
+
+# 2. 為 AI 用戶端裝好 MCP + Skill + 即時同步鉤子，然後重新啟動用戶端
+glasspipe setup
+
+# 3. 在專案裡確認全部接通，再打開看板
+cd /path/to/your/project
+glasspipe doctor
+glasspipe tui
+```
+
+三步完成後，看板與程式碼雙向自動保持一致：
+- **程式碼變了 → 看板自動更新。** AI 一輪回覆改完程式碼、有卡片對不上時，`Stop` 鉤子會讓同一個 AI 先呼叫 `check_drift` 把這些卡片改對，再結束這一輪。
+- **對著看板提需求 → 自動送到 AI。** 你在卡片上提的修改需求（`REQ-01`）會附加到你的下一則訊息裡，AI 直接領取處理。
+
+各個入口都會標出對不上的卡片（`源码缺失` / `源码已变`）。`glasspipe setup --no-hooks` 不裝鉤子，`--undo` 還原 setup，`glasspipe drift` 列出過期的卡片。完整說明見 **[即時同步教學](../guides/zh/live-sync.md)**（[EN](../guides/live-sync.md)）。
 
 ---
 
@@ -109,6 +135,7 @@ Glasspipe 以**擴充套件與用戶端**的形式直接裝進你正在使用的
 | **瀏覽器** *（選用）* | 想大螢幕檢視，或並排對照多個專案 | 每個分頁依 `/?project=<id>` 隔離，支援 `⌘K` 全域搜尋與執行重播 | `glasspipe` |
 
 ### 分情境詳細教學（[English](../guides/workflows.md) / [简体中文](../guides/zh/workflows.md)）
+- **[即時同步：三步開箱](../guides/zh/live-sync.md)**（[EN](../guides/live-sync.md)）
 - **[終端機 2D TUI 與 tmux 4 窗格教學](../guides/zh/terminal-tui.md)**（[EN](../guides/terminal-tui.md)）
 - **[VS Code / Cursor 側邊欄教學](../guides/zh/ide-sidebar.md)**（[EN](../guides/ide-sidebar.md)）
 - **[AI 對話視窗內嵌教學（MCP Apps · `ui://`）](../guides/zh/mcp-apps.md)**（[EN](../guides/mcp-apps.md)）
@@ -143,6 +170,8 @@ cd /path/to/your/project
 glasspipe tui           # 在目前終端機開啟即時 2D 畫布 TUI
 glasspipe tui --once    # 輸出一幀靜態畫面後結束（適合腳本或非 TTY）
 glasspipe               # 選用：在瀏覽器開啟
+glasspipe doctor        # 檢查背景服務、各用戶端與目前專案的看板
+glasspipe drift         # 列出與原始碼對不上的卡片
 glasspipe status        # 查看執行狀態
 glasspipe stop          # 停止共用的背景程序
 ```
@@ -153,23 +182,25 @@ glasspipe stop          # 停止共用的背景程序
 
 <h2 id="連接-ai-用戶端">連接 AI 用戶端</h2>
 
-### 方式一：`glasspipe setup`
-`glasspipe setup` 會自動偵測已安裝的用戶端，只修改**使用者層級設定檔**，不會更動專案目錄。它保留 JSONC / TOML 原有註解與格式，內容一致不重複寫入，遇到衝突會停下來提示而不是覆寫，寫完後會輸出收據路徑供 `--undo` 還原。
+### 方式一：`glasspipe setup`（推薦）
+`glasspipe setup` 會自動偵測已安裝的用戶端，裝好 MCP 服務、Skill 與即時同步鉤子，只修改**使用者層級設定檔**，不會更動專案目錄。它保留 JSONC / TOML 原有註解與格式以及既有鉤子，內容一致不重複寫入，遇到衝突會停下來提示而不是覆寫，寫完後會輸出收據路徑供 `--undo` 還原。裝完重新啟動用戶端，再執行 `glasspipe doctor`。
 
 ```bash
 glasspipe setup --dry-run                       # 先預覽將修改的檔案
-glasspipe setup                                 # 確認後寫入使用者層級 MCP 與 Skill
+glasspipe setup                                 # MCP + Skill + 即時同步鉤子
+glasspipe setup --no-hooks                      # 只裝 MCP 與 Skill
 glasspipe setup --client codex,claude,cursor,agy
 glasspipe setup --undo /path/to/receipt.json    # 依收據還原未手動改過的項目
+glasspipe doctor                                # 檢查背景服務、各用戶端與目前專案的看板
 ```
 
-| 用戶端 | 使用者層級 MCP 設定檔 | Skill 目錄 |
-|---|---|---|
-| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` |
-| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` |
-| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` |
-| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` |
-| **Claude Desktop 等** | 新增 stdio 指令 `glasspipe`，參數 `["mcp"]` | 支援 `show_glasspipe` 與 `ui://glasspipe/viewer` |
+| 用戶端 | 使用者層級 MCP 設定檔 | Skill 目錄 | 即時同步鉤子 |
+|---|---|---|---|
+| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` | `${CODEX_HOME:-~/.codex}/hooks.json` |
+| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` | `~/.claude/settings.json` |
+| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` | — |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` | `~/.gemini/config/hooks.json` |
+| **Claude Desktop 等** | 新增 stdio 指令 `glasspipe`，參數 `["mcp"]` | 支援 `show_glasspipe` 與 `ui://glasspipe/viewer` | — |
 
 ### 方式二：外掛市集安裝
 *（同一用戶端在 `glasspipe setup` 與外掛套件間擇一即可，避免重複註冊。）*
@@ -250,6 +281,7 @@ curl -fsS -X POST "$BASE/api/runs/$RUN/finish?project_id=$PROJECT" -H 'Content-T
 | Tool | `get_cold_start_context` | 一次回傳套件結構、入口、錯誤字串與尚未涵蓋的熱點檔案 |
 | Tool | `sync_pipeline` / `upsert_nodes` | 整版寫入或依 id 增量更新畫布、狀態與幕後步驟 |
 | Tool | `check_drift` / `get_pipeline_context` | 檢查卡片是否落後於原始碼，或讀取完整節點脈絡 |
+| Tool | `delete_board` | 刪除不再需要的畫板，並清理指向它的連結 |
 | Tool | `list_requests` / `claim_request` / `complete_request` | 查看、原子領取並回報地圖上的修改請求 |
 | Tool | `start_run` / `record_span` / `finish_run` / `list_runs` | 上報或查詢結構化執行紀錄 |
 | Tool（僅 App） | `glasspipe_app_read` / `glasspipe_app_mutate` | 供 `ui://glasspipe/viewer` 沙箱呼叫的白名單讀寫工具（`visibility: ["app"]`） |
@@ -284,8 +316,8 @@ npm run install:all
 ./start.sh /path/to/your/project   # 本機開發模式
 npm run build:release              # 建置 server、web、cli 與單檔 MCP App 檢視器
 npm run test:mcp-app               # MCP Apps 伺服端/代理 (7) + 客端橋接 (31)
-npm run test:tui-canvas            # 終端機 2D 框線畫布引擎 (11)
-npm run test:tui                   # 終端機 TUI、PTY、SGR 滑鼠與即時服務測試 (30)
+npm run test:tui-canvas            # 終端機 2D 框線畫布引擎 (12)
+npm run test:tui                   # 終端機 TUI、PTY、SGR 滑鼠與即時服務測試 (31)
 npm run test:vscode                # VS Code / Cursor 擴充橋接與 VSIX 測試 (83)
 npm run test:plugins               # Codex、Claude Code、Antigravity 外掛驗證
 npm run test:v13                   # 背景服務隔離、CLI 與 setup 全套測試 (284)
@@ -306,4 +338,5 @@ glasspipe/
 - [產品定位與路線圖](../../docs/PRODUCT_VISION.md)
 - [介面契約](../../docs/CONTRACT.md)
 - [Agent Skill 說明](../../skills/glasspipe/SKILL.md)
+- [即時同步教學](../guides/zh/live-sync.md)
 - 授權條款：MIT

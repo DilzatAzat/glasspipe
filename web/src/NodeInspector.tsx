@@ -11,7 +11,7 @@ import type {
 import type { BoardActions } from './useBoards'
 import { errorIndex, previewKey, targetFor, targets, type Evidence } from './anchors'
 import { latestEdit } from './hierarchy'
-import { planned, title } from './model'
+import { DRIFT_LABELS, drift, planned, SYNC_PROMPT, title } from './model'
 import { focusPhase, sortSpans, type WorkRun, phaseStatus, RUN_STATUS_LABELS } from './runs'
 import { SpanFacts } from './SpanFacts'
 import { SourcePanel } from './SourcePanel'
@@ -148,6 +148,7 @@ export function NodeInspector(props: Props) {
   const key = `${board.board_id}:${node.id}`,
     fresh = s.node_freshness[key],
     activity = s.live_activity?.node_matches?.[key]
+  const drifted = drift(s, board, node)
   const plan = !!planned(s, board, node),
     single = index === null ? undefined : cases[index]
   const scope = single
@@ -314,6 +315,13 @@ export function NodeInspector(props: Props) {
           </section>
         )}
         <div hidden={review}>
+          {drifted && (
+            <p className="drift-reason" role="status" data-drift={drifted.state}>
+              <strong>{DRIFT_LABELS[drifted.state]}</strong>
+              {drifted.reason && <span>{drifted.reason}</span>}
+              <small>在 AI 对话里说「{SYNC_PROMPT}」即可更新这一步。</small>
+            </p>
+          )}
           {plan && <p>规划蓝图 · 尚未绑定代码文件</p>}
           {result && result !== title(node) && (
             <div className={single ? 'quote danger' : 'quote'}>{result}</div>
@@ -351,7 +359,6 @@ export function NodeInspector(props: Props) {
               </>
             }
           />
-          {fresh?.state === 'missing' && <small>源码可能已移动，请确认文件和原文。</small>}
           <Runtime {...props} />
           {event && !props.overlayRun && actions.connection === 'connected' && (
             <small>

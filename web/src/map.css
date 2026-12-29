@@ -35,6 +35,15 @@
 .slot:focus-within {
   border-color: #849ac0;
 }
+/* Live drift: a thin edge in the badge color, so the map stays readable with many drifted cards. */
+.slot:has(.card[data-drift='missing']) {
+  border-color: #e3a4ad;
+  box-shadow: inset 3px 0 0 var(--red);
+}
+.slot:has(.card[data-drift='stale']) {
+  border-color: #e7c98d;
+  box-shadow: inset 3px 0 0 #c98a1b;
+}
 .slot[data-active='true'] {
   outline: 2px solid var(--blue);
   outline-offset: 1px;
