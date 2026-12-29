@@ -10,6 +10,7 @@ export interface ProcResult {
   /** null when the process could not start or was killed by a signal. */
   code: number | null;
   stdout: string;
+  stderr?: string;
   /** Output went over `maxBytes`; stdout holds the first `maxBytes` bytes. */
   truncated: boolean;
   /** The process could not be started at all (command missing, bad cwd). */
@@ -21,7 +22,7 @@ export interface ProcOptions {
   timeoutMs?: number;
   maxBytes?: number;
   /** Extra environment variables. */
-  env?: Record<string, string>;
+  env?: Record<string, string | undefined>;
   /** Running children are added here so a caller can kill them on shutdown. */
   children?: Set<ChildProcess>;
 }
@@ -39,7 +40,7 @@ export function runProcess(cmd: string, args: string[], opts: ProcOptions = {}):
     try {
       child = spawn(cmd, args, {
         cwd: opts.cwd,
-        stdio: ['ignore', 'pipe', 'ignore'],
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, ...BASE_ENV, ...opts.env },
       });
     } catch {
@@ -48,6 +49,14 @@ export function runProcess(cmd: string, args: string[], opts: ProcOptions = {}):
     }
     opts.children?.add(child);
     const chunks: Buffer[] = [];
+    const errors: Buffer[] = [];
+    let errorSize = 0;
+    // Drain both streams independently. Never kill a successful mutation for a verbose warning.
+    child.stderr!.on('data', (chunk: Buffer) => {
+      if (errorSize >= maxBytes) return;
+      errors.push(chunk.subarray(0, maxBytes - errorSize));
+      errorSize += chunk.length;
+    });
     let size = 0;
     let truncated = false;
     const timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -65,7 +74,7 @@ export function runProcess(cmd: string, args: string[], opts: ProcOptions = {}):
     const done = (r: Omit<ProcResult, 'truncated'>) => {
       clearTimeout(timer);
       opts.children?.delete(child);
-      resolve({ ...r, truncated });
+      resolve({ ...r, truncated, stderr: Buffer.concat(errors).toString('utf8') });
     };
     child.on('error', () => done({ code: null, stdout: '', failed: true }));
     child.on('close', (code) => done({ code, stdout: Buffer.concat(chunks).toString('utf8'), failed: false }));

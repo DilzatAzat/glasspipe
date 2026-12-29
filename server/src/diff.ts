@@ -30,7 +30,7 @@ function empty(rel: string): FileDiffResponse {
 }
 
 /** Cuts to MAX_DIFF_LINES / MAX_DIFF_BYTES and counts +/- body lines (headers excluded). */
-function finish(rel: string, base: string | null, raw: string, overflow: boolean): FileDiffResponse {
+export function finishDiff(rel: string, base: string | null, raw: string, overflow: boolean): FileDiffResponse {
   const all = raw.replace(/\n$/, '').split('\n');
   let additions = 0;
   let deletions = 0;
@@ -122,14 +122,14 @@ async function runDiff(root: string, rel: string, base: string): Promise<FileDif
   const res = await git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', base, '--', rel]);
   // A failure is not "no changes": the reviewer must see that the diff could not be read.
   if (res.code !== 0 && !res.overflow) throw new FileAccessError(500, 'Failed to compute git diff');
-  return finish(rel, base, res.stdout, res.overflow);
+  return finishDiff(rel, base, res.stdout, res.overflow);
 }
 
 function placeholder(rel: string, base: string | null, why: string): FileDiffResponse {
   return { path: rel, base_commit: base, has_changes: true, truncated: true, diff: `新文件（${why}），不显示内容`, stats: { additions: 0, deletions: 0 } };
 }
 
-async function untrackedPreview(target: string, rel: string, base: string | null): Promise<FileDiffResponse> {
+export async function untrackedPreview(target: string, rel: string, base: string | null): Promise<FileDiffResponse> {
   let size: number;
   try {
     const st = await lstat(target);
@@ -150,5 +150,5 @@ async function untrackedPreview(target: string, rel: string, base: string | null
   const body = buf.toString('utf8').replace(/\n$/, '');
   const lines = body === '' ? [] : body.split(/\r?\n/);
   const header = [`--- /dev/null`, `+++ b/${rel}`, `@@ -0,0 +1,${lines.length} @@`];
-  return finish(rel, base, [...header, ...lines.map((l) => `+${l}`)].join('\n'), false);
+  return finishDiff(rel, base, [...header, ...lines.map((l) => `+${l}`)].join('\n'), false);
 }

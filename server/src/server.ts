@@ -4,6 +4,7 @@ import { HttpPolicy, applySecurityHeaders, assertLoopbackBind, parseDevOrigins, 
 import { DaemonFiles, type DaemonState } from './daemon.js';
 import { McpHttpHandler, readJsonBody } from './mcpHttp.js';
 import { NoteError, NotesService, validateNotePatch, validateNoteText } from './notes.js';
+import { gitRead, gitWrite } from './gitOps.js';
 import { readGitState } from './freshness.js';
 import { optionsFromEnv, ProjectError, ProjectManager, type Lease, type ProjectContext, type ServerMode } from './projects.js';
 import { projectErrorInfo, projectMutate, projectRead } from './mcpApp.js';
@@ -115,6 +116,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
   const requestedPort = config.port;
   const version = opts.version ?? GLASSPIPE_VERSION;
   const policy = new HttpPolicy(mode, config.devOrigins);
+  const gitPolicy = new HttpPolicy('daemon', config.devOrigins);
 
   let port = requestedPort;
   const statics = new StaticWeb(opts.webRoot);
@@ -437,6 +439,34 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
     } else {
       ctx.lastUsed = Date.now();
     }
+    const gitRoute = GIT_ROUTE.exec(pathname);
+    if (gitRoute) {
+      try {
+        // Do not expose Git writes through the legacy server's permissive cross-origin policy.
+        if (mode === 'legacy') {
+          const decision = gitPolicy.check(req);
+          const failure = decision.ok ? gitPolicy.checkBodyType(req) : decision;
+          if (failure) return sendError(res, failure.status ?? 403, failure.code ?? 'ACCESS_DENIED', failure.error ?? 'Forbidden', { project_id: ctx.id });
+          if (!queryProjectId(searchParams)) throw new HttpError(400, 'Pass project_id', 'PROJECT_REQUIRED');
+        }
+        const op = gitRoute[1] ?? gitRoute[2] ?? 'tree';
+        const write = !!gitRoute[2];
+        if (req.method !== (write ? 'POST' : 'GET')) throw new HttpError(405, 'Method not allowed', 'METHOD_NOT_ALLOWED');
+        if (write) manager.writableContext(ctx);
+        const allowed = op === 'diff' ? ['path', 'commit', 'staged'] : op === 'log' ? ['limit'] : [];
+        for (const key of searchParams.keys()) {
+          if (key !== 'project_id' && (!allowed.includes(key) || searchParams.getAll(key).length !== 1)) {
+            throw new HttpError(400, 'Unexpected or repeated Git parameter', 'INVALID_INPUT');
+          }
+        }
+        if (!write) return sendJson(res, 200, await gitRead(ctx, op, searchParams));
+        const body = await readBody(req, ctx);
+        return sendJson(res, 200, await gitWrite(manager, ctx, op, body));
+      } catch (err) {
+        const info = errorInfo(err);
+        return sendError(res, info?.status ?? 500, info?.code ?? 'INTERNAL', info?.message ?? 'Git operation failed', { project_id: ctx.id });
+      }
+    }
     if (pathname === '/api/activity' && req.method === 'GET') {
       return sendJson(res, 200, await projectRead(manager, ctx, 'activity'));
     }
@@ -656,6 +686,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
   const address = server.address();
   if (address && typeof address === 'object') port = address.port;
   policy.setPort(port);
+  gitPolicy.setPort(port);
   const shown = host === '127.0.0.1' || host === '::1' ? 'localhost' : host;
   const origin = `http://127.0.0.1:${port}`;
   manager.setPublicOrigin(origin);
@@ -845,7 +876,9 @@ export function rawPathProblem(target: string): { status: number; code: string; 
   return null;
 }
 
+const GIT_ROUTE = /^\/api\/(?:tree|git\/(?:(status|diff|branches|log)|(stage|unstage|discard|commit|checkout|push)))\/?$/;
 const PROJECT_ROUTES = [
+  GIT_ROUTE,
   /^\/api\/(activity|search|file|diff|requests|runs)\/?$/,
   /^\/api\/projects\/rescan\/?$/,
   /^\/api\/runs\/[^/]+(\/(spans|finish))?\/?$/,
