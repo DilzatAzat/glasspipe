@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { registerMcpApp, viewerUri } from './mcpApp.js';
 import { autoLayout } from './layout.js';
 import { defaultBoardTitle } from './seed.js';
 import { summarizeChildBoard } from './rollup.js';
@@ -267,6 +268,7 @@ async function guarded(fn: () => Promise<CallToolResult> | CallToolResult): Prom
 export interface McpScope {
   /** Immutable project of a `/mcp?project_id=p` session. */
   pinnedProjectId?: string;
+  webRoot?: string | null;
   /** Called with every project a tool call or prompt used (session leases and presence). */
   touch?: (ctx: ProjectContext) => void;
   /** Version reported in serverInfo (defaults to the built-in release version). */
@@ -356,7 +358,7 @@ async function anchorWarnings(ctx: ProjectContext, nodes: PipelineNode[]): Promi
     for (const a of f.resolved_anchors) {
       if (a.issue) out.push(`${key}: ${a.path}${a.symbol ? ` #${a.symbol}` : ''}${a.text ? ` "${a.text}"` : ''} — ${a.issue}`);
     }
-    if (f.resolved_anchors.length === 0) out.push(`${key}: 没有源码锚点`);
+    if (f.resolved_anchors.length === 0) out.push(`${key}: 未关联源码`);
   }
   return out;
 }
@@ -1063,6 +1065,53 @@ export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): 
   /** Who is calling, for claimed_by: the explicit agent argument, else the MCP clientInfo name. */
   const callerName = (agent: string | undefined): string =>
     agent?.trim() || server.server.getClientVersion()?.name || 'agent';
+
+  registerMcpApp(server, manager, scope.webRoot, pickCtx, guarded);
+  server.registerTool(
+    'show_glasspipe',
+    {
+      title: 'Show Glasspipe',
+      description: 'Open the interactive project map or runs. Pass a known project_id or the confirmed absolute workspace path.',
+      inputSchema: {
+        project_id: projectId.optional(),
+        project_dir: z.string().min(1).optional(),
+        view: z.enum(['journey', 'architecture', 'runs']).optional(),
+        board_id: z.string().min(1).optional(),
+        node_id: z.string().min(1).optional(),
+      },
+      annotations: { readOnlyHint: false, idempotentHint: true }, // A new directory registers in daemon state.
+      _meta: { ui: { resourceUri: viewerUri, visibility: ['model', 'app'] }, 'ui/resourceUri': viewerUri },
+    },
+    (args) => guarded(async () => {
+      const resolved = await resolveSelector(args, true);
+      if (!resolved) throw new ProjectError(400, 'Pass project_id or an absolute project_dir', 'PROJECT_REQUIRED');
+      const ctx = await pickCtx(resolved.project_id);
+      const url = manager.projectUrl(ctx.id);
+      const local = new URL(url);
+      if (local.protocol !== 'http:' || local.username || local.password || !['127.0.0.1', 'localhost', '[::1]'].includes(local.hostname)) {
+        throw new ProjectError(500, 'Local project URL unavailable', 'INTERNAL');
+      }
+      const snapshot = manager.publishedSnapshot(ctx);
+      const boards = Object.values(snapshot.boards);
+      const selected = boards.find((b) => b.board_id === args.board_id);
+      const defaultView = !boards.length || boards.some((b) => boardDimension(b) === 'journey') ? 'journey' : 'architecture';
+      const view = args.view ?? (selected ? boardDimension(selected) : defaultView);
+      const focus = {
+        project_id: ctx.id, project_name: ctx.name, view,
+        board_id: args.board_id ?? null, node_id: args.node_id ?? null, url,
+      };
+      const review_count = snapshot.requests.filter((r) => r.state === 'review').length;
+      const active = snapshot.runs.filter((r) => r.status === 'running').length;
+      const titles = boards.slice(0, 5).map((b) => b.title.slice(0, 40)).join('、');
+      const maps = `${boards.length} 张地图${titles ? `：${titles}${boards.length > 5 ? '…' : ''}` : ''}`;
+      const text = `${ctx.name} · ${maps} · ${review_count} 条待确认 · ${active} 项运行中\n${url}`;
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: { ...focus, is_demo: ctx.isDemo, board_count: boards.length, run_count: snapshot.runs.length, review_count },
+        _meta: { glasspipe: { ...focus, snapshot } },
+      };
+    }),
+  );
 
   server.registerTool(
     'resolve_project',

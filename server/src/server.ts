@@ -1,5 +1,4 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { FileAccessError, type ReadOptions } from './files.js';
 import path from 'node:path';
 import { HttpPolicy, applySecurityHeaders, assertLoopbackBind, parseDevOrigins, sendError } from './httpPolicy.js';
 import { DaemonFiles, type DaemonState } from './daemon.js';
@@ -7,12 +6,8 @@ import { McpHttpHandler, readJsonBody } from './mcpHttp.js';
 import { NoteError, NotesService, validateNotePatch, validateNoteText } from './notes.js';
 import { readGitState } from './freshness.js';
 import { optionsFromEnv, ProjectError, ProjectManager, type Lease, type ProjectContext, type ServerMode } from './projects.js';
-
-import { DEFAULT_LIMIT, search } from './search.js';
-import { fileDiff } from './diff.js';
-import { RequestError, validateNewRequest, validateRequestPatch } from './requests.js';
-import { RunError, validateFinish, validateNewRun, validateSpan } from './runs.js';
-import { ReadOnlyError, StoreError } from './store.js';
+import { projectErrorInfo, projectMutate, projectRead } from './mcpApp.js';
+import { validateFinish, validateNewRun, validateSpan } from './runs.js';
 import { StaticWeb } from './staticWeb.js';
 import { createMcpServer } from './tools.js';
 import { PROTOCOL_VERSION, STATE_SCHEMA, GLASSPIPE_VERSION } from './version.js';
@@ -147,7 +142,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
   };
 
   const mcp = new McpHttpHandler({
-    createServer: (scope) => createMcpServer(manager, { ...scope, version }),
+    createServer: (scope) => createMcpServer(manager, { ...scope, version, webRoot: opts.webRoot }),
     allowedHosts: mode === 'daemon' ? policy.allowedHosts() : [],
     allowedHostsFn: mode === 'daemon' ? () => policy.allowedHosts() : undefined,
     onClientInitialized:
@@ -443,34 +438,21 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       ctx.lastUsed = Date.now();
     }
     if (pathname === '/api/activity' && req.method === 'GET') {
-      return sendJson(res, 200, { project_id: ctx.id, activity: ctx.watcher?.current() ?? null });
+      return sendJson(res, 200, await projectRead(manager, ctx, 'activity'));
     }
     if (pathname === '/api/projects/rescan' && req.method === 'POST') {
       if (mode === 'legacy') return sendJson(res, 200, await manager.rescan());
       const r = await manager.rescan(ctx);
       return sendJson(res, 200, { ...r, project_id: ctx.id });
     }
-    if (pathname === '/api/search' && req.method === 'GET') {
-      const q = searchParams.get('q') ?? '';
-      const limit = Number(searchParams.get('limit') ?? DEFAULT_LIMIT);
-      return sendJson(res, 200, {
-        project_id: ctx.id,
-        query: q,
-        hits: search(q, ctx.store.boardsView(), ctx.coldStart, limit, ctx.freshness.node_freshness),
-      });
-    }
-    if (pathname === '/api/file' && req.method === 'GET') {
-      if (ctx.isDemo) throw new HttpError(404, 'Demo project has no local repository', 'NOT_FOUND');
-      if (!ctx.files) throw new HttpError(404, 'No project directory configured', 'NOT_FOUND');
-      return sendJson(res, 200, { project_id: ctx.id, ...(await ctx.files.read(searchParams.get('path') ?? '', readOptions(searchParams))) });
-    }
-    if (pathname === '/api/diff' && req.method === 'GET') {
-      if (ctx.isDemo || !ctx.dir) throw new HttpError(404, 'Demo project has no local repository', 'NOT_FOUND');
-      return sendJson(res, 200, { project_id: ctx.id, ...(await fileDiff(ctx.dir, searchParams.get('path') ?? '', searchParams.get('base'))) });
+    if (req.method === 'GET') {
+      if (pathname === '/api/search') return sendJson(res, 200, await projectRead(manager, ctx, 'search', searchParams));
+      if (pathname === '/api/file') return sendJson(res, 200, await projectRead(manager, ctx, 'file', searchParams));
+      if (pathname === '/api/diff') return sendJson(res, 200, await projectRead(manager, ctx, 'diff', searchParams));
     }
     // Harness runs (docs/CONTRACT.md §6.2).
     if (pathname === '/api/runs' || pathname === '/api/runs/start') {
-      if (pathname === '/api/runs' && req.method === 'GET') return sendJson(res, 200, { project_id: ctx.id, runs: manager.runsOf(ctx) });
+      if (pathname === '/api/runs' && req.method === 'GET') return sendJson(res, 200, await projectRead(manager, ctx, 'runs'));
       if (req.method === 'POST') {
         const writable = manager.writableContext(ctx);
         const input = validateNewRun(await readBody(req, mode === 'daemon' ? ctx : null), 'api');
@@ -491,20 +473,13 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
         res.setHeader('Allow', action ? 'POST, OPTIONS' : 'GET, DELETE, OPTIONS');
         throw new HttpError(405, `Method ${req.method} not allowed`, 'METHOD_NOT_ALLOWED');
       }
-      if (req.method !== 'GET') manager.writableContext(ctx);
-      if (req.method !== 'GET' && runId.startsWith('session-')) {
-        throw new HttpError(400, 'Runs from local AI sessions are captured automatically and cannot be changed or deleted', 'INVALID_INPUT');
-      }
       if (!action && req.method === 'GET') {
-        const run = manager.runsOf(ctx).find((r) => r.id === runId);
-        if (!run) throw new HttpError(404, `Run "${runId}" not found`, 'NOT_FOUND');
-        return sendJson(res, 200, { project_id: ctx.id, run });
+        return sendJson(res, 200, await projectRead(manager, ctx, 'run', new URLSearchParams({ run_id: runId })));
       }
-      if (!action && req.method === 'DELETE') {
-        const writable = manager.writableContext(ctx);
-        await writable.runs.remove(runId);
-        manager.runsChanged(writable);
-        return sendJson(res, 200, { project_id: ctx.id, deleted: true, runs: manager.runsOf(writable) });
+      if (!action && req.method === 'DELETE') return sendJson(res, 200, await projectMutate(manager, ctx, 'deleteRun', runId));
+      manager.writableContext(ctx);
+      if (runId.startsWith('session-')) {
+        throw new HttpError(400, 'Runs from local AI sessions are captured automatically and cannot be changed or deleted', 'INVALID_INPUT');
       }
       if (action === 'spans' && req.method === 'POST') {
         const writable = manager.writableContext(ctx);
@@ -524,14 +499,11 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       throw new HttpError(405, `Method ${req.method} not allowed`, 'METHOD_NOT_ALLOWED');
     }
     if (pathname === '/api/requests') {
-      if (req.method === 'GET') return sendJson(res, 200, { project_id: ctx.id, requests: ctx.requests.list() });
+      if (req.method === 'GET') return sendJson(res, 200, await projectRead(manager, ctx, 'requests'));
       if (req.method === 'POST') {
-        const writable = manager.writableContext(ctx);
-        const input = validateNewRequest(await readBody(req, mode === 'daemon' ? ctx : null));
-        const head = writable.dir ? (await readGitState(writable.dir, []).catch(() => null))?.head ?? null : null;
-        const request = await writable.requests.create(input, writable.store.boardsView(), head);
-        manager.requestsChanged(writable);
-        return sendJson(res, 201, { project_id: ctx.id, request, requests: writable.requests.list() });
+        manager.writableContext(ctx);
+        const body = await readBody(req, mode === 'daemon' ? ctx : null);
+        return sendJson(res, 201, await projectMutate(manager, ctx, 'createRequest', '', body));
       }
       res.setHeader('Allow', 'GET, POST, OPTIONS');
       throw new HttpError(405, `Method ${req.method} not allowed`, 'METHOD_NOT_ALLOWED');
@@ -540,18 +512,11 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
     if (requestRoute) {
       const id = decode(requestRoute[1]);
       if (req.method === 'PATCH') {
-        const writable = manager.writableContext(ctx);
-        const patch = validateRequestPatch(await readBody(req, mode === 'daemon' ? ctx : null));
-        const request = await writable.requests.update(id, patch);
-        manager.requestsChanged(writable);
-        return sendJson(res, 200, { project_id: ctx.id, request, requests: writable.requests.list() });
+        manager.writableContext(ctx);
+        const body = await readBody(req, mode === 'daemon' ? ctx : null);
+        return sendJson(res, 200, await projectMutate(manager, ctx, 'updateRequest', id, body));
       }
-      if (req.method === 'DELETE') {
-        const writable = manager.writableContext(ctx);
-        await writable.requests.remove(id);
-        manager.requestsChanged(writable);
-        return sendJson(res, 200, { project_id: ctx.id, deleted: true, requests: writable.requests.list() });
-      }
+      if (req.method === 'DELETE') return sendJson(res, 200, await projectMutate(manager, ctx, 'deleteRequest', id));
       res.setHeader('Allow', 'PATCH, DELETE, OPTIONS');
       throw new HttpError(405, `Method ${req.method} not allowed`, 'METHOD_NOT_ALLOWED');
     }
@@ -849,25 +814,8 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
 
 function errorInfo(err: unknown): { status: number; message: string; code: string; projectId?: string } | null {
   if (err instanceof HttpError) return { status: err.status, message: err.message, code: err.code ?? (err.status === 404 ? 'NOT_FOUND' : 'INVALID_INPUT') };
-  if (err instanceof FileAccessError) {
-    const code = err.status === 404 ? 'NOT_FOUND' : err.status === 403 ? 'ACCESS_DENIED' : err.status === 500 ? 'INTERNAL' : 'INVALID_INPUT';
-    return { status: err.status, message: err.message, code };
-  }
-  if (err instanceof ProjectError) return { status: err.status, message: err.message, code: err.code, projectId: err.projectId };
-  if (err instanceof ReadOnlyError) return { status: 403, message: err.message, code: 'DEMO_READ_ONLY' };
   if (err instanceof NoteError) return { status: err.status, message: err.message, code: err.status === 404 ? 'NOT_FOUND' : 'INVALID_INPUT' };
-  if (err instanceof RequestError) return { status: err.status, message: err.message, code: err.code ?? statusCode(err.status, 'REQUEST_STATE_CONFLICT') };
-  if (err instanceof RunError) return { status: err.status, message: err.message, code: err.code ?? statusCode(err.status, 'REQUEST_STATE_CONFLICT') };
-  if (err instanceof StoreError) return { status: 400, message: err.message, code: 'INVALID_INPUT' };
-  return null;
-}
-
-/** Machine code for a store error without its own code. */
-function statusCode(status: number, conflict: string): string {
-  if (status === 404) return 'NOT_FOUND';
-  if (status === 403) return 'ACCESS_DENIED';
-  if (status === 409) return conflict;
-  return 'INVALID_INPUT';
+  return projectErrorInfo(err);
 }
 
 /**
@@ -908,19 +856,6 @@ const PROJECT_ROUTES = [
 /** True for the project-scoped REST paths (any method; the route decides 405). */
 function isProjectRoute(pathname: string): boolean {
   return PROJECT_ROUTES.some((re) => re.test(pathname));
-}
-
-function readOptions(params: URLSearchParams): ReadOptions {
-  const opts: ReadOptions = {};
-  const around = params.get('around_line');
-  const context = params.get('context');
-  const text = params.get('text');
-  const symbol = params.get('symbol');
-  if (around && /^\d+$/.test(around)) opts.around_line = Number(around);
-  if (context && /^\d+$/.test(context)) opts.context = Number(context);
-  if (text) opts.text = text;
-  if (symbol) opts.symbol = symbol;
-  return opts;
 }
 
 function decode(s: string): string {

@@ -21,6 +21,7 @@ for (const name of ['server', 'web', 'cli']) {
   const npm = process.env.npm_execpath;
   execFileSync(npm ? process.execPath : 'npm', npm ? [npm, ...args] : args, { cwd: root, stdio: 'inherit' });
 }
+execFileSync(process.execPath, [join(root, 'scripts/build-mcp-app.mjs')], { stdio: 'inherit' });
 const mime = {
   '.html': 'text/html',
   '.css': 'text/css',
@@ -47,6 +48,7 @@ function copyTree(name, prefix = '') {
   for (const entry of readdirSync(src, { withFileTypes: true })) {
     if (entry.name.startsWith('.') || entry.name.endsWith('.map')) continue;
     const path = prefix + entry.name;
+    if (name === 'server' && path === 'mcp-app') continue; // packaged beside web, not inside server
     if (entry.isDirectory()) {
       copyTree(name, path + '/');
       continue;
@@ -68,6 +70,10 @@ function copyTree(name, prefix = '') {
 }
 copyTree('server');
 copyTree('web');
+const viewer = 'mcp-app/viewer.html';
+const source = join(root, 'server/dist', viewer);
+mkdirSync(join(dist, 'mcp-app'), { recursive: true });
+copyFileSync(source, join(dist, viewer));
 mkdirSync(join(dist, 'skills/glasspipe'), { recursive: true });
 copyFileSync(join(root, 'skills/glasspipe/SKILL.md'), join(dist, 'skills/glasspipe/SKILL.md'));
 copyFileSync(join(root, 'README.md'), join(root, 'cli/README.md'));
@@ -83,3 +89,6 @@ const actual = readdirSync(web, { recursive: true, withFileTypes: true })
   .map((entry) => relative(web, join(entry.parentPath, entry.name)).split(sep).join('/'))
   .filter((path) => path !== manifest);
 if (!isDeepStrictEqual(listed.sort(), actual.sort())) throw new Error('Web manifest does not match release files');
+const html = readFileSync(join(dist, viewer));
+if (!html.length || !html.equals(readFileSync(source)) || !html.includes('window.__GLASSPIPE_HOST__'))
+  throw new Error('Invalid MCP App release artifact');
