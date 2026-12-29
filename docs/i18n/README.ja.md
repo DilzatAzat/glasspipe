@@ -33,7 +33,7 @@
 
 Glasspipe は、実際のソースコード行に紐づいたリポジトリのインタラクティブマップを維持するツールです。ユーザーの操作フローとエラー分岐、モジュール間の構成、そして AI コーディングエージェントが今変更している箇所を一画面で確認できます。
 
-専用のブラウザウィンドウや追加の LLM API キーは不要です。`127.0.0.1` で単一のバックグラウンドサーバーを起動し、ターミナル（`glasspipe tui`）、VS Code / Cursor のサイドバー、または AI チャット内（MCP Apps `ui://`）でそのまま動きます。対象リポジトリは読み取り専用で扱い、状態はすべて `~/.glasspipe/` に保存するため、リポジトリ内に設定ファイルや生成物を書き込みません。
+Glasspipe は普段使っている開発環境へそのまま組み込める**拡張機能・プラグイン・ターミナルクライアント**です。VS Code / Cursor のサイドバー拡張、Claude / Codex / Antigravity 向け MCP & MCP Apps プラグイン、そしてターミナル用 `glasspipe tui` として動作します。専用ブラウザや追加の LLM API キーは不要で、対象リポジトリには読み取り専用でアクセスし、状態はすべて `~/.glasspipe/` に分けて保存するためリポジトリ内にファイルを生成しません。
 
 ---
 
@@ -95,7 +95,7 @@ Ghostty や tmux のペイン内に 2D の構成図・フロー図・実行状�
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/surfaces-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/surfaces-light.svg">
-  <img alt="Glasspipe アーキテクチャ：1 つのローカルサーバーからターミナル TUI、IDE サイドバー、MCP Apps へ接続" src="../../docs/assets/surfaces-light.svg" width="100%">
+  <img alt="Glasspipe コアがターミナル TUI、IDE サイドバー、MCP Apps へ接続する構成" src="../../docs/assets/surfaces-light.svg" width="100%">
 </picture>
 </div>
 
@@ -118,7 +118,7 @@ Ghostty や tmux のペイン内に 2D の構成図・フロー図・実行状�
 ### 設計上の制約
 - **リポジトリを汚さない**：マップ・修正キュー・実行履歴は `~/.glasspipe/projects/<id>/` に保存し、対象リポジトリに `.pipeline/` などを生成しません。
 - **読み取りサンドボックス**：ソース表示と `git diff` はプロジェクトルート内に制限し、`..`、ルート外へのシンボリックリンク、`.env*`、`.pem`、`.key` を拒否します。記録内のシークレットは保存前にマスクされます。
-- **追加の API キー不要**：サーバー自体は外部 LLM を呼びません。ルートやエラー文字列をローカルで抽出し、すでに使っている AI クライアントと MCP で連携します。
+- **追加の API キー不要**：Glasspipe 自体は外部 LLM を呼びません。コードからルートやエラー文字列を直接抽出し、すでに使っている AI クライアントと MCP で連携します。
 
 ---
 
@@ -142,9 +142,9 @@ cd /path/to/your/project
 
 glasspipe tui           # 現在のターミナルで 2D TUI を開く
 glasspipe tui --once    # 1 フレーム出力して終了（スクリプトや非 TTY 向け）
-glasspipe               # 任意：ブラウザで http://127.0.0.1:3100/?project=<id> を開く
-glasspipe status        # サーバーを起動せずに状態を確認
-glasspipe stop          # 共有バックグラウンドサーバーを停止
+glasspipe               # 任意：ブラウザで開く
+glasspipe status        # 実行状態を確認
+glasspipe stop          # 共有エンジンを停止
 ```
 
 tmux で複数の CLI エージェントを使う場合は、左上にメインエージェント（高さ 65%）、左下に `glasspipe tui`（高さ 35%）、右側を上下 50% ずつ Claude Code と Codex に分ける 4 ペイン構成が扱いやすくなります。大きな図を見たいときは TUI ペインで `Ctrl-b z` を押せば一時的に全画面へ拡大できます。
@@ -215,7 +215,7 @@ AI は破線の計画ノード（`planned`）で図を作成します。図上�
 4. AI がリクエスト（`REQ-01`）を取得して修正・マップ更新後に報告します。カード上の `git diff` を確認し、承認（`a`）または再修正（`x`）を選びます。
 
 ### エージェントや独自テストの実行状況を追う
-ローカルの **Claude Code** / **Codex CLI** セッションは自動で読み取られ、フェーズと影響モジュールに整理されます。独自の E2E やスクリプトは MCP（`start_run` / `record_span` / `finish_run`）またはローカル HTTP から送信できます：
+**Claude Code** / **Codex CLI** セッションは自動で読み取られ、フェーズと影響モジュールに整理されます。独自の E2E やスクリプトは MCP（`start_run` / `record_span` / `finish_run`）または HTTP から送信できます：
 
 ```bash
 INFO=$(glasspipe --no-open --json)

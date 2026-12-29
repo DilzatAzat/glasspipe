@@ -33,7 +33,7 @@
 
 Glasspipe mantiene un mapa interactivo de tu repositorio vinculado a líneas reales de código fuente. Muestra cómo recorre el usuario la aplicación (incluyendo cada rama y mensaje de error), cómo se conectan los módulos y servicios, y qué parte del proyecto está modificando tu agente de IA en este momento.
 
-No necesitas abrir otra ventana del navegador ni configurar una API key adicional de LLM. Glasspipe ejecuta un único servidor en segundo plano en `127.0.0.1` y funciona directamente dentro de tu terminal (`glasspipe tui`), la barra lateral de VS Code / Cursor o el chat de IA (MCP Apps `ui://`). Lee el repositorio en modo de solo lectura y guarda todo su estado bajo `~/.glasspipe/`, sin añadir archivos a tu proyecto.
+Glasspipe se integra directamente en las herramientas que ya usas: como **extensión de VS Code / Cursor**, **plugin MCP y MCP Apps** para Claude / Codex / Antigravity y **cliente de terminal** (`glasspipe tui`). No necesita una ventana de navegador aparte ni API keys adicionales de LLM, lee el repositorio en modo solo lectura y guarda su estado en `~/.glasspipe/` sin añadir archivos a tu proyecto.
 
 ---
 
@@ -95,7 +95,7 @@ Muestra la arquitectura, los árboles de flujo y las ejecuciones de agentes dent
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/surfaces-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/surfaces-light.svg">
-  <img alt="Arquitectura de Glasspipe: un servidor local conectado a terminal TUI, barra lateral IDE y MCP Apps" src="../../docs/assets/surfaces-light.svg" width="100%">
+  <img alt="Núcleo de Glasspipe conectado a terminal TUI, barra lateral IDE y MCP Apps" src="../../docs/assets/surfaces-light.svg" width="100%">
 </picture>
 </div>
 
@@ -118,7 +118,7 @@ Muestra la arquitectura, los árboles de flujo y las ejecuciones de agentes dent
 ### Límites prácticos
 - **Sin ensuciar el repositorio**: Mapas, solicitudes y ejecuciones se guardan en `~/.glasspipe/projects/<id>/`. Nunca se crea `.pipeline/` dentro del proyecto.
 - **Sandbox de solo lectura**: La vista de código y `git diff` permanecen dentro de la raíz del proyecto y bloquean `..`, enlaces simbólicos externos, `.env*`, `.pem` y `.key`. Los secretos en registros de ejecución se ocultan antes de guardarse.
-- **Sin API keys adicionales**: El servidor no llama a ningún LLM externo; escanea rutas, puntos de entrada y textos de error en local y trabaja a través del cliente de IA que ya conectes por MCP.
+- **Sin API keys adicionales**: Glasspipe nunca llama a un LLM externo; extrae rutas, puntos de entrada y textos de error directamente del código y trabaja a través del cliente de IA que ya conectes por MCP.
 
 ---
 
@@ -142,9 +142,9 @@ cd /path/to/your/project
 
 glasspipe tui           # TUI 2D interactiva en la terminal actual
 glasspipe tui --once    # Imprime un único fotograma y sale (útil para scripts)
-glasspipe               # Opcional: abrir en navegador en http://127.0.0.1:3100/?project=<id>
-glasspipe status        # Comprobar si el servidor en segundo plano está activo
-glasspipe stop          # Detener el servidor compartido de forma limpia
+glasspipe               # Opcional: abrir en navegador
+glasspipe status        # Comprobar si está activo
+glasspipe stop          # Detener el motor compartido de forma limpia
 ```
 
 Si trabajas en tmux con agentes CLI, un diseño de 4 paneles funciona muy bien: agente principal arriba a la izquierda (65% alto), `glasspipe tui` abajo a la izquierda (35% alto), y Claude Code / Codex apilados a la derecha (50% cada uno). Pulsa `Ctrl-b z` en el panel de Glasspipe para ampliarlo a pantalla completa cuando necesites inspeccionar un diagrama grande.
@@ -215,7 +215,7 @@ El agente crea tarjetas discontinuas `planned` sin código asociado. Revisad jun
 4. El agente reclama la solicitud (`REQ-01`), modifica solo ese alcance, actualiza el mapa e informa. Revisa el `git diff` en la tarjeta y aprueba (`a`) o pide ajustes (`x`).
 
 ### Seguir ejecuciones de agentes o pruebas propias
-Las sesiones locales de **Claude Code** y **Codex CLI** se detectan automáticamente y se agrupan por fases y módulos afectados. Para tus propias pruebas E2E o scripts, reporta ejecuciones mediante MCP (`start_run` / `record_span` / `finish_run`) o HTTP local:
+Las sesiones de **Claude Code** y **Codex CLI** se detectan automáticamente y se agrupan por fases y módulos afectados. Para tus propias pruebas E2E o scripts, reporta ejecuciones mediante MCP (`start_run` / `record_span` / `finish_run`) o HTTP:
 
 ```bash
 INFO=$(glasspipe --no-open --json)

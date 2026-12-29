@@ -33,7 +33,7 @@
 
 Glasspipe keeps an interactive map of a repository tied to real source lines. It shows how a user moves through the software (every branch and error message), how services and storage connect, and what your AI coding agent is currently modifying.
 
-You do not need a separate browser window or an extra LLM API key. Glasspipe runs a single loopback server on `127.0.0.1` and opens directly inside your terminal (`glasspipe tui`), VS Code / Cursor sidebar, or AI chat (MCP Apps `ui://`). It reads your repository read-only and stores all state under `~/.glasspipe/`, so it never adds files to your project.
+Glasspipe plugs straight into the tools you already use—as a **VS Code / Cursor extension**, an **MCP & MCP Apps plugin** for Claude / Codex / Antigravity, and a **terminal client** (`glasspipe tui`). It needs no separate browser window and no extra LLM API key, reads your repository read-only, and keeps its own data in `~/.glasspipe/` without adding any files to your project.
 
 ---
 
@@ -95,7 +95,7 @@ Renders the full 2D architecture, flow trees, and agent runs inside a terminal p
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/surfaces-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/surfaces-light.svg">
-  <img alt="Glasspipe architecture: one local server feeding terminal TUI, IDE sidebar, and MCP Apps" src="docs/assets/surfaces-light.svg" width="100%">
+  <img alt="Glasspipe core connecting VS Code and Cursor sidebar, AI chat MCP Apps, and terminal TUI" src="docs/assets/surfaces-light.svg" width="100%">
 </picture>
 </div>
 
@@ -118,7 +118,7 @@ Renders the full 2D architecture, flow trees, and agent runs inside a terminal p
 ### Practical Constraints
 - **No repo pollution**: Maps, change requests, and run history live under `~/.glasspipe/projects/<id>/`. Nothing is written to the observed repo.
 - **Read-only file sandbox**: Source preview and `git diff` stay inside the project root and block `..`, escaping symlinks, `.env*`, `.pem`, and `.key` files. Secrets in recorded run logs are redacted before saving.
-- **No extra API keys**: The server does not call an external LLM. It scans routes, entry points, and error literals locally and works through whichever AI client you connect over MCP.
+- **No extra API keys**: Glasspipe itself never calls an external LLM. It extracts routes, entry points, and error literals directly from your files and works through whichever AI client you already connect over MCP.
 
 ---
 
@@ -142,9 +142,9 @@ cd /path/to/your/project
 
 glasspipe tui           # Interactive 2D TUI in the current terminal
 glasspipe tui --once    # Render one frame to stdout and exit
-glasspipe               # Open in browser at http://127.0.0.1:3100/?project=<id>
-glasspipe status        # Check whether the background server is running
-glasspipe stop          # Stop the shared background server cleanly
+glasspipe               # Optional: open in browser
+glasspipe status        # Check running status
+glasspipe stop          # Stop the shared Glasspipe engine cleanly
 ```
 
 If you work in tmux with CLI agents, a 4-pane split works well: keep your main agent top-left (65% height), `glasspipe tui` bottom-left (35% height), and Claude Code / Codex stacked on the right (50% height each). Press `Ctrl-b z` in the TUI pane whenever you want a full-screen look at a large graph.
@@ -215,7 +215,7 @@ The agent creates dashed `planned` cards with no code links yet. Adjust the stru
 4. The agent claims the request (`REQ-01`), edits that scope, updates the map, and reports back. Inspect the unified `git diff` right on the card and click **Approve** (`a`) or **Request Changes** (`x`).
 
 ### Watch agent runs or custom test harnesses
-Local **Claude Code** and **Codex CLI** sessions are picked up automatically and grouped into phases and affected modules. For your own E2E suites or scripts, report runs via MCP (`start_run` / `record_span` / `finish_run`) or HTTP:
+**Claude Code** and **Codex CLI** sessions are picked up automatically and grouped into phases and affected modules. For your own E2E suites or scripts, report runs via MCP (`start_run` / `record_span` / `finish_run`) or HTTP:
 
 ```bash
 INFO=$(glasspipe --no-open --json)

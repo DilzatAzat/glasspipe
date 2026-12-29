@@ -33,7 +33,7 @@
 
 Glasspipe 给代码库维护一张跟着源码走的交互地图：用户从入口到每一种报错怎么走、各模块之间怎么调用、AI 正在改哪一块代码，每张卡片都连着真实代码行。
 
-使用它不需要专门开一个浏览器窗口，也不需要额外配大模型 API Key。Glasspipe 在本机 `127.0.0.1` 跑一个轻量后台服务，直接嵌在终端（`glasspipe tui`）、VS Code / Cursor 侧边栏或 AI 对话窗（MCP Apps `ui://`）里。所有地图、修改单和运行记录都隔离存在 `~/.glasspipe/` 下，对你的业务仓库只读，不写入任何文件。
+Glasspipe 以**插件和客户端**的方式直接装进你正在用的开发环境里：VS Code / Cursor 侧边栏扩展、Claude / Codex / Antigravity 的 MCP 插件，以及终端里的 `glasspipe tui`。不需要另开浏览器，也不用额外配大模型 API Key；它对业务仓库只读，数据隔离存在 `~/.glasspipe/`，不会往你的项目目录写入任何文件。
 
 ---
 
@@ -95,7 +95,7 @@ Glasspipe 给代码库维护一张跟着源码走的交互地图：用户从入�
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/surfaces-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/surfaces-light.svg">
-  <img alt="Glasspipe 架构：本机单进程服务连接终端 TUI、IDE 侧边栏与 MCP Apps 对话窗" src="docs/assets/surfaces-light.svg" width="100%">
+  <img alt="Glasspipe 引擎连接终端 TUI、VS Code 与 Cursor 侧边栏及 MCP Apps 对话窗" src="docs/assets/surfaces-light.svg" width="100%">
 </picture>
 </div>
 
@@ -118,7 +118,7 @@ Glasspipe 给代码库维护一张跟着源码走的交互地图：用户从入�
 ### 几个硬边界
 - **不往业务仓库写文件**：所有画布、修改请求和运行记录都按项目存在 `~/.glasspipe/projects/<id>/`，不会产生 `.pipeline/`。
 - **源码读取带沙箱**：源码预览和 `git diff` 严格限制在项目根目录内，拦截 `..`、逃逸软链、`.env*`、`.pem`、`.key`；运行日志中的密钥在落盘前会先打码。
-- **不额外要 API Key**：服务端本身不调用外部大模型，只在本地提取入口和报错线索，画图与改代码都通过 MCP 复用你已经在用的 AI 客户端。
+- **不额外要 API Key**：Glasspipe 本身不调用外部大模型，只直接从代码里提取入口和报错线索，画图与改代码都通过 MCP 复用你已经在用的 AI 客户端。
 
 ---
 
@@ -142,9 +142,9 @@ cd /path/to/your/project
 
 glasspipe tui           # 在当前终端打开实时 2D 画布 TUI
 glasspipe tui --once    # 输出一帧静态画面后退出（适合脚本或非 TTY）
-glasspipe               # 可选：在浏览器打开 http://127.0.0.1:3100/?project=<id>
-glasspipe status        # 查看后台服务状态（不会启动服务）
-glasspipe stop          # 优雅停止共享的后台服务
+glasspipe               # 可选：在浏览器打开
+glasspipe status        # 查看运行状态
+glasspipe stop          # 停止共享后台进程
 ```
 
 如果你在 tmux 里搭配多个命令行 AI 一起干活，推荐直接用 4 窗格：左上主控（65% 高）、左下常驻 `glasspipe tui`（35% 高），右侧上下平分给 Claude Code 和 Codex（各 50% 高）。想看大图时在 TUI 窗格里按 `Ctrl-b z` 放大，看完再按一次还原。
@@ -154,7 +154,7 @@ glasspipe stop          # 优雅停止共享的后台服务
 <h2 id="接入-ai-客户端">接入 AI 客户端</h2>
 
 ### 方式一：`glasspipe setup`
-`glasspipe setup` 会探测本机装了哪些客户端，只改**用户级配置文件**，不会动你的项目目录。它会保留 JSONC / TOML 原有注释和格式，内容一致不重复写，遇到冲突会停下来提示而不是覆盖，写完后还会生成回执文件方便用 `--undo` 撤销。
+`glasspipe setup` 会自动检测已安装的 AI 客户端，只改**用户级配置文件**，不会动你的项目目录。它会保留 JSONC / TOML 原有注释和格式，内容一致不重复写，遇到冲突会停下来提示而不是覆盖，写完后还会生成回执文件方便用 `--undo` 撤销。
 
 ```bash
 glasspipe setup --dry-run                       # 先预览将要修改的文件
@@ -215,7 +215,7 @@ AI 会用虚线「规划中」卡片把模块和分支画出来。你们先对�
 4. AI 领取请求（`REQ-01`），按指定范围改完代码并同步更新地图。回到卡片上点开统一 `git diff`，确认没问题按 `a` 通过，不满意按 `x` 退回。
 
 ### 查看 AI 运行过程或接入自己的测试脚本
-本机跑的 **Claude Code** 和 **Codex CLI** 会自动被采集，聚合成阶段和受影响模块，不用额外配置。如果你想把自己的 E2E 或自动化脚本也接进来，可以用 MCP（`start_run` / `record_span` / `finish_run`）或直接发本机 HTTP 请求：
+**Claude Code** 和 **Codex CLI** 的运行记录会自动采集，聚合成阶段和受影响模块，不用额外配置。如果你想把自己的 E2E 或自动化脚本也接进来，可以用 MCP（`start_run` / `record_span` / `finish_run`）或直接发 HTTP 请求：
 
 ```bash
 INFO=$(glasspipe --no-open --json)

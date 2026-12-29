@@ -33,7 +33,7 @@
 
 Glasspipe는 실제 소스 코드 줄에 연결된 저장소 인터랙티브 맵을 유지합니다. 사용자의 진입점부터 각 오류 분기까지의 흐름, 모듈 간 연결 구조, 그리고 AI 코딩 에이전트가 지금 수정 중인 영역을 바로 확인할 수 있습니다.
 
-별도의 브라우저 창이나 추가 LLM API 키가 필요하지 않습니다. `127.0.0.1`에서 단일 백그라운드 서버를 띄워 터미널(`glasspipe tui`), VS Code / Cursor 사이드바, 또는 AI 채팅 창(MCP Apps `ui://`) 안에서 바로 동작합니다. 대상 저장소는 읽기 전용으로만 접근하고 모든 상태는 `~/.glasspipe/` 아래에 저장하므로 프로젝트 디렉터리에 어떤 파일도 생성하지 않습니다.
+Glasspipe는 이미 쓰고 있는 개발 도구에 바로 꽂아 쓰는 **확장 프로그램 · MCP 플러그인 · 터미널 클라이언트**입니다. VS Code / Cursor 사이드바 확장, Claude / Codex / Antigravity용 MCP 및 MCP Apps 플러그인, 그리고 터미널 `glasspipe tui`로 동작합니다. 별도의 브라우저 창이나 추가 LLM API 키가 필요 없으며, 대상 저장소는 읽기 전용으로만 접근하고 자체 데이터는 `~/.glasspipe/`에 보관해 프로젝트에 어떤 파일도 만들지 않습니다.
 
 ---
 
@@ -95,7 +95,7 @@ Ghostty나 tmux 창 안에서 2D 아키텍처 맵, 사용자 흐름, 실행 현�
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/surfaces-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="../../docs/assets/surfaces-light.svg">
-  <img alt="Glasspipe 구조: 단일 로컬 서버가 터미널 TUI, IDE 사이드바, MCP Apps로 연결" src="../../docs/assets/surfaces-light.svg" width="100%">
+  <img alt="Glasspipe 코어가 터미널 TUI, IDE 사이드바, MCP Apps로 연결되는 구조" src="../../docs/assets/surfaces-light.svg" width="100%">
 </picture>
 </div>
 
@@ -118,7 +118,7 @@ Ghostty나 tmux 창 안에서 2D 아키텍처 맵, 사용자 흐름, 실행 현�
 ### 동작 원칙
 - **저장소 무오염**: 맵, 수정 요청, 실행 기록은 모두 `~/.glasspipe/projects/<id>/`에 프로젝트별로 저장되며 대상 저장소에 `.pipeline/`을 만들지 않습니다.
 - **읽기 전용 샌드박스**: 소스 미리보기와 `git diff`는 프로젝트 루트 내부로 제한되고 `..`, 루트를 벗어나는 심볼릭 링크, `.env*`, `.pem`, `.key` 파일을 차단합니다. 실행 로그의 비밀값은 저장 전 마스킹됩니다.
-- **추가 API 키 불필요**: 서버 자체는 외부 LLM을 호출하지 않습니다. 로컬에서 진입점과 오류 문자열을 추출하고 이미 사용 중인 AI 클라이언트와 MCP로 연결됩니다.
+- **추가 API 키 불필요**: Glasspipe 자체는 외부 LLM을 호출하지 않습니다. 코드에서 진입점과 오류 문자열을 직접 추출하고 이미 사용 중인 AI 클라이언트와 MCP로 연결됩니다.
 
 ---
 
@@ -142,9 +142,9 @@ cd /path/to/your/project
 
 glasspipe tui           # 현재 터미널에서 실시간 2D TUI 실행
 glasspipe tui --once    # 한 프레임만 출력하고 종료 (스크립트/비-TTY용)
-glasspipe               # 선택: 브라우저에서 http://127.0.0.1:3100/?project=<id> 열기
-glasspipe status        # 서버를 띄우지 않고 상태 확인
-glasspipe stop          # 공용 백그라운드 서버 정상 종료
+glasspipe               # 선택: 브라우저에서 열기
+glasspipe status        # 실행 상태 확인
+glasspipe stop          # 공용 엔진 종료
 ```
 
 tmux에서 여러 CLI 에이전트를 함께 쓸 때는 4분할 구성이 편합니다. 왼쪽 위(높이 65%)에 메인 에이전트, 왼쪽 아래(높이 35%)에 `glasspipe tui`, 오른쪽은 위아래 50%씩 Claude Code와 Codex에 배치하고, 큰 지도를 보고 싶을 때 TUI 창에서 `Ctrl-b z`로 전체 화면 확대/복원을 전환하면 됩니다.
@@ -215,7 +215,7 @@ code --install-extension extensions/vscode/glasspipe-1.3.0.vsix
 4. 에이전트가 요청(`REQ-01`)을 가져가 해당 범위만 수정하고 지도를 갱신합니다. 카드에서 통합 `git diff`를 확인한 뒤 승인(`a`)하거나 재수정(`x`)을 요청합니다.
 
 ### 에이전트 실행과 자체 테스트 스크립트 추적하기
-로컬 **Claude Code**와 **Codex CLI** 세션은 별도 설정 없이 자동으로 수집되어 단계와 영향 모듈로 정리됩니다. 자체 E2E 테스트나 스크립트는 MCP(`start_run` / `record_span` / `finish_run`) 또는 로컬 HTTP로 전송할 수 있습니다.
+**Claude Code**와 **Codex CLI** 세션은 별도 설정 없이 자동으로 수집되어 단계와 영향 모듈로 정리됩니다. 자체 E2E 테스트나 스크립트는 MCP(`start_run` / `record_span` / `finish_run`) 또는 HTTP로 전송할 수 있습니다.
 
 ```bash
 INFO=$(glasspipe --no-open --json)
