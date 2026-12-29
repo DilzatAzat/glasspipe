@@ -24,6 +24,7 @@ If the `glasspipe` MCP tools are not available, tell the user to connect it (see
 | The user says | Do |
 |---|---|
 | "画出这个项目的框架图" / "用 Glasspipe 看懂这个项目" | Follow the `map_project` prompt, or the steps in **Map an existing project** below |
+| "展示 Glasspipe 地图" / "在对话里看架构或进度" | Call `show_glasspipe({ project_id, view?, board_id?, node_id? })` (or `project_dir`) to open the interactive inline MCP App viewer (`ui://glasspipe/viewer`; text-only clients receive a summary + URL) |
 | "先梳理一下要做的 X，先画蓝图暂不写代码" | Follow `design_blueprint`, or **Blueprint a new project or feature** |
 | "处理我在地图标的那处" / `/glasspipe_next` | Follow `glasspipe_next`, or **Handle a marked change** |
 | You just changed code in a mapped repo | **Keep the map in sync** (always, without being asked) |
