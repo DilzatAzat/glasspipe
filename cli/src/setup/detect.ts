@@ -2,11 +2,13 @@ import { accessSync, constants, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { absolute, inside, stat, uid, workspaceGuard } from './actions.js';
+import { registeredProjects } from './registry.js';
 import { clients, Conflict, type SetupClientId, type SetupCommandOptions } from './types.js';
 
 export interface Target {
   client: SetupClientId;
   config: string;
+  hooks?: string;
   skill: string;
   detected: boolean;
   binary?: string;
@@ -57,7 +59,13 @@ const skill = (base: string) => join(base, 'skills', 'glasspipe', 'SKILL.md');
 export function context(opts: SetupCommandOptions): Context {
   const home = absolute(opts.homeDir ?? homedir()),
     state = absolute(opts.stateRoot);
-  const checkDestination = workspaceGuard(home);
+  const guard = workspaceGuard(home);
+  const projects = registeredProjects(state);
+  const checkDestination = (path: string) => {
+    guard(path);
+    if (projects.some(({ project_dir }) => inside(project_dir, path)))
+      throw new Conflict('目标位于已登记的项目内');
+  };
   checkDestination(state);
   const isolated = home !== absolute(homedir());
   // Never inherit host config paths or run host binaries when targeting a fixture HOME.
@@ -95,18 +103,27 @@ export function context(opts: SetupCommandOptions): Context {
   };
   if (dirname(home) === home || dirname(state) === state || home === state)
     throw new Conflict('用户目录或状态目录无效');
+  const hookPaths = {
+    codex: join(codex, 'hooks.json'),
+    claude: join(home, '.claude', 'settings.json'),
+    agy: join(gemini, 'config', 'hooks.json'),
+    cursor: undefined,
+  };
   const targets = clients.map((client): Target => {
     const [config, skillPath, names, app, otherConfigs] = layouts[client];
+    const hooks = hookPaths[client];
     const found = binary(env, names);
     const exe = found && (!isolated || opts.execCommand || inside(home, found)) ? found : undefined;
     const appRoots = [join(home, 'Applications'), ...(!isolated ? ['/Applications'] : [])];
     const detected =
       !!exe ||
+      (!!hooks && !!stat(hooks)) ||
       [config, ...otherConfigs].some((p) => !!stat(p)) ||
       appRoots.some((dir) => !!trusted(join(dir, app + '.app'), true));
     return {
       client,
       config,
+      hooks,
       skill: skillPath,
       detected,
       binary: exe,

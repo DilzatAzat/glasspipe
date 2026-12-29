@@ -24,6 +24,7 @@
     "test:tui": "npm run build --prefix cli && node scripts/test-tui.mjs",
     "test:tui-git": "npm run build --prefix cli && node scripts/test-tui-git.mjs",
     "test:git-ops": "npm run build --prefix server && node scripts/test-git-ops.mjs",
+    "test:live-sync": "npm run build:release && node scripts/test-live-sync.mjs",
     "test:v13": "node scripts/test-v13.mjs"
   }
 }

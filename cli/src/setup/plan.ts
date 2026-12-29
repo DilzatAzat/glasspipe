@@ -1,5 +1,6 @@
 import { absolute, digest, read, stat, type Snapshot } from './actions.js';
 import type { Context, Target } from './detect.js';
+import { hookEdits, spliceHooks } from './hooks.js';
 import { hasLegacyEntry, jsonEdit } from './jsonc.js';
 import { tomlEdit } from './toml.js';
 import {
@@ -17,6 +18,7 @@ export interface Change {
   before: Snapshot;
   after: string;
   insertion?: Insertion;
+  hookEdits?: Insertion[];
   native?: string;
 }
 export interface Plan {
@@ -36,6 +38,8 @@ export function validSkill(text: string) {
   );
 }
 export function field(target: Target, kind: SetupAction['kind']) {
+  if (kind === 'hooks')
+    return target.client === 'agy' ? 'glasspipe.Stop+PreInvocation' : 'hooks.Stop+UserPromptSubmit';
   return kind === 'skill'
     ? 'SKILL.md'
     : target.client === 'codex'
@@ -103,8 +107,10 @@ export function plan(ctx: Context, source: string): Plan {
     if (opts.clients ? !opts.clients.includes(client) : !detected) continue;
     const record: ClientSetupResult = { client, detected, status: 'noop', actions: [] };
     result.clients.push(record);
-    for (const kind of ['mcp', 'skill'] as const) {
-      const path = kind === 'mcp' ? target.config : target.skill;
+    for (const kind of ['mcp', 'skill', 'hooks'] as const) {
+      if (kind === 'hooks' && opts.noHooks) continue;
+      const path = kind === 'mcp' ? target.config : kind === 'skill' ? target.skill : target.hooks;
+      if (!path) continue;
       const action: SetupAction = { kind, path, field: field(target, kind), status: 'noop' };
       record.actions.push(action);
       try {
@@ -117,6 +123,15 @@ export function plan(ctx: Context, source: string): Plan {
               throw new Conflict('Antigravity 旧配置已有 glasspipe，请确认迁移，未双写');
           }
           change = configChange(ctx, target, action, before);
+        } else if (kind === 'hooks') {
+          const text = before.hash === null ? '{}\n' : before.text;
+          const edits = hookEdits(ctx, target, text);
+          if (edits.length) {
+            checkBusy(path);
+            const after = spliceHooks(text, edits);
+            if (hookEdits(ctx, target, after).length) throw new Conflict('新钩子校验失败');
+            change = { target, action, before, after, hookEdits: edits };
+          }
         } else {
           if (before.hash && before.hash !== hash) throw new Conflict('已有同名或用户修改过的 Skill');
           const alternate = client === 'cursor' ? shared : target.legacySkill;

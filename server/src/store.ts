@@ -61,6 +61,8 @@ export class StoreError extends Error {}
 
 /** Write attempted on the read-only demo project. */
 export class ReadOnlyError extends StoreError {
+  readonly status = 403;
+  readonly code = 'DEMO_READ_ONLY';
   constructor() {
     super('Demo project is read-only');
   }
@@ -193,6 +195,30 @@ export class BoardStore {
         revision: this.rev,
         value,
       };
+    });
+  }
+
+  /** A deletion has no surviving target board; unlink its callers in the same transaction. */
+  async deleteBoard(boardId: string) {
+    if (this.readOnly) throw new ReadOnlyError();
+    return this.lock.run(async () => {
+      if (!Object.hasOwn(this.state.boards, boardId)) throw new StoreError(`Board "${boardId}" not found`);
+      const draft = this.snapshot();
+      delete draft.boards[boardId];
+      const now = new Date().toISOString();
+      let cleared_links = 0;
+      for (const board of Object.values(draft.boards)) {
+        for (const node of board.nodes) {
+          if (node.child_board_id !== boardId) continue;
+          node.child_board_id = null;
+          node.updated_at = board.updated_at = now;
+          cleared_links++;
+        }
+      }
+      await this.writeToDisk(draft);
+      this.state = draft;
+      this.rev += 1;
+      return { board_id: boardId, revision: this.rev, cleared_links, remaining_boards: Object.keys(draft.boards).length };
     });
   }
 

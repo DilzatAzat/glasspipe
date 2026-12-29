@@ -357,7 +357,10 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
     if (mode === 'legacy') {
       const ctx = manager.active();
       if (pathname === '/health' && req.method === 'GET') return health(res);
-      if (pathname === '/api/boards' && req.method === 'GET') return sendJson(res, 200, manager.snapshot());
+      if (pathname === '/api/boards' && req.method === 'GET') {
+        if (searchParams.get('refresh') === '1' && !ctx.isDemo) await manager.refresh(ctx, true);
+        return sendJson(res, 200, manager.snapshot(ctx));
+      }
       if (pathname === '/api/activity' && req.method === 'GET') {
         return sendJson(res, 200, { activity: ctx.watcher?.current() ?? null });
       }
@@ -413,6 +416,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
         const id = queryId === undefined ? manager.defaultProjectId() : queryId;
         const lease = await manager.acquire(id, 'request');
         try {
+          if (searchParams.get('refresh') === '1' && !lease.ctx.isDemo) await manager.refresh(lease.ctx, true);
           return sendJson(res, 200, manager.publishedSnapshot(lease.ctx));
         } finally {
           lease.release();

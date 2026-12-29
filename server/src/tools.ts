@@ -907,6 +907,23 @@ export function createMcpServer(manager: ProjectManager, scope: McpScope = {}): 
   );
 
   server.registerTool(
+    'delete_board',
+    {
+      title: 'Delete board',
+      description: 'Delete a retired board and clear all links to it on other boards. Does not delete source files.',
+      inputSchema: { project_id: projectId.optional(), board_id: z.string().min(1) },
+      annotations: { destructiveHint: true, readOnlyHint: false },
+    },
+    (args) => guarded(async () => {
+      const ctx = await pinWritable(args.project_id);
+      const result = await ctx.store.deleteBoard(args.board_id);
+      await manager.commit('delete_board', ctx, result);
+      const { cleared_links, remaining_boards } = result;
+      return ok({ ok: true, project_id: ctx.id, deleted_board_id: args.board_id, cleared_links, remaining_boards });
+    }),
+  );
+
+  server.registerTool(
     'check_drift',
     {
       title: 'Check drift',

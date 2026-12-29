@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { absolute, atomic, digest, read, type Snapshot } from './actions.js';
 import type { Context, Target } from './detect.js';
+import { hookEdits, spliceHooks } from './hooks.js';
 import { parseObject, removeNative } from './jsonc.js';
 import { checkBusy, editor, entry, field, validSkill, type Change } from './plan.js';
 import { Conflict, reason, type ClientSetupResult, type SetupAction, type SetupClientId } from './types.js';
@@ -15,6 +16,7 @@ export interface RecordEntry {
   status: 'pending' | 'applied' | 'partial' | 'rolled_back' | 'undone' | 'failed';
   beforeHash: string | null;
   afterHash: string;
+  spans?: { at: number; length: number }[];
   offset?: number;
   length?: number;
   dropGroup?: boolean;
@@ -38,6 +40,8 @@ export function describe(change: Change): RecordEntry {
     afterHash: digest(after),
     offset: insertion?.at,
     length: insertion?.text.length,
+    spans: change.hookEdits?.map(({ at, text }) => ({ at, length: text.length })),
+    inverseHash: change.hookEdits ? digest(before.hash === null ? '{}\n' : before.text) : undefined,
   };
 }
 
@@ -83,9 +87,10 @@ function load(ctx: Context) {
     const t = ctx.targets.find((t) => t.client === item?.client);
     if (
       !t ||
-      !['mcp', 'skill'].includes(item.kind) ||
+      !['mcp', 'skill', 'hooks'].includes(item.kind) ||
+      (item.kind === 'hooks' && !t.hooks) ||
       item.field !== field(t, item.kind) ||
-      item.path !== (item.kind === 'skill' ? t.skill : t.config) ||
+      item.path !== (item.kind === 'skill' ? t.skill : item.kind === 'hooks' ? t.hooks : t.config) ||
       seen.has(item.path) ||
       !['create', 'insert', 'native'].includes(item.operation) ||
       !['pending', 'applied', 'partial', 'rolled_back', 'undone', 'failed'].includes(item.status) ||
@@ -108,6 +113,36 @@ function inverse(ctx: Context, target: Target, item: RecordEntry, now: Snapshot)
     return null;
   }
   checkBusy(item.path);
+  if (item.kind === 'hooks') {
+    const created = item.beforeHash === null;
+    if (
+      item.operation !== (created ? 'create' : 'insert') ||
+      !Array.isArray(item.spans) ||
+      !item.spans.length ||
+      item.spans.length > 2
+    )
+      invalid();
+    // Undo in reverse order so offsets are relative to the original file.
+    let previous = now.text;
+    for (const { at, length } of [...item.spans].reverse()) {
+      if (
+        !Number.isSafeInteger(at) ||
+        !Number.isSafeInteger(length) ||
+        at < 0 ||
+        length < 1 ||
+        at + length > previous.length
+      )
+        invalid();
+      previous = previous.slice(0, at) + previous.slice(at + length);
+    }
+    if (
+      digest(previous) !== item.inverseHash ||
+      (created ? previous !== '{}\n' : item.inverseHash !== item.beforeHash)
+    )
+      invalid();
+    if (spliceHooks(previous, hookEdits(ctx, target, previous)) !== now.text) invalid();
+    return created ? null : previous;
+  }
   const edit = editor(target),
     server = entry(ctx, target);
   if (edit(now.text, server)) invalid();
