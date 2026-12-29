@@ -1,21 +1,9 @@
 import { badges, labels, marks, status, track, views } from './model.js';
 import type { State } from './state.js';
-import { displayWidth, stripAnsi, truncateWidth, wrapWidth } from './width.js';
+import { displayWidth, stripAnsi } from './width.js';
+import { clamp, cyan, dim, fit, gold, green, line, paint, pad, red, selected, wrap, type Line } from './paint.js';
+import { gitBadge, gitBody, gitContext, gitHints, gitModal, hintRects } from './gitView.js';
 
-type Line = { text: string; tone?: string };
-const cyan = '1;36',
-  dim = '90',
-  green = '32',
-  red = '31',
-  selected = '1;30;46',
-  gold = '33';
-const line = (text: string, tone?: string): Line => ({ text, tone });
-// Project data (including diff and tool output) is text, never terminal control input.
-function clean(s: string) {
-  return stripAnsi(s)
-    .replace(/\t/g, '  ')
-    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ');
-}
 // The canvas may style cells with SGR, but never let other terminal commands
 // (including a stray newline in a label) cross the output boundary.
 function canvasLine(value: string, width: number, color: boolean) {
@@ -23,10 +11,6 @@ function canvasLine(value: string, width: number, color: boolean) {
   if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(plain)) return fit(value, width);
   return value;
 }
-const fit = (s: string, width: number) => truncateWidth(clean(s), width);
-const wrap = (s: string, width: number, tone?: string) =>
-  wrapWidth(clean(s), width).map((t) => line(t, tone));
-const clamp = (n: number, end: number) => Math.max(0, Math.min(n, end));
 
 function detail(s: State, width: number): Line[] {
   const { row, data } = s;
@@ -89,7 +73,7 @@ function detail(s: State, width: number): Line[] {
 }
 
 const help = [
-  '1 工作白盒   2 用户全流程   3 系统架构',
+  '1 工作白盒   2 用户全流程   3 系统架构   4 Git',
   'Tab 切换视图    ←↑↓→ / hjkl 选卡片',
   'HJKL 平移画布    空格 / z 折叠或展开分支',
   'Enter 下钻、跳转模块或查看详情',
@@ -102,13 +86,28 @@ const help = [
   'r 提要求    Tab 切换提示范围    Enter 提交',
   'n 切换待确认项    a 确认通过    x 还要再改',
   '/ 全局搜索    Enter 查找或跳转    退格编辑',
+  'f 文件树：Tab 按模块 / 按目录    / 过滤    m 跳到模块',
+  '4 Git：Tab 或 b / l 切换 变更 · 分支 · 日志',
+  's / 空格 暂存或取消（分组头 = 整个模块）    S 全部',
+  'c 提交    u 丢弃改动    P 推送（都会先确认）',
+  'Enter 跳到模块或切换分支    t 切换已暂存 / 未暂存差异',
+  'J / K 或滚轮 滚动右侧差异    底栏提示可点击',
   'R 重新扫描    ? 帮助    q / Ctrl-C 退出',
 ];
 function modalLines(s: State, width: number, height: number) {
   const p = s.panel;
   let title = '详情',
     body: Line[] = [];
-  if (p?.kind === 'help') {
+  const workbench = gitModal(s, width, height);
+  if (workbench) {
+    title = workbench.title;
+    body = workbench.body;
+    // The tree keeps its own selection in view and the commit box its cursor: never paged.
+    if (p?.kind === 'tree' || workbench.fixed) {
+      s.maxScroll = s.scroll = 0;
+      return [line(title, cyan), ...body.slice(0, Math.max(1, height - 1))];
+    }
+  } else if (p?.kind === 'help') {
     title = '快捷键';
     body = help.flatMap((h) => wrap(h, width));
   } else if (p?.kind === 'compose' || p?.kind === 'search') {
@@ -183,28 +182,36 @@ function modalLines(s: State, width: number, height: number) {
   return [line(counter + title, cyan), ...body.slice(start, start + room)];
 }
 
-function paint(value: string, tone: string | undefined, color: boolean) {
-  return color && tone ? `\x1b[${tone}m${value}\x1b[0m` : value;
-}
-function pad(value: string, width: number, fill = ' ') {
-  const text = fit(value, width);
-  return text + fill.repeat(Math.max(0, width - displayWidth(text)));
-}
 
 function header(s: State, width: number, color: boolean) {
   const statusText = s.data.is_demo ? '示例只读' : !color ? '快照' : s.connected ? '● 实时' : '○ 重连中';
-  const short = { work: '工作', journey: '流程', arch: '架构' };
+  const short: Record<string, string> = { work: '工作', journey: '流程', arch: '架构' };
+  // The three map tabs keep their right-aligned places; the Git tab sits just left of them
+  // and carries the branch badge, taking room only from the project name.
   const tabs = views.map((view, i) => {
     const name = width < 40 ? '' : width < 64 && view !== s.view ? short[view] : labels[view];
     return `${view === s.view ? '▸' : ' '}[${i + 1}${name ? ' ' + name : ''}]`;
   });
   const space = Math.max(0, width - displayWidth(tabs.join('')));
   const brand = space >= 18 ? 'Glasspipe │ ' : space >= 10 ? 'GP │ ' : '';
-  const room = space - displayWidth(brand + statusText) - 1;
-  const prefix = pad(brand + (room > 0 ? fit(s.data.project_name, room) + ' ' : '') + statusText, space);
-  let text = paint(prefix, cyan, color),
-    x = space;
+  const marker = s.view === 'git' ? '▸' : ' ';
+  // A failed refresh keeps the last status visible but says it may be out of date.
+  const badge = gitBadge(s.git.status) + (s.git.status?.is_git && s.gitStale ? ' (过期)' : '');
+  const fixed = displayWidth(brand + statusText) + 1;
+  const git = [`Git${badge ? ' ' + badge : ''}`, 'Git', '']
+    .map((label) => `${marker}[4${label ? ' ' + label : ''}]`)
+    .find((tab, i, all) => i === all.length - 1 || space - fixed - displayWidth(tab) >= 8);
+  const gitText = git && space - fixed - displayWidth(git) >= 0 ? git : '';
+  const gitWidth = displayWidth(gitText);
+  const room = space - fixed - gitWidth;
+  const prefix = pad(brand + (room > 0 ? fit(s.data.project_name, room) + ' ' : '') + statusText, space - gitWidth);
+  let text = paint(prefix, cyan, color);
   s.tabs = [];
+  if (gitText) {
+    s.tabs.push({ x: space - gitWidth, y: 0, width: gitWidth, height: 1, view: 'git' });
+    text += paint(gitText, s.view === 'git' ? selected : badge ? gold : dim, color);
+  }
+  let x = space;
   for (const [i, tab] of tabs.entries()) {
     const visible = fit(tab, width - x);
     const size = displayWidth(visible);
@@ -217,6 +224,7 @@ function header(s: State, width: number, color: boolean) {
 
 function context(s: State, width: number, arrows: string, color: boolean) {
   s.backButton = undefined;
+  if (s.view === 'git') return gitContext(s, width, color);
   let text: string;
   if (s.stack.length > 1) {
     s.backButton = { x: 0, y: 1, width: 2, height: 1 };
@@ -278,7 +286,20 @@ function keyHints(s: State, width: number) {
         : '? 帮助  q 退出';
 }
 
-function footer(s: State, width: number, color: boolean) {
+function footer(s: State, width: number, color: boolean, y: number) {
+  s.footerHits = [];
+  const p = s.panel;
+  // The workbench footer keeps its buttons: a message takes the left side instead.
+  if (s.view === 'git' || p?.kind === 'tree' || p?.kind === 'commit' || p?.kind === 'confirm') {
+    const g = gitHints(s, width);
+    const message = s.notice;
+    // A long message wins over the buttons on a narrow screen.
+    const keys = message && displayWidth(message) + 12 > width - displayWidth(g.hints) ? '' : fit(g.hints, width);
+    const room = width - displayWidth(keys);
+    s.footerHits = keys ? hintRects(keys, room, y) : [];
+    const left = paint(pad(message || g.summary, Math.max(0, room - (keys ? 1 : 0))), message ? gold : undefined, color);
+    return left + (keys && room ? ' ' : '') + paint(keys, cyan, color);
+  }
   if (s.notice) return paint(fit(s.notice, width), gold, color);
   const preview = s.previewRun;
   if (preview && !s.panel)
@@ -312,6 +333,8 @@ function footer(s: State, width: number, color: boolean) {
         : keyHints(s, width);
   const keys = fit(hints, width);
   const room = width - displayWidth(keys);
+  // Map footer hints are buttons too (v 源码, g 差异, r 提要求, …), except while editing.
+  if (!s.editing && !p) s.footerHits = hintRects(keys, room, y);
   return pad(summary, Math.max(0, room - 1)) + (room ? ' ' : '') + paint(keys, cyan, color);
 }
 
@@ -359,6 +382,18 @@ export function render(s: State, cols: number, rows: number, color = false): str
   const h = Math.min(rows - 2, Math.round(rows * 0.84));
   s.modalTooSmall = w < 8 || h < 3;
   const height = Math.max(0, rows - 3);
+  if (s.view === 'git') {
+    s.canvas(cols, height, color);
+    const out = [header(s, cols, color), context(s, cols, '', color), ...gitBody(s, cols, height, color)];
+    while (out.length < rows - 1) out.push('');
+    out.length = Math.max(0, rows - 1);
+    out.push(footer(s, cols, color, rows - 1));
+    s.modal = undefined;
+    if (s.panel && s.modalTooSmall) {
+      if (rows > 0) out[rows - 1] = paint(fit('窗口太小，按 Esc 关闭', cols), gold, color);
+    } else if (s.panel) overlay(s, out, cols, color, Math.min(cols - 2, Math.round(cols * 0.84)), Math.min(rows - 2, Math.round(rows * 0.84)));
+    return out.slice(0, rows);
+  }
   const frame = height && cols ? s.canvas(cols, height, color) : undefined;
   const can = frame?.canScroll;
   const arrows = [can?.left && '◂', can?.right && '▸', can?.up && '▴', can?.down && '▾']
@@ -375,7 +410,7 @@ export function render(s: State, cols: number, rows: number, color = false): str
   for (let i = 0; i < height; i++) {
     out.push(frame ? canvasLine(frame.lines[i], cols, color) : fit(empty[i - 1] || '', cols));
   }
-  out.push(footer(s, cols, color));
+  out.push(footer(s, cols, color, rows - 1));
   s.modal = undefined;
   if (s.panel && s.modalTooSmall) {
     if (rows > 0) out[rows - 1] = paint(fit('窗口太小，按 Esc 关闭', cols), gold, color);

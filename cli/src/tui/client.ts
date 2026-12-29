@@ -1,9 +1,24 @@
 import { request } from 'node:http';
 import WebSocket from 'ws';
 import { CliError, host, origin } from '../control.js';
-import type { Snapshot, Source, Draft, Diff, Hit, Mark, Preview } from './model.js';
+import type {
+  Snapshot,
+  Source,
+  Draft,
+  Diff,
+  Hit,
+  Mark,
+  Preview,
+  FileTree,
+  GitBranches,
+  GitDiff,
+  GitLog,
+  GitStatus,
+} from './model.js';
 
 const maxResponseBytes = 32 * 1024 * 1024;
+const indexWrite = 35_000;
+const longWrite = 125_000;
 
 export class ApiError extends Error {
   constructor(
@@ -30,9 +45,10 @@ export class Client {
     params: Record<string, string> = {},
     method = 'GET',
     body?: object,
+    timeout = 15000,
   ): Promise<T> {
     const query = new URLSearchParams({ ...params, project_id: this.project });
-    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15000)]);
+    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(timeout)]);
     return new Promise((resolve, reject) => {
       const req = request(
         `${origin(this.port)}${path}?${query}`,
@@ -104,6 +120,60 @@ export class Client {
   }
   rescan() {
     return this.json<{ seq: number }>('/api/projects/rescan', {}, 'POST', {});
+  }
+
+  // ---- Git workbench and file tree (V1.5). Every write returns the fresh status. ----
+  gitStatus() {
+    return this.json<GitStatus>('/api/git/status');
+  }
+  gitDiff(target: { path?: string; staged?: boolean; commit?: string }) {
+    return this.json<GitDiff>('/api/git/diff', {
+      ...(target.path && { path: target.path }),
+      ...(target.staged !== undefined && { staged: target.staged ? '1' : '0' }),
+      ...(target.commit && { commit: target.commit }),
+    });
+  }
+  gitBranches() {
+    return this.json<GitBranches>('/api/git/branches');
+  }
+  gitLog(limit = 25) {
+    return this.json<GitLog>('/api/git/log', { limit: String(limit) });
+  }
+  tree() {
+    return this.json<FileTree>('/api/tree');
+  }
+  // Write timeouts outlast the service's own (30 s for index writes, 120 s for commit, checkout
+  // and push), so the service always answers first: success, failure or "result unknown".
+  gitStage(target: { paths?: string[]; all?: boolean }) {
+    return this.json<{ status: GitStatus }>('/api/git/stage', {}, 'POST', target, indexWrite);
+  }
+  gitUnstage(target: { paths?: string[]; all?: boolean }) {
+    return this.json<{ status: GitStatus }>('/api/git/unstage', {}, 'POST', target, indexWrite);
+  }
+  gitDiscard(path: string, untracked: boolean) {
+    return this.json<{ status: GitStatus }>(
+      '/api/git/discard',
+      {},
+      'POST',
+      { path, ...(untracked && { untracked: true }) },
+      indexWrite,
+    );
+  }
+  gitCommit(message: string) {
+    return this.json<{ hash: string; subject: string; status: GitStatus }>(
+      '/api/git/commit',
+      {},
+      'POST',
+      { message },
+      longWrite,
+    );
+  }
+  gitCheckout(branch: string) {
+    return this.json<{ status: GitStatus }>('/api/git/checkout', {}, 'POST', { branch }, longWrite);
+  }
+  /** The service pushes only if the branch and HEAD still match what the user confirmed (else 409). */
+  gitPush(expected: { expected_branch: string; expected_head: string | null }) {
+    return this.json<{ output: string; status: GitStatus }>('/api/git/push', {}, 'POST', expected, longWrite);
   }
 }
 

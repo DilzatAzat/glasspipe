@@ -1,4 +1,5 @@
 import type { Board, Run, Snapshot, View } from './model.js';
+import type { ChangeCounts } from './git.js';
 
 export type NavDir = 'up' | 'down' | 'left' | 'right';
 
@@ -62,6 +63,8 @@ export interface ArchSceneInput {
   snapshot: Snapshot;
   board: Board;
   selectedId?: string;
+  /** Uncommitted files per `board_id:node_id` (card badges ✎N / ●N). */
+  changes?: ChangeCounts;
   viewportWidth: number;
   viewportHeight: number;
 }
@@ -70,6 +73,7 @@ export interface JourneySceneInput {
   snapshot: Snapshot;
   board: Board;
   selectedId?: string;
+  changes?: ChangeCounts;
   collapsedIds: ReadonlySet<string>;
   viewportWidth: number;
   viewportHeight: number;

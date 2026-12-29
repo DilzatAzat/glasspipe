@@ -9,7 +9,7 @@ import type { SetupClientId } from './setup/index.js';
 const usage = `glasspipe [dir] [--no-open] [--json] [--port N]
 glasspipe status | stop [--json]
 glasspipe mcp [--port N]
-glasspipe tui [dir] [--port N] [--view work|journey|arch] [--once] [--width N] [--height N]
+glasspipe tui [dir] [--port N] [--view work|journey|arch|git] [--once] [--width N] [--height N]
 glasspipe setup [--client codex,claude,cursor,agy] [--dry-run] [--yes] [--json] [--undo receipt]`;
 function invalid(): never {
   throw new CliError(2, usage);
@@ -88,7 +88,8 @@ async function main(args: string[]) {
   switch (command) {
     case 'tui': {
       const { view, once } = values;
-      if (view !== undefined && view !== 'work' && view !== 'journey' && view !== 'arch') invalid();
+      if (view !== undefined && view !== 'work' && view !== 'journey' && view !== 'arch' && view !== 'git')
+        invalid();
       const size = (raw?: string) => {
         if (raw === undefined) return;
         if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 4096) invalid();

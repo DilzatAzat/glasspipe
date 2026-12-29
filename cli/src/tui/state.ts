@@ -4,6 +4,22 @@ import type { Key, Mouse } from './input.js';
 import type { CanvasScene, HitRect, HitTarget, NavDir, RenderedViewport } from './canvasTypes.js';
 import { buildArchScene, buildJourneyScene, buildWorkScene, focusScroll, neighborOf } from './layout.js';
 import {
+  changeRows,
+  fullyStaged,
+  gitState,
+  gitTabs,
+  hasWorkingChange,
+  moduleChanges,
+  primaryModule,
+  treeFiles,
+  treeRows,
+  type ChangeCounts,
+  type ChangeRow,
+  type GitTab,
+  type TreePanel,
+  type TreeRow,
+} from './git.js';
+import {
   dimension,
   initialView,
   mapRows,
@@ -23,6 +39,10 @@ import {
   type Source,
   type Step,
   type View,
+  type GitFileEntry,
+  type GitStatus,
+  type ModuleRef,
+  tabViews,
 } from './model.js';
 
 type Rect = Omit<HitRect, 'target'>;
@@ -53,6 +73,8 @@ type Panel =
       data?: Preview;
       focusWidth?: number;
       standalone?: boolean;
+      /** Panel to return to on Esc (the file tree). */
+      parent?: Panel;
     }
   | {
       kind: 'diff';
@@ -62,8 +84,43 @@ type Panel =
       review?: Mark;
       data?: Diff;
       standalone?: boolean;
-    };
+      parent?: Panel;
+    }
+  | TreePanel
+  | { kind: 'commit'; text: string }
+  | {
+      kind: 'confirm';
+      action: 'discard';
+      path: string;
+      untracked: boolean;
+      /** What the file looked like when the user was asked (`XY`). */
+      code: string;
+      branch: string | null;
+      head: string | null;
+    }
+  | { kind: 'confirm'; action: 'push'; branch: string; head: string | null };
+const lostWrite = '未收到确认，请核对最新状态；未自动重试';
+const gitCodes: Record<string, string> = {
+  NOT_A_GIT_REPO: '当前项目不是 Git 仓库',
+};
+const unsupported = '项目服务暂不支持 Git 工作台，请更新 glasspipe 后重试';
+/** The service answers an unknown route with `Not found: <METHOD> <path>`. */
+const missingRoute = (e: ApiError) => e.status === 404 && /^Not found: [A-Z]+ \//.test(e.message);
+function gitError(e: unknown) {
+  if (e instanceof ApiError) {
+    // Only a missing route means an older service; a 404 for a commit or file is real.
+    if (missingRoute(e)) return unsupported;
+    return gitCodes[e.code] ?? e.message;
+  }
+  return e instanceof Error ? e.message : '请求失败';
+}
+const validStatus = (v: unknown): v is GitStatus =>
+  !!v && typeof v === 'object' && typeof (v as GitStatus).is_git === 'boolean' && Array.isArray((v as GitStatus).files ?? []);
 const readOnly = '示例项目只读，无法修改。';
+/** Paths to unstage: a staged rename also unstages its original path (its staged deletion). */
+function unstagePaths(files: GitFileEntry[]) {
+  return [...new Set(files.flatMap((f) => (f.index === 'R' && f.orig_path ? [f.path, f.orig_path] : [f.path])))];
+}
 const cycle = (index: number, delta: number, size: number) => (index + delta + size) % size;
 const message = (e: unknown) => (e instanceof Error ? e.message : '请求失败');
 
@@ -77,6 +134,21 @@ export class State {
     return this.collapsed.get(id)!;
   }
   tabs: (Rect & { view: View })[] = [];
+  /** Clickable footer hints, filled by the renderer. */
+  footerHits: (Rect & { key: Key })[] = [];
+  git = gitState();
+  /** Called after background work (Git status, previews) so the terminal can repaint. */
+  changed?: () => void;
+  private gitTimer?: NodeJS.Timeout;
+  /** Bumped by every status read and every write: an older read never lands afterwards. */
+  private gitToken = 0;
+  private previewToken = 0;
+  /** Bumped by every fresh status: file diff previews read before it are out of date. */
+  private statusEpoch = 0;
+  /** The last status read failed: what is on screen may be out of date. */
+  gitStale = false;
+  private changeCache?: { status?: GitStatus; boards: Snapshot['boards']; rows: ChangeRow[]; counts: ChangeCounts };
+  private treeCache?: { key: unknown[]; rows: TreeRow[] };
   backButton?: Rect;
   modal?: { box: Rect; close: Rect };
   private lastClick?: { key: string; time: number };
@@ -145,10 +217,45 @@ export class State {
     return planned(this.data, board, node) ? '实现该规划模块' : '整个步骤';
   }
   get editing() {
+    const p = this.panel;
     return (
       !this.modalTooSmall &&
-      (this.panel?.kind === 'compose' || (this.panel?.kind === 'search' && !this.panel.hits))
+      (p?.kind === 'compose' ||
+        p?.kind === 'commit' ||
+        (p?.kind === 'tree' && p.filtering) ||
+        (p?.kind === 'search' && !p.hits))
     );
+  }
+  private get gitApi(): Partial<Client> {
+    return this.api;
+  }
+  private get changeState() {
+    const status = this.git.status;
+    const c = this.changeCache;
+    if (c && c.status === status && c.boards === this.data.boards) return c;
+    return (this.changeCache = {
+      status,
+      boards: this.data.boards,
+      rows: changeRows(status, this.data.boards),
+      counts: moduleChanges(status),
+    });
+  }
+  /** 变更 list: module group headers followed by their files. */
+  get gitChanges() {
+    return this.changeState.rows;
+  }
+  /** Uncommitted file counts per map card (empty until Git status is known). */
+  get gitCounts() {
+    return this.changeState.counts;
+  }
+  get treeList(): TreeRow[] {
+    const p = this.panel;
+    if (p?.kind !== 'tree') return [];
+    const key = [p.data, this.git.status, this.data, p.mode, p.filter, [...p.folded].join('\n')];
+    if (this.treeCache && this.treeCache.key.every((v, i) => v === key[i])) return this.treeCache.rows;
+    const rows = treeRows(treeFiles(p.data, this.data, this.git.status), p.mode, p.filter, p.folded, this.data.boards);
+    this.treeCache = { key, rows };
+    return rows;
   }
   private show(panel?: Panel) {
     if (this.panel?.kind === 'compose') {
@@ -205,14 +312,18 @@ export class State {
       this.resetCamera();
       this.notice = restart ? '已重新连接，数据已刷新' : '列表已更新';
     }
+    // Snapshots and activity frames follow edits on disk: refresh the Git marks soon.
+    this.scheduleGit();
   }
-  private switchTo(view: View) {
+  /** Entering the Git workbench resolves once its first status and list are read. */
+  private switchTo(view: View): Promise<void> | undefined {
     this.resetCamera();
     this.view = view;
     this.stack = [];
     this.reviewId = this.activeRun = undefined;
     this.show();
     this.rebuild();
+    if (view === 'git') return this.enterGit();
   }
   private jump(boardId: string, nodeId: string) {
     const board = this.data.boards[boardId];
@@ -241,7 +352,15 @@ export class State {
     this.rebuild(this.stack.at(-1)?.selected);
   }
   private back() {
-    if (this.panel) this.show();
+    const p = this.panel;
+    if (p?.kind === 'tree' && (p.filtering || p.filter)) {
+      p.filtering = false;
+      p.filter = '';
+      p.index = 0;
+      return;
+    }
+    if (p && (p.kind === 'file' || p.kind === 'diff') && p.parent) this.show(p.parent);
+    else if (p) this.show();
     else if (this.stack.length > 1) {
       this.stack.pop();
       this.resetCamera();
@@ -265,7 +384,7 @@ export class State {
     }
     const board = this.board;
     if (!board?.nodes.length) return;
-    const input = { ...size, board, selectedId: this.row?.node?.id };
+    const input = { ...size, board, selectedId: this.row?.node?.id, changes: this.gitCounts };
     return this.view === 'arch' && board.view_mode !== 'tree'
       ? buildArchScene(input)
       : buildJourneyScene({ ...input, collapsedIds: this.collapsedIds });
@@ -410,13 +529,24 @@ export class State {
       this.rebuild();
     } else this.show({ kind: 'detail' });
   }
-  private mouse({ action, col, row }: Mouse) {
+  private async mouse({ action, col, row }: Mouse) {
     if (col < 0 || col >= this.width || row < 0 || row >= this.height + 3) return;
     if (action !== 'click') {
       const horizontal = action === 'wheelLeft' || action === 'wheelRight';
       const delta = action === 'wheelUp' || action === 'wheelLeft' ? -3 : 3;
       const p = this.panel;
       if (p && horizontal) return;
+      if (p?.kind === 'tree') {
+        p.index = Math.max(0, Math.min(p.index + Math.sign(delta), this.treeList.length - 1));
+        return;
+      }
+      if (!p && this.view === 'git') {
+        if (horizontal) return;
+        const pane = this.git.pane;
+        if (pane && contains(pane, col, row)) this.git.diffScroll = Math.max(0, Math.min(this.git.diffScroll + delta, this.git.diffMax));
+        else return this.gitMove(Math.sign(delta));
+        return;
+      }
       if (p?.kind === 'search' && p.hits) p.index = Math.max(0, Math.min(p.index + delta, p.hits.length - 1));
       else if (p) this.scroll = Math.max(0, Math.min(this.scroll + delta, this.maxScroll));
       else {
@@ -427,7 +557,22 @@ export class State {
       }
       return;
     }
-    if (this.panel) {
+    // Footer hints are buttons: a click sends the key they name. Map panels keep their
+    // click-outside-to-close behaviour; the workbench's own overlays take the click.
+    const p = this.panel;
+    const hint = this.footerHits.find((h) => contains(h, col, row));
+    if (hint && (!p || p.kind === 'tree' || p.kind === 'commit' || p.kind === 'confirm'))
+      return this.handle(hint.key);
+    if (p?.kind === 'tree' && this.modal && contains(this.modal.box, col, row) && !contains(this.modal.close, col, row)) {
+      const hit = p.hits[row - this.modal.box.y - 1];
+      if (hit === 'mode') return this.treeMode(p);
+      if (typeof hit !== 'number') return;
+      const again = p.index === hit;
+      p.index = hit;
+      if (again) return this.treeKey(p, 'enter');
+      return;
+    }
+    if (p) {
       if (this.modal && (!contains(this.modal.box, col, row) || contains(this.modal.close, col, row)))
         this.show();
       return;
@@ -435,6 +580,7 @@ export class State {
     this.notice = '';
     const tab = this.tabs.find((t) => contains(t, col, row));
     if (tab) return this.switchTo(tab.view);
+    if (this.view === 'git') return this.gitClick(col, row);
     if (this.backButton && contains(this.backButton, col, row)) return this.back();
     if (row < 2 || row >= this.height + 2) return;
     if (!this.scene || !this.viewport) this.canvas(this.width, this.height, false);
@@ -464,7 +610,7 @@ export class State {
     kind: 'file' | 'diff',
     sources: Source[],
     index = 0,
-    options: { review?: Mark; base?: string; standalone?: boolean } = {},
+    options: { review?: Mark; base?: string; standalone?: boolean; parent?: Panel } = {},
   ) {
     if (!sources.length) {
       this.notice = '此步骤还没有关联文件';
@@ -472,7 +618,7 @@ export class State {
     }
     const p: Panel =
       kind === 'file'
-        ? { kind, sources, index, standalone: options.standalone }
+        ? { kind, sources, index, standalone: options.standalone, parent: options.parent }
         : { kind, sources, index, ...options };
     this.show(p);
     try {
@@ -599,16 +745,30 @@ export class State {
     }
   }
 
-  async handle(key: Key) {
+  async handle(key: Key): Promise<void> {
     if (typeof key === 'object' && 'kind' in key) return this.mouse(key);
     if (key === 'esc') {
       this.back();
       return;
     }
     if (this.panel && this.modalTooSmall) return;
+    const open = this.panel;
+    if (open?.kind === 'commit' || (open?.kind === 'tree' && open.filtering)) return this.gitEdit(open, key);
     if (this.editing) return this.edit(key);
     if (typeof key === 'object' && key.paste) return;
     const k = typeof key === 'string' ? key : key.text;
+    // Like the map views: a new key replaces the last message with the key hints.
+    if (open?.kind === 'confirm' || open?.kind === 'tree' || k === '4' || k === 'f' || (this.view === 'git' && !open))
+      this.notice = '';
+    if (open?.kind === 'confirm') {
+      if (k === 'y' || k === 'Y') return this.confirm(open);
+      if (k === 'n' || k === 'N') this.show();
+      return;
+    }
+    if (open?.kind === 'tree') return this.treeKey(open, k);
+    if (k === '4') return this.switchTo('git');
+    if (k === 'f' && (!open || open.kind === 'help' || open.kind === 'detail')) return this.openTree();
+    if (this.view === 'git' && !open && (await this.gitKey(k))) return;
     const delta =
       k === 'up' || k === 'k'
         ? -1
@@ -635,7 +795,7 @@ export class State {
       }
     }
     if (k === 'tab' || ['1', '2', '3'].includes(k)) {
-      this.switchTo(views[k === 'tab' ? cycle(views.indexOf(this.view), 1, 3) : Number(k) - 1]);
+      this.switchTo(k === 'tab' ? views[cycle(views.indexOf(this.view), 1, 3)] : tabViews[Number(k) - 1]);
       return;
     }
     if (k === '?') {
@@ -670,7 +830,7 @@ export class State {
     // A code-only search hit has no board node. Never review or mark the row behind it.
     if ((p?.kind === 'file' || p?.kind === 'diff') && p.standalone) {
       if (k === 'g' || k === 'v')
-        return this.preview(k === 'g' ? 'diff' : 'file', p.sources, 0, { standalone: true });
+        return this.preview(k === 'g' ? 'diff' : 'file', p.sources, 0, { standalone: true, parent: p.parent });
       if (['r', 'a', 'x'].includes(k)) this.notice = '请先在地图中选择要操作的步骤';
       return;
     }
@@ -738,6 +898,569 @@ export class State {
         0,
         { review, base: review?.base_commit || info?.baseline_commit || board.synced_at_commit },
       );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // V1.5 Git workbench ([4 Git]) and file tree (f)
+  // ---------------------------------------------------------------------------
+  dispose() {
+    clearTimeout(this.gitTimer);
+    this.gitTimer = undefined;
+  }
+  /** Debounced, non-blocking status refresh after live updates. */
+  scheduleGit(delay = 300) {
+    if (!this.gitApi.gitStatus) return;
+    clearTimeout(this.gitTimer);
+    this.gitTimer = setTimeout(() => {
+      this.gitTimer = undefined;
+      void this.refreshGit().then(() => this.changed?.());
+    }, delay);
+    this.gitTimer.unref?.();
+  }
+  /** Reads the Git status now. Errors only show inside the workbench; the badge just hides. */
+  async refreshGit() {
+    const read = this.gitApi.gitStatus;
+    if (!read) return;
+    const token = ++this.gitToken;
+    try {
+      const status = await read.call(this.api);
+      if (token !== this.gitToken) return;
+      if (validStatus(status)) this.setStatus(status);
+      else this.statusFailed('Git 状态格式不正确');
+    } catch (e) {
+      if (token === this.gitToken) this.statusFailed(gitError(e));
+    }
+  }
+  /** Keeps the last status on screen, marked out of date; confirmations bound to it close. */
+  private statusFailed(error: string) {
+    this.git.errors.changes = error;
+    this.gitStale = true;
+    const p = this.panel;
+    if (p?.kind === 'confirm' && !this.writing) {
+      this.show();
+      this.notice = '无法确认 Git 状态，已取消操作，请稍后重试';
+    }
+  }
+  private setStatus(status: GitStatus) {
+    const g = this.git;
+    const before = this.gitChanges[g.index.changes]?.key;
+    g.status = status;
+    this.gitStale = false;
+    this.statusEpoch++;
+    delete g.errors.changes;
+    this.recheckConfirm(status);
+    const rows = this.gitChanges;
+    const at = rows.findIndex((r) => r.key === before);
+    // First look: select the first file so its diff shows at once, not a group header.
+    const first = Math.max(0, rows.findIndex((r) => r.kind === 'file'));
+    g.index.changes = at >= 0 ? at : before === undefined ? first : Math.min(g.index.changes, Math.max(0, rows.length - 1));
+    // The map cards carry change badges: redraw them with the new counts.
+    if (this.view !== 'git') this.scene = undefined;
+    else void this.loadPreview();
+  }
+  /** An open discard or push confirmation is void once its branch, HEAD or file changed. */
+  private recheckConfirm(status: GitStatus) {
+    const p = this.panel;
+    if (p?.kind !== 'confirm' || this.writing) return;
+    const branch = status.detached ? null : status.branch;
+    let changed = branch !== p.branch || status.head !== p.head;
+    if (p.action === 'discard') {
+      const f = status.files.find((x) => x.path === p.path);
+      changed ||= !f || !hasWorkingChange(f) || f.index + f.working !== p.code;
+    }
+    if (!changed) return;
+    this.show();
+    this.notice =
+      p.action === 'push' ? '分支或提交已变化，已取消推送，请重新确认' : `${p.path} 的状态已变化，已取消丢弃，请重新确认`;
+  }
+  private async enterGit() {
+    const g = this.git;
+    g.diffScroll = 0;
+    if (!this.gitApi.gitStatus) g.errors.changes = unsupported;
+    await Promise.all([this.refreshGit(), this.loadTab(g.tab)]);
+    await this.loadPreview();
+  }
+  private async loadTab(tab: GitTab) {
+    if (tab === 'changes') return;
+    const g = this.git;
+    const api = this.gitApi;
+    if (!(tab === 'branches' ? api.gitBranches : api.gitLog)) {
+      g.errors[tab] = unsupported;
+      return;
+    }
+    try {
+      if (tab === 'branches') {
+        const data = await api.gitBranches!.call(this.api);
+        g.branches = data;
+        const current = data.branches.findIndex((b) => b.current);
+        if (g.index.branches >= data.branches.length || (g.index.branches === 0 && current > 0))
+          g.index.branches = Math.max(0, current);
+      } else {
+        const data = await api.gitLog!.call(this.api, 25);
+        g.log = data;
+        g.index.log = Math.min(g.index.log, Math.max(0, data.commits.length - 1));
+      }
+      delete g.errors[tab];
+    } catch (e) {
+      g.errors[tab] = gitError(e);
+    }
+  }
+  private async switchGitTab(tab: GitTab) {
+    const g = this.git;
+    g.tab = tab;
+    g.diffScroll = 0;
+    g.listScroll = 0;
+    g.preview = undefined;
+    await this.loadTab(tab);
+    await this.loadPreview();
+  }
+  private selectedChange() {
+    return this.gitChanges[this.git.index.changes];
+  }
+  /** Diff side shown for a file: the one chosen with `t`, else working tree first. */
+  private sideOf(f: GitFileEntry) {
+    const side = this.git.side;
+    if (side?.path === f.path && (side.staged ? f.staged : hasWorkingChange(f))) return side.staged;
+    return !hasWorkingChange(f);
+  }
+  private async loadPreview() {
+    const g = this.git;
+    let key: string | undefined, load: (() => Promise<unknown>) | undefined, staged: boolean | undefined;
+    const api = this.gitApi;
+    if (g.tab === 'changes') {
+      const row = this.selectedChange();
+      if (row?.kind === 'file') {
+        staged = this.sideOf(row.file);
+        const path = row.file.path;
+        // A file keeps its XY while its content changes: each fresh status starts a new read.
+        key = `f:${path}:${staged}:${row.file.index}${row.file.working}:${this.statusEpoch}`;
+        load = api.gitDiff ? () => api.gitDiff!.call(this.api, { path, staged }) : () => this.api.diff(path);
+      }
+    } else if (g.tab === 'log') {
+      const c = g.log?.commits[g.index.log];
+      if (c) {
+        key = `c:${c.hash}`;
+        load = api.gitDiff ? () => api.gitDiff!.call(this.api, { commit: c.hash }) : undefined;
+      }
+    }
+    if (!key) {
+      g.preview = undefined;
+      return;
+    }
+    // A loaded preview is reused; a failed one is retried. Commits are keyed by full hash.
+    if (g.preview?.key === key && !g.preview.error) return;
+    g.diffScroll = 0;
+    const preview: NonNullable<typeof g.preview> = { key, staged };
+    g.preview = preview;
+    if (!load) {
+      preview.error = '项目服务暂不支持查看提交差异';
+      return;
+    }
+    const token = ++this.previewToken;
+    try {
+      const data = (await load()) as NonNullable<typeof preview.data>;
+      if (token === this.previewToken && g.preview === preview) preview.data = data;
+    } catch (e) {
+      if (token === this.previewToken && g.preview === preview) preview.error = gitError(e);
+    }
+    this.changed?.();
+  }
+  private gitMove(delta: number) {
+    const g = this.git;
+    const size =
+      g.tab === 'changes' ? this.gitChanges.length : g.tab === 'branches' ? (g.branches?.branches.length ?? 0) : (g.log?.commits.length ?? 0);
+    if (!size) return;
+    const next = Math.max(0, Math.min(g.index[g.tab] + delta, size - 1));
+    if (next === g.index[g.tab]) return;
+    g.index[g.tab] = next;
+    g.side = undefined;
+    return this.loadPreview();
+  }
+  private async gitClick(col: number, row: number) {
+    const g = this.git;
+    const tab = g.tabs.find((t) => contains(t, col, row));
+    if (tab) return tab.tab === g.tab ? undefined : this.switchGitTab(tab.tab);
+    const item = g.rows.find((r) => contains(r, col, row));
+    if (!item) return;
+    if (item.check && contains(item.check, col, row)) {
+      // Decide what to write from the row that was clicked, before anything can move the
+      // selection. The preview loads alongside and never delays or retargets the write.
+      const target = this.gitChanges[item.index];
+      const plan = target && this.stagePlan(target);
+      g.index[g.tab] = item.index;
+      g.side = undefined;
+      void this.loadPreview().then(() => this.changed?.());
+      if (plan) return this.runStage(plan);
+      return;
+    }
+    const again = g.index[g.tab] === item.index;
+    g.index[g.tab] = item.index;
+    g.side = undefined;
+    if (again) return void (await this.gitKey('enter'));
+    return this.loadPreview();
+  }
+  /** Keys of the workbench. Returns false for keys that keep their global meaning. */
+  private async gitKey(k: string): Promise<boolean> {
+    const g = this.git;
+    const move = k === 'up' || k === 'k' ? -1 : k === 'down' || k === 'j' ? 1 : 0;
+    if (move) {
+      await this.gitMove(move);
+      return true;
+    }
+    const scroll = k === 'J' ? 3 : k === 'K' ? -3 : k === 'pageDown' ? 10 : k === 'pageUp' ? -10 : 0;
+    if (scroll) {
+      g.diffScroll = Math.max(0, Math.min(g.diffScroll + scroll, g.diffMax));
+      return true;
+    }
+    if (k === 'tab') {
+      await this.switchGitTab(gitTabs[cycle(gitTabs.indexOf(g.tab), 1, gitTabs.length)]);
+      return true;
+    }
+    if (k === 'b' || k === 'l') {
+      await this.switchGitTab(k === 'b' ? 'branches' : 'log');
+      return true;
+    }
+    if (k === 'P') {
+      const st = g.status;
+      if (!st?.is_git) return true;
+      if (this.gitStale) this.notice = '无法确认 Git 状态，请稍后重试';
+      else if (!st.branch || st.detached) this.notice = '当前不在任何分支上，无法推送';
+      else this.show({ kind: 'confirm', action: 'push', branch: st.branch, head: st.head });
+      return true;
+    }
+    if (g.tab === 'branches') {
+      const b = g.branches?.branches[g.index.branches];
+      if (k === 'enter' && b) {
+        if (b.current) this.notice = `已在分支 ${b.name} 上`;
+        else
+          await this.gitWrite(
+            (api) => api.gitCheckout?.call(this.api, b.name),
+            `已切换到分支 ${b.name}`,
+            () => this.loadTab('branches'),
+          );
+        return true;
+      }
+      return ['enter', 's', 'S', 'c', 'u', 'v', 'r', 't'].includes(k);
+    }
+    if (g.tab === 'log') {
+      const c = g.log?.commits[g.index.log];
+      if (k === 'enter' && c) {
+        const m = primaryModule(this.data.boards, c.modules);
+        if (m) this.jumpModule(m);
+        else this.notice = '这次提交没有关联的架构模块';
+        return true;
+      }
+      return ['enter', 's', 'S', 'c', 'u', 'v', 'r', 't'].includes(k);
+    }
+    const row = this.selectedChange();
+    if (k === 's' || k === ' ') {
+      const plan = row && this.stagePlan(row);
+      if (plan) await this.runStage(plan);
+      return true;
+    }
+    if (k === 'S') {
+      const st = g.status;
+      if (!st?.files.length) this.notice = '没有可暂存的改动';
+      else if (st.files.every(fullyStaged))
+        await this.gitWrite((api) => api.gitUnstage?.call(this.api, { all: true }), '已取消暂存全部文件');
+      else await this.gitWrite((api) => api.gitStage?.call(this.api, { all: true }), '已暂存全部改动');
+      return true;
+    }
+    if (k === 'c') {
+      if (!g.status?.staged_count) this.notice = '请先按 s 暂存改动';
+      else this.show({ kind: 'commit', text: '' });
+      return true;
+    }
+    if (!row) return ['enter', 'u', 'v', 'r', 't'].includes(k);
+    const module = row.module ?? (row.kind === 'file' ? primaryModule(this.data.boards, row.file.modules) : undefined);
+    if (k === 'u') {
+      if (row.kind === 'group') this.notice = '请选中单个文件再丢弃改动';
+      else if (!hasWorkingChange(row.file)) this.notice = '这个文件没有未暂存的改动';
+      else if (this.gitStale) this.notice = '无法确认 Git 状态，请稍后重试';
+      else {
+        const st = g.status!;
+        this.show({
+          kind: 'confirm',
+          action: 'discard',
+          path: row.file.path,
+          untracked: row.file.untracked,
+          code: row.file.index + row.file.working,
+          branch: st.detached ? null : st.branch,
+          head: st.head,
+        });
+      }
+      return true;
+    }
+    if (k === 't') {
+      if (row.kind === 'file' && row.file.staged && hasWorkingChange(row.file)) {
+        g.side = { path: row.file.path, staged: !this.sideOf(row.file) };
+        await this.loadPreview();
+      }
+      return true;
+    }
+    if (k === 'v' || (k === 'enter' && !module && row.kind === 'file')) {
+      if (row.kind === 'file') await this.preview('file', [{ path: row.file.path }], 0, { standalone: true });
+      return true;
+    }
+    if (k === 'enter') {
+      if (module) this.jumpModule(module);
+      return true;
+    }
+    if (k === 'r') {
+      if (!module) this.notice = '这个文件还没有关联的架构模块';
+      else if (this.jumpModule(module)) await this.handle({ text: 'r' });
+      return true;
+    }
+    if (k === 'g') return true;
+    return false;
+  }
+  /** Shows a module on its map, selected. Returns false when the map does not have it. */
+  private jumpModule(m: ModuleRef) {
+    const node = this.data.boards[m.board_id]?.nodes.find((n) => n.id === m.node_id);
+    if (!node) {
+      this.notice = `地图中暂未找到模块「${m.title || m.node_id}」`;
+      return false;
+    }
+    this.jump(m.board_id, m.node_id);
+    return true;
+  }
+  /**
+   * What `s` does to a row, fixed at the moment of the key or click. Not all staged: stage the
+   * files with working-tree changes (only those are valid for `git add`). All staged: unstage
+   * them, with a staged rename's original path so its deletion is unstaged too.
+   */
+  private stagePlan(row: ChangeRow) {
+    const files = row.kind === 'group' ? row.files : [row.file];
+    const what = (n: number) => (row.kind === 'group' ? `「${row.title}」的 ${n} 个文件` : row.file.path);
+    if (files.every(fullyStaged)) {
+      const paths = unstagePaths(files);
+      return { unstage: true, paths, success: `已取消暂存 ${what(files.length)}` };
+    }
+    const paths = [...new Set(files.filter(hasWorkingChange).map((f) => f.path))];
+    return { unstage: false, paths, success: `已暂存 ${what(paths.length)}` };
+  }
+  private runStage(plan: { unstage: boolean; paths: string[]; success: string }) {
+    if (!plan.paths.length) return;
+    const paths = plan.paths;
+    return this.gitWrite(
+      (api) => (plan.unstage ? api.gitUnstage : api.gitStage)?.call(this.api, { paths }),
+      plan.success,
+    );
+  }
+  private async confirm(p: Extract<Panel, { kind: 'confirm' }>) {
+    if (this.writing) return;
+    if (this.data.is_demo) {
+      this.notice = readOnly;
+      return;
+    }
+    // The confirmation was for one branch, HEAD and file state: check that it still holds.
+    const read = this.gitApi.gitStatus;
+    if (!read) {
+      this.show();
+      this.notice = unsupported;
+      return;
+    }
+    const token = ++this.gitToken;
+    let status: GitStatus;
+    try {
+      const fresh = await read.call(this.api);
+      if (!validStatus(fresh)) throw new Error('Git 状态格式不正确');
+      status = fresh;
+    } catch (e) {
+      if (token === this.gitToken && this.panel === p) {
+        this.show();
+        this.notice = `无法确认 Git 状态（${gitError(e)}），已取消，请重新确认`;
+      }
+      return;
+    }
+    if (this.panel !== p) return;
+    if (token === this.gitToken) this.setStatus(status);
+    if (this.panel !== p) return; // closed by recheckConfirm: the target changed
+    if (p.action === 'discard')
+      return this.gitWrite(
+        (api) => api.gitDiscard?.call(this.api, p.path, p.untracked),
+        `已丢弃 ${p.path} 的改动`,
+      );
+    return this.gitWrite(
+      (api) => api.gitPush?.call(this.api, { expected_branch: p.branch, expected_head: p.head }),
+      `已推送 ${p.branch}`,
+      () => this.loadTab('branches'),
+      true,
+    );
+  }
+  /**
+   * One Git mutation. Never retried; the reply's fresh status replaces ours, and any failure
+   * re-reads the status so the screen shows what actually happened.
+   */
+  private async gitWrite(
+    action: (api: Partial<Client>) => Promise<unknown> | undefined,
+    success: string,
+    after?: () => Promise<unknown>,
+    slow = false,
+  ) {
+    if (this.writing) return;
+    if (this.data.is_demo) {
+      this.notice = readOnly;
+      return;
+    }
+    const panel = this.panel;
+    this.writing = true;
+    // Any status read already in flight describes the repository before this write.
+    ++this.gitToken;
+    this.notice = slow ? '正在推送…' : '正在执行…';
+    try {
+      const result = (await action(this.gitApi)) as { status?: GitStatus; hash?: string; subject?: string } | undefined;
+      ++this.gitToken;
+      if (result === undefined) {
+        this.notice = unsupported;
+        return;
+      }
+      // Commit and confirm overlays are done; the file tree stays open after staging from it.
+      if (panel && panel === this.panel && panel.kind !== 'tree') this.show();
+      // The fresh status invalidates file previews (statusEpoch); reload them in the
+      // background so a slow diff never holds the write lock or delays the result.
+      if (validStatus(result.status)) this.setStatus(result.status);
+      else await this.refreshGit();
+      if (this.git.log) delete this.git.log;
+      await after?.();
+      if (this.view === 'git') {
+        if (this.git.tab === 'log') await this.loadTab('log');
+        void this.loadPreview().then(() => this.changed?.());
+      }
+      this.notice = result.hash ? `已提交 ${result.hash.slice(0, 7)} ${result.subject ?? ''}`.trim() : success;
+    } catch (e) {
+      const notice =
+        e instanceof ApiError
+          ? e.status === 409 && slow
+            ? '分支或提交已变化，未推送，请重新确认'
+            : gitError(e)
+          : lostWrite;
+      // Closing the confirmation clears the footer: say what happened after it.
+      if (panel?.kind === 'confirm' && panel === this.panel) this.show();
+      await this.refreshGit();
+      this.notice = notice;
+    } finally {
+      this.writing = false;
+    }
+  }
+  private async gitEdit(p: Extract<Panel, { kind: 'commit' } | { kind: 'tree' }>, key: Key) {
+    if (typeof key === 'object' && 'kind' in key) return;
+    if (this.writing) return;
+    this.notice = '';
+    const text = p.kind === 'commit' ? p.text : p.filter;
+    let next = text;
+    if (typeof key === 'object') {
+      if (text.length + key.text.length > (p.kind === 'commit' ? 4000 : 200)) {
+        this.notice = '内容过长，未追加本次输入';
+        return;
+      }
+      next = text + (p.kind === 'tree' ? key.text.replace(/\s+/g, ' ') : key.text);
+    } else if (key === 'backspace') next = backspace(text);
+    else if (key === 'tab' && p.kind === 'tree') return this.treeMode(p);
+    else if (key === 'enter') {
+      if (p.kind === 'tree') {
+        p.filtering = false;
+        return;
+      }
+      const message = p.text.trim();
+      if (!message) {
+        this.notice = '请输入提交说明';
+        return;
+      }
+      return this.gitWrite((api) => api.gitCommit?.call(this.api, message), '已提交');
+    }
+    if (p.kind === 'commit') p.text = next;
+    else {
+      p.filter = next;
+      p.index = 0;
+    }
+  }
+  private async openTree() {
+    const p: TreePanel = { kind: 'tree', mode: 'module', filter: '', filtering: false, index: 0, scroll: 0, folded: new Set(), hits: [] };
+    this.show(p);
+    const read = this.gitApi.tree;
+    if (!read) p.fallback = true;
+    else p.loading = true;
+    const status = this.refreshGit();
+    if (read)
+      try {
+        const data = await read.call(this.api);
+        if (data && Array.isArray(data.files)) p.data = data;
+        else p.fallback = true;
+      } catch (e) {
+        p.fallback = true;
+        p.error = gitError(e);
+      } finally {
+        p.loading = false;
+      }
+    await status;
+  }
+  private treeMode(p: TreePanel) {
+    p.mode = p.mode === 'module' ? 'dir' : 'module';
+    p.index = p.scroll = 0;
+  }
+  private statusOf(path: string) {
+    return this.git.status?.files.find((f) => f.path === path);
+  }
+  private async treeKey(p: TreePanel, k: string) {
+    const rows = this.treeList;
+    const delta = k === 'up' || k === 'k' ? -1 : k === 'down' || k === 'j' ? 1 : k === 'pageDown' ? 10 : k === 'pageUp' ? -10 : 0;
+    if (delta) {
+      p.index = Math.max(0, Math.min(p.index + delta, rows.length - 1));
+      return;
+    }
+    if (k === 'tab') return this.treeMode(p);
+    if (k === '/') {
+      p.filtering = true;
+      return;
+    }
+    if (k === '?') return this.show({ kind: 'help' });
+    if (['1', '2', '3', '4'].includes(k)) {
+      this.switchTo(tabViews[Number(k) - 1]);
+      return;
+    }
+    const row = rows[p.index];
+    if (!row) return;
+    if (row.kind !== 'file') {
+      if (k === 'enter' || k === ' ' || k === 'v' || k === 'left' || k === 'right') {
+        const open = k === 'right' ? true : k === 'left' ? false : !row.open;
+        if (open) p.folded.delete(row.key);
+        else p.folded.add(row.key);
+      }
+      if (k === 'm' && row.kind === 'group' && row.module) this.jumpModule(row.module);
+      return;
+    }
+    const path = row.file.path;
+    if (k === 'enter' || k === 'v') return this.preview('file', [{ path }], 0, { standalone: true, parent: p });
+    if (k === 'g') return this.preview('diff', [{ path }], 0, { standalone: true, parent: p });
+    if (k === 'm') {
+      const m = primaryModule(this.data.boards, row.file.modules);
+      if (m) this.jumpModule(m);
+      else this.notice = '这个文件还没有关联的架构模块';
+      return;
+    }
+    if (k === 's' || k === ' ') {
+      // Staging decisions need a current status; the tree's own marks are only a hint.
+      if (!this.git.status || this.gitStale) {
+        this.notice = this.gitApi.gitStatus ? '正在刷新 Git 状态，请稍后再试' : unsupported;
+        void this.refreshGit().then(() => this.changed?.());
+        return;
+      }
+      const entry = this.statusOf(path);
+      if (!entry) {
+        this.notice = '这个文件没有改动';
+        return;
+      }
+      if (fullyStaged(entry)) {
+        const paths = unstagePaths([entry]);
+        return this.gitWrite((api) => api.gitUnstage?.call(this.api, { paths }), `已取消暂存 ${path}`);
+      }
+      if (!hasWorkingChange(entry)) {
+        this.notice = '这个文件没有未暂存的改动';
+        return;
+      }
+      return this.gitWrite((api) => api.gitStage?.call(this.api, { paths: [path] }), `已暂存 ${path}`);
     }
   }
 }
