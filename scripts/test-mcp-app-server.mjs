@@ -2,7 +2,7 @@
 // Run after build:release. Only disposable repositories, sessions and daemon state.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,9 +22,12 @@ const mimeType = 'text/html;profile=mcp-app';
 const capabilities = { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: [mimeType] } } };
 const html = read(join(root, 'cli/dist/mcp-app/viewer.html'));
 const banned = /锚点|处待核对|定位失效|扫描发现|分支续接|任务包|存为备忘/;
-for (const path of ['server/src/mcpApp.ts', 'server/src/tools.ts', 'server/src/server.ts', 'cli/src/mcpProxy.ts',
-  'server/dist/mcp-app/viewer.html', 'cli/dist/mcp-app/viewer.html']) {
-  assert.ok(!banned.test(read(join(root, path))), `Banned copy: ${path}`);
+for (const dir of ['server/src', 'cli/src', 'web/src', 'cli/dist']) {
+  for (const entry of readdirSync(join(root, dir), { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name);
+    assert.ok(!banned.test(read(path)), `Banned copy: ${path}`);
+  }
 }
 assert.ok(html === read(join(root, 'server/dist/mcp-app/viewer.html')));
 assert.ok(/window\.__GLASSPIPE_HOST__ = \{ mode: 'mcp-app', logo: 'data:image\/svg\+xml;base64,/.test(html));
@@ -71,6 +74,12 @@ function stdio() {
     globalThis.fetch = async (url, opts) => {
       const msg = opts?.body && JSON.parse(opts.body);
       if (msg?.method === 'initialize') appendFileSync(process.env.PROBE, JSON.stringify(msg.params.capabilities) + '\\n');
+      const op = msg?.params?.arguments?.op;
+      if (op === 'rpc-invalid' || op === 'rpc-timeout') {
+        const code = op === 'rpc-invalid' ? -32602 : -32001;
+        return Response.json({ jsonrpc: '2.0', id: msg.id, error: { code, message: op, data: { op } } });
+      }
+      if (op === 'lost-read') return new Response('Session gone', { status: 404 });
       const response = await upstream(url, opts);
       if (!dropped && msg?.params?.arguments?.body?.instruction === 'drop-after-commit') {
         dropped = true;
@@ -281,10 +290,14 @@ function checkEscaping() {
   writeFileSync(join(web, 'index.html'), '<head><link rel="stylesheet" href="/assets/a.css"><script src="/assets/a.js"></script></head>');
   writeFileSync(join(web, 'pipeline.svg'), '<svg/>');
   writeFileSync(join(web, 'assets/a.css'), 'a:after { content: "</Style>" }');
-  writeFileSync(join(web, 'assets/a.js'), 'const s = "$&</Script>";');
+  const literal = '$&</Script><!--<script><!--';
+  writeFileSync(join(web, 'assets/a.js'), `const s = "${literal}";`);
   execFileSync(process.execPath, [script]);
   const result = read(join(temp, 'server/dist/mcp-app/viewer.html'));
   assert.ok(result.includes('<\\/Style>') && result.includes('$&<\\/Script>'));
+  assert.ok(!result.includes('<!--'));
+  const module = result.match(/<script type="module">([\s\S]*?)<\/script>/i)[1];
+  assert.equal(Function(`"use strict"; ${module} return s;`)(), literal);
 }
 
 try {
@@ -318,6 +331,19 @@ try {
   const { requests } = await bridge(proxy, false, { project_id, op: 'requests' });
   assert.deepEqual(requests.map((r) => r.instruction), ['drop-after-commit']);
   console.log('PASS lost mutation response: exactly one commit, no replay');
+  for (const name of ['glasspipe_app_read', 'glasspipe_app_mutate']) {
+    for (const [op, code] of [['rpc-invalid', -32602], ['rpc-timeout', -32001]]) {
+      await assert.rejects(call(proxy, name, { project_id, op }), (e) =>
+        e.code === code && e.message.includes(op) && e.data?.op === op);
+    }
+  }
+  await proxy.listTools();
+  const lostRead = await call(proxy, 'glasspipe_app_read', { project_id, op: 'lost-read' });
+  assert.equal(lostRead.isError, true);
+  assert.equal(lostRead.structuredContent.status, 503);
+  assert.equal(lostRead.structuredContent.error.code, 'DAEMON_UNAVAILABLE');
+  assert.equal(lostRead.structuredContent.error.retryable, true);
+  console.log('PASS stdio preserves RPC errors and maps lost reads to retryable 503');
 } finally {
   for (const socket of sockets) socket.terminate();
   await Promise.allSettled([...clients].map((c) => c.close()));

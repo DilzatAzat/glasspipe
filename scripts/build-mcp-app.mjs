@@ -26,7 +26,11 @@ const shell = readFileSync(join(web, 'index.html'), 'utf8').replace(/<link\b[^>]
 });
 if (modules.length !== 1 || !css.length || !shell.includes('</head>')) throw Error('Expected one Vite module and styles');
 const styles = css.join('\n').replace(/<\/style/gi, (s) => '<\\/' + s.slice(2));
-const js = modules[0].replaceAll('/pipeline.svg', logo).replace(/<\/script/gi, (s) => '<\\/' + s.slice(2));
+// Keep the HTML tokenizer out of script-data-escaped mode even for "<!--<script>".
+const js = modules[0]
+  .replaceAll('/pipeline.svg', logo)
+  .replaceAll('<!--', '<\\!--')
+  .replace(/<\/script/gi, (s) => '<\\/' + s.slice(2));
 if (/@import\b|url\(\s*["']?(?!data:|#)[^"'\s]/i.test(styles) || /\bimport\s*[("'{*]/.test(js)) {
   throw Error('Viewer has a non-inlined dependency');
 }

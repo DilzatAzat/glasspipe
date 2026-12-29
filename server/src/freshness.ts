@@ -207,7 +207,7 @@ export async function computeFreshness(
 
 function classify(anchors: ResolvedAnchor[], baseline: string | null, g: GitState): NodeFreshness {
   const base = { baseline_commit: baseline, resolved_anchors: anchors };
-  if (anchors.length === 0) return { ...base, state: 'unverified', reason: '未设置源码锚点' };
+  if (anchors.length === 0) return { ...base, state: 'unverified', reason: '未关联源码' };
 
   const missing = anchors.find((a) => !a.exists || (a.issue && MISSING_ISSUES.has(a.issue)));
   if (missing) {
@@ -230,7 +230,7 @@ function classify(anchors: ResolvedAnchor[], baseline: string | null, g: GitStat
   if (unchecked) return { ...base, state: 'unverified', reason: `${ISSUE_UNCHECKED}：${unchecked.path}` };
 
   const files = anchors.filter((a) => a.kind === 'file');
-  if (files.length === 0 && !baseline) return { ...base, state: 'unverified', reason: '只有目录锚点且未记录基线' };
+  if (files.length === 0 && !baseline) return { ...base, state: 'unverified', reason: '只关联了目录，尚未记录基线' };
   if (!g.head && !files.some((a) => a.match_lines?.length)) {
     return { ...base, state: 'unverified', reason: '不是 git 仓库，无法比对基线' };
   }
