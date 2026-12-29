@@ -94,6 +94,13 @@ Renders the full architecture, flow trees, and agent runs inside a terminal pane
 | **MCP Apps (`ui://`)** | Claude Desktop, Cursor, VS Code Chat | Render `ui://glasspipe/viewer` (`text/html;profile=mcp-app`) inline in chat with dark/light host theme sync and a **Send to Chat** (`ui/message`) button; zero external network requests from the iframe | Call MCP tool `show_glasspipe` |
 | **Browser** *(optional)* | Full-screen inspection or comparing two repos side by side | One project per tab (`/?project=<id>`), `⌘K` search, run replay | `glasspipe` |
 
+### Step-by-Step Guides
+- **[Terminal 2D TUI & tmux 4-Pane Guide](docs/guides/terminal-tui.md)** — launch options, mouse & keyboard shortcuts, `Ctrl-b z` zoom, and troubleshooting.
+- **[VS Code & Cursor Sidebar Guide](docs/guides/ide-sidebar.md)** — `.vsix` install, multi-root workspace switching, jump-to-line, and in-sidebar diff review.
+- **[MCP Apps Inline Chat Guide (`ui://`)](docs/guides/mcp-apps.md)** — calling `show_glasspipe`, dark/light theme sync, "Send to Chat", and sandbox guarantees.
+- **[Connecting AI Clients](docs/guides/ai-clients.md)** — `glasspipe setup`, `--undo`, Codex / Claude Code / Antigravity plugins, and manual Claude Desktop config.
+- **[Four Daily Workflows](docs/guides/workflows.md)** — mapping unfamiliar repos, blueprinting before coding, marking changes + reviewing diffs, and reporting custom Harness runs.
+
 ### Practical Constraints
 - **No repo pollution**: Maps, change requests, and run history live under `~/.glasspipe/projects/<id>/`. Nothing is written to the observed repo.
 - **Read-only file sandbox**: Source preview and `git diff` stay inside the project root and block `..`, escaping symlinks, `.env*`, `.pem`, and `.key` files. Secrets in recorded run logs are redacted before saving.

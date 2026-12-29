@@ -94,6 +94,13 @@ Glasspipe 為程式碼庫維護一張跟著原始碼同步的互動地圖：使�
 | **AI 對話視窗（`ui://`）** | Claude Desktop、Cursor、VS Code Chat 等支援 MCP Apps 的用戶端 | 在對話視窗中原地繪製 `ui://glasspipe/viewer`（`text/html;profile=mcp-app`），隨宿主切換明暗主題，支援「發回對話」（`ui/message`），沙箱內不發出外部網路請求 | 呼叫 MCP 工具 `show_glasspipe` |
 | **瀏覽器** *（選用）* | 想大螢幕檢視，或並排對照多個專案 | 每個分頁依 `/?project=<id>` 隔離，支援 `⌘K` 全域搜尋與執行重播 | `glasspipe` |
 
+### 分情境詳細教學（[English](../guides/workflows.md) / [简体中文](../guides/zh/workflows.md)）
+- **[終端機 2D TUI 與 tmux 4 窗格教學](../guides/zh/terminal-tui.md)**（[EN](../guides/terminal-tui.md)）
+- **[VS Code / Cursor 側邊欄教學](../guides/zh/ide-sidebar.md)**（[EN](../guides/ide-sidebar.md)）
+- **[AI 對話視窗內嵌教學（MCP Apps · `ui://`）](../guides/zh/mcp-apps.md)**（[EN](../guides/mcp-apps.md)）
+- **[連接 AI 用戶端教學（`glasspipe setup` 與外掛）](../guides/zh/ai-clients.md)**（[EN](../guides/ai-clients.md)）
+- **[四種日常工作流實作教學](../guides/zh/workflows.md)**（[EN](../guides/workflows.md)）
+
 ### 設計邊界
 - **不寫入目標專案目錄**：所有地圖、修改請求與執行紀錄都依專案存放在 `~/.glasspipe/projects/<id>/`，不會產生 `.pipeline/`。
 - **原始碼讀取具沙箱保護**：原始碼預覽與 `git diff` 嚴格限制在專案根目錄內，攔截 `..`、跳出根目錄的符號連結、`.env*`、`.pem`、`.key`；執行紀錄中的機密資訊在寫入前會先遮罩。

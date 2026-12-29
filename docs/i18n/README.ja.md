@@ -94,6 +94,13 @@ Ghostty や tmux のペイン内に 2D の構成図・フロー図・実行状�
 | **MCP Apps（`ui://`）** | Claude Desktop、Cursor、VS Code Chat などの対応クライアント | チャット内に `ui://glasspipe/viewer`（`text/html;profile=mcp-app`）をインライン描画。ホストのダーク/ライトテーマ追従とチャット送信（`ui/message`）に対応、iframe から外部通信なし | MCP ツール `show_glasspipe` |
 | **ブラウザ** *（任意）* | 全画面での確認や複数リポジトリの並列比較 | タブごとに `/?project=<id>` で分離、`⌘K` 検索、実行リプレイ | `glasspipe` |
 
+### 詳細ガイド（English / 简体中文）
+- **[ターミナル 2D TUI & tmux 4 ペイン](../guides/terminal-tui.md)**（[中文](../guides/zh/terminal-tui.md)）
+- **[VS Code / Cursor サイドバー（.vsix）](../guides/ide-sidebar.md)**（[中文](../guides/zh/ide-sidebar.md)）
+- **[MCP Apps インラインチャット（`ui://`）](../guides/mcp-apps.md)**（[中文](../guides/zh/mcp-apps.md)）
+- **[AI クライアント連携（`glasspipe setup`・プラグイン）](../guides/ai-clients.md)**（[中文](../guides/zh/ai-clients.md)）
+- **[4 つの日常ワークフロー](../guides/workflows.md)**（[中文](../guides/zh/workflows.md)）
+
 ### 設計上の制約
 - **リポジトリを汚さない**：マップ・修正キュー・実行履歴は `~/.glasspipe/projects/<id>/` に保存し、対象リポジトリに `.pipeline/` などを生成しません。
 - **読み取りサンドボックス**：ソース表示と `git diff` はプロジェクトルート内に制限し、`..`、ルート外へのシンボリックリンク、`.env*`、`.pem`、`.key` を拒否します。記録内のシークレットは保存前にマスクされます。

@@ -94,6 +94,13 @@ Muestra la arquitectura, los árboles de flujo y las ejecuciones de agentes dent
 | **MCP Apps (`ui://`)** | Claude Desktop, Cursor, VS Code Chat | Renderizar `ui://glasspipe/viewer` (`text/html;profile=mcp-app`) dentro del chat con sincronización de tema claro/oscuro y botón para enviar al chat (`ui/message`), sin peticiones externas desde el iframe | Herramienta MCP `show_glasspipe` |
 | **Navegador** *(opcional)* | Revisión a pantalla completa o comparar repositorios | Un proyecto por pestaña (`/?project=<id>`), búsqueda `⌘K`, reproducción de ejecuciones | `glasspipe` |
 
+### Guías paso a paso (English / 简体中文)
+- **[TUI 2D en terminal y tmux de 4 paneles](../guides/terminal-tui.md)** ([中文](../guides/zh/terminal-tui.md))
+- **[Barra lateral de VS Code y Cursor (.vsix)](../guides/ide-sidebar.md)** ([中文](../guides/zh/ide-sidebar.md))
+- **[Vista en línea MCP Apps (`ui://`)](../guides/mcp-apps.md)** ([中文](../guides/zh/mcp-apps.md))
+- **[Conectar clientes de IA (`glasspipe setup` y plugins)](../guides/ai-clients.md)** ([中文](../guides/zh/ai-clients.md))
+- **[Cuatro flujos diarios paso a paso](../guides/workflows.md)** ([中文](../guides/zh/workflows.md))
+
 ### Límites prácticos
 - **Sin ensuciar el repositorio**: Mapas, solicitudes y ejecuciones se guardan en `~/.glasspipe/projects/<id>/`. Nunca se crea `.pipeline/` dentro del proyecto.
 - **Sandbox de solo lectura**: La vista de código y `git diff` permanecen dentro de la raíz del proyecto y bloquean `..`, enlaces simbólicos externos, `.env*`, `.pem` y `.key`. Los secretos en registros de ejecución se ocultan antes de guardarse.

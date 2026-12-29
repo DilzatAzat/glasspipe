@@ -15,7 +15,7 @@
   - **IDE**：VS Code / Cursor `.vsix` 侧边栏全读写闭环（`test:vscode` 83/83）。
   - **图形化 AI 客户端**：MCP Apps（`io.modelcontextprotocol/ui` · `2026-01-26`）`ui://glasspipe/viewer` 单文件自包含内嵌视图（`show_glasspipe` + `glasspipe_app_read`/`mutate`，沙箱 iframe 零外链、支持「发回对话」`ui/message`）。
 - 绝不在被观测业务仓库写入 `.pipeline/`；全库（`server/src` / `cli/src` / `web/src` / `cli/dist`）7 项禁词为 0（源码/diff/报错/span 原文直出）。
-- **README 同步规则（长期约束）**：后续每次产品或功能升级必须同步更新根目录 `README.md`（英文）、`README_zh.md`（简体中文）、`docs/i18n/README.{zh-TW,ja,ko,es}.md`（6 语言切换）及 `docs/assets/` 视觉截图/图示（并经 `npm run build:release` 同步至 `cli/README.md`），且保持平实工程表达、零 AI 套话。
+- **README 同步规则（长期约束）**：后续每次产品或功能升级必须同步更新根目录 `README.md`（英文）、`README_zh.md`（简体中文）、`docs/i18n/README.{zh-TW,ja,ko,es}.md`（6 语言切换）、`docs/guides/` 分场景教程及 `docs/assets/` 视觉截图/图示（并经 `npm run build:release` 同步至 `cli/README.md`），且保持平实工程表达、零 AI 套话。
 - 三端协作全部走 `tmux-agents` MCP，并行改动用 `git_worktree`，收尾及时 `remove` + `prune`。
 
 ## 里程碑摘要

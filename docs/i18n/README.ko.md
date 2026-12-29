@@ -94,6 +94,13 @@ Ghostty나 tmux 창 안에서 2D 아키텍처 맵, 사용자 흐름, 실행 현�
 | **MCP Apps (`ui://`)** | Claude Desktop, Cursor, VS Code Chat 등 지원 클라이언트 | 채팅 창 안에 `ui://glasspipe/viewer`(`text/html;profile=mcp-app`)를 인라인 렌더링. 호스트 다크/라이트 테마 동기화 및 대화로 보내기(`ui/message`) 지원, 외부 네트워크 호출 없음 | MCP 도구 `show_glasspipe` 호출 |
 | **브라우저** *(선택)* | 전체 화면 검토 또는 여러 저장소 나란히 비교 | 탭별 `/?project=<id>` 격리, `⌘K` 검색, 실행 리플레이 | `glasspipe` |
 
+### 상세 가이드 (English / 简体中文)
+- **[터미널 2D TUI & tmux 4분할 가이드](../guides/terminal-tui.md)** ([中文](../guides/zh/terminal-tui.md))
+- **[VS Code / Cursor 사이드바 가이드 (.vsix)](../guides/ide-sidebar.md)** ([中文](../guides/zh/ide-sidebar.md))
+- **[MCP Apps 인라인 채팅 가이드 (`ui://`)](../guides/mcp-apps.md)** ([中文](../guides/zh/mcp-apps.md))
+- **[AI 클라이언트 연결 (`glasspipe setup` & 플러그인)](../guides/ai-clients.md)** ([中文](../guides/zh/ai-clients.md))
+- **[4가지 일상 워크플로](../guides/workflows.md)** ([中文](../guides/zh/workflows.md))
+
 ### 동작 원칙
 - **저장소 무오염**: 맵, 수정 요청, 실행 기록은 모두 `~/.glasspipe/projects/<id>/`에 프로젝트별로 저장되며 대상 저장소에 `.pipeline/`을 만들지 않습니다.
 - **읽기 전용 샌드박스**: 소스 미리보기와 `git diff`는 프로젝트 루트 내부로 제한되고 `..`, 루트를 벗어나는 심볼릭 링크, `.env*`, `.pem`, `.key` 파일을 차단합니다. 실행 로그의 비밀값은 저장 전 마스킹됩니다.

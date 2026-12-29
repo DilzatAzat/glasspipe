@@ -1,0 +1,97 @@
+# Terminal 2D TUI Guide (`glasspipe tui`)
+
+**English** &nbsp;|&nbsp; [简体中文](zh/terminal-tui.md) &nbsp;|&nbsp; [← Back to README](../../README.md)
+
+`glasspipe tui` renders Glasspipe's architecture map, user flow trees, and live agent work phases directly inside your terminal—no browser window required. It reuses the same local background server as the IDE sidebar and MCP tools, and exiting never stops that shared server.
+
+<p align="center">
+  <img src="../assets/preview-tui.png" alt="Glasspipe 2D TUI running in tmux" width="100%" />
+</p>
+
+---
+
+## 1. Launch Commands
+
+Run inside any repository (or pass a directory path):
+
+```bash
+cd /path/to/your/project
+glasspipe tui                          # Interactive 2D canvas (auto-picks default view)
+glasspipe tui --view arch              # Open directly on System Architecture (work | journey | arch)
+glasspipe tui --port 3101              # Connect to a daemon running on a specific port
+glasspipe tui /path/to/repo --once     # Render one static frame to stdout and exit (good for scripts/non-TTY)
+glasspipe tui --once --width 140 --height 18
+```
+
+When `--view` is omitted, `glasspipe tui` opens **Work** if the project has recent runs, otherwise **User Flows** (or **Architecture** if only an architecture board exists).
+
+---
+
+## 2. Recommended tmux 4-Pane Setup
+
+If you work with terminal AI agents (Claude Code, Codex CLI, Antigravity), putting `glasspipe tui` in the bottom-left pane gives every agent full height on the right while keeping the live map visible:
+
+```text
+┌────────────────────────────┬───────────────────────────────────┐
+│        Main Agent          │           Claude Code             │
+│        (45% × 65%)         │            (55% × 50%)            │
+│                            ├───────────────────────────────────┤
+├────────────────────────────┤              Codex                │
+│      glasspipe tui         │            (55% × 50%)            │
+│        (45% × 35%)         │                                   │
+└────────────────────────────┴───────────────────────────────────┘
+```
+
+Useful tmux tips:
+- **Zoom full-screen anytime**: Focus the `glasspipe tui` pane and press `Ctrl-b z`. Press `Ctrl-b z` again to snap back.
+- **Enable mouse support** in `~/.tmux.conf` so clicks and wheel scrolling pass through cleanly:
+  ```tmux
+  set -g mouse on
+  ```
+- **Select & copy text**: Hold `Shift` (Linux/macOS) or `Option` (macOS Ghostty/iTerm2) while dragging with the mouse.
+- **Quick split inside an existing tmux window**:
+  ```bash
+  tmux split-window -v -l 35% -c "$PWD" "glasspipe tui"
+  ```
+
+---
+
+## 3. Controls & Shortcuts
+
+### Mouse (SGR)
+| Action | Effect |
+|---|---|
+| Click a top tab (`[1]`, `[2]`, `[3]`) | Switch between Work, User Flows, and Architecture |
+| Single-click a card | Select it, highlight connected edges, update bottom summary |
+| Click selected card again / double-click | Drill into `+N` sub-flow, jump to module, or open Detail modal |
+| Click `←` in context bar | Return to parent board |
+| Scroll wheel / `Shift` + wheel | Pan canvas vertically / horizontally, or scroll inside open modal |
+| Click outside modal or `[×]` | Close modal |
+
+### Keyboard
+| Keys | Action |
+|---|---|
+| `1` / `2` / `3` or `Tab` | Switch views (Work / User Flows / Architecture) |
+| `← ↑ ↓ →` or `h j k l` | Move selection spatially across cards |
+| `H J K L` | Pan canvas manually |
+| `Enter` | Drill into `+N` child board, jump from Work module to map, or open Detail |
+| `Esc` | Close open modal first, then navigate up one board level |
+| `Space` or `z` | Collapse or expand a branch in User Flows |
+| `d` | Open Detail & behind-the-scenes trace modal |
+| `v` | Open read-only source preview centered on the verified line (`[` / `]` to switch files) |
+| `g` | Open unified `git diff` viewer (`[` / `]` to switch files) |
+| `r` | Open inline change request composer (`Tab` cycles error scope, `Enter` submits) |
+| `n` / `a` / `x` | Cycle pending reviews (`n`), approve (`a`), or reopen for changes (`x`) |
+| `e` | Expand or collapse raw tool steps in Work view |
+| `/` | Global search across error messages, titles, traces, and files |
+| `R` | Rescan repository code landmarks |
+| `?` | Toggle shortcut help modal |
+| `q` or `Ctrl-C` | Exit TUI cleanly (restores terminal & mouse state; keeps daemon running) |
+
+---
+
+## 4. Troubleshooting
+
+- **`Not a TTY` error**: Run `glasspipe tui --once` in piped or non-interactive environments.
+- **Port already in use (exit code `4`)**: Another process owns port `3100`. Start or attach on a free port with `glasspipe tui --port 3101`.
+- **Board looks empty**: The repo has not been mapped yet. Ask your connected AI client to run `map_project` (see [Daily Workflows](workflows.md)).

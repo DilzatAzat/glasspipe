@@ -94,6 +94,13 @@ Glasspipe 给代码库维护一张跟着源码走的交互地图：用户从入�
 | **AI 对话窗（`ui://`）** | Claude Desktop、Cursor、VS Code Chat 等支持 MCP Apps 的客户端 | 在对话窗内原地渲染 `ui://glasspipe/viewer`（`text/html;profile=mcp-app`），随宿主切换明暗主题，支持点「发回对话」（`ui/message`），沙箱内不发起外部网络请求 | 调用 MCP 工具 `show_glasspipe` |
 | **浏览器** *（可选）* | 想大屏浏览，或并排对比多个项目 | 每个标签页按 `/?project=<id>` 隔离，支持 `⌘K` 全局搜索和运行回放 | `glasspipe` |
 
+### 分场景详细教程
+- **[终端 2D TUI 与 tmux 4 窗格教程](docs/guides/zh/terminal-tui.md)** — 启动参数、鼠标与完整快捷键、`Ctrl-b z` 全屏放大与排查。
+- **[VS Code / Cursor 侧边栏教程](docs/guides/zh/ide-sidebar.md)** — `.vsix` 安装、多根工作区切换、点代码跳行与侧边栏审 diff。
+- **[AI 对话窗内嵌教程（MCP Apps · `ui://`）](docs/guides/zh/mcp-apps.md)** — `show_glasspipe` 唤出地图、明暗主题、「发回对话」与沙箱边界。
+- **[接入 AI 客户端教程](docs/guides/zh/ai-clients.md)** — `glasspipe setup` 与 `--undo`、Codex / Claude Code / Antigravity 插件包与 Claude Desktop 手动配置。
+- **[四种日常工作流实操教程](docs/guides/zh/workflows.md)** — 接手陌生仓库建图、动工前画蓝图、指哪打哪改代码审 diff、工作白盒与自定义脚本上报。
+
 ### 几个硬边界
 - **不往业务仓库写文件**：所有画布、修改请求和运行记录都按项目存在 `~/.glasspipe/projects/<id>/`，不会产生 `.pipeline/`。
 - **源码读取带沙箱**：源码预览和 `git diff` 严格限制在项目根目录内，拦截 `..`、逃逸软链、`.env*`、`.pem`、`.key`；运行日志中的密钥在落盘前会先打码。
