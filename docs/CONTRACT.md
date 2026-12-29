@@ -701,6 +701,74 @@ export interface MacroPhase {
 3. **Verification (`npm run test:vscode`)**:
    - Extend `bridge.test.mjs`, `webTransport.test.mjs`, `hostPage.test.mjs`, and `vsix.test.mjs` to test all 5 whitelisted mutations (injecting bound `project_id`, rejecting foreign `project_id`/non-whitelisted mutations/oversized bodies, non-retryable network errors, generation isolation, copyable snippet origin without `vscode-webview://`, and full fresh `.vsix` repackaging).
 
+---
+
+## 10. V1.4 Step 3 — AI Client Native Embedding (MCP Apps · `ui://`)
+
+> Frozen single source of truth shared between `server/`, `cli/`, `web/`, `scripts/`, and `skills/glasspipe/`.
+> Implements the official **MCP Apps extension specification** (`io.modelcontextprotocol/ui`, protocol version `2026-01-26`, MIME type `text/html;profile=mcp-app`) with zero new runtime npm dependencies and zero external network calls from the sandboxed iframe.
+
+### 10.1 MCP Resource & Tool Surface (`server/src/mcpApp.ts`, `server/src/tools.ts`, `server/src/server.ts`)
+1. **UI Resource (`ui://glasspipe/viewer`)**:
+   - Registered via `server.registerResource('glasspipe-viewer', 'ui://glasspipe/viewer', ...)` with:
+     - `mimeType: 'text/html;profile=mcp-app'`
+     - `_meta: { ui: { csp: { connectDomains: [], resourceDomains: [] }, prefersBorder: true } }` (repeated on `contents[0]._meta` in `resources/read` response).
+   - Serves a single self-contained HTML document (`mcp-app/viewer.html`, built by `scripts/build-mcp-app.mjs` from `web/dist` with CSS, JS module, and SVG logo data URI inlined — zero `<link rel="stylesheet">`, zero external `<script src>`, zero external URLs).
+   - Resolved relative to `import.meta.url` (or explicit `webRoot` sibling `mcp-app/viewer.html`), NEVER `process.cwd()`. When the built file is absent (e.g., dev unit tests), returns a valid minimal `text/html;profile=mcp-app` fallback document cleanly instead of crashing.
+2. **Model-Facing Interactive Tool (`show_glasspipe`)**:
+   - Registered via `server.registerTool('show_glasspipe', ...)` with:
+     - `_meta: { ui: { resourceUri: 'ui://glasspipe/viewer', visibility: ['model', 'app'] }, 'ui/resourceUri': 'ui://glasspipe/viewer' }` (dual nested + flat key for broad MCP Apps host compatibility).
+     - `inputSchema`: `{ project_id?: string, project_dir?: string, view?: 'journey' | 'architecture' | 'runs', board_id?: string, node_id?: string }`.
+   - Enforces the exact same daemon project isolation as `resolve_project` / `get_cold_start_context` (respects `pinnedProjectId`, never guesses another project, never writes `.pipeline/` into target repos).
+   - **Zero LLM Context Bloat + Instant Hydration**:
+     - `content[0].text`: compact human-readable summary (project name, board titles, pending review count, active run count, verified loopback `url`) so text-only clients degrade gracefully.
+     - `structuredContent`: compact `{ project_id, project_name, view, board_id, node_id, url, is_demo, board_count, run_count, review_count }` (omits bulky board graphs).
+     - `_meta: { glasspipe: { project_id, project_name, view, board_id, node_id, url, snapshot } }`: carries the full initial `SnapshotPayload` for instant zero-round-trip iframe hydration (hidden from LLM context; guest falls back to `glasspipe_app_read` `op: 'boards'` if a host strips `_meta`).
+3. **App-Only Bridge Tools (`visibility: ['app']`)**:
+   - Hidden from LLM tool selection via `_meta: { ui: { visibility: ['app'] } }` while callable by the embedded Glasspipe iframe over the same MCP session:
+   - **`glasspipe_app_read`** (`annotations: { readOnlyHint: true }`):
+     - Input: `{ project_id: string, op: 'boards' | 'file' | 'diff' | 'search' | 'activity' | 'requests' | 'runs' | 'run', args?: Record<string, string | number> }`.
+     - Executes the exact same sandboxed, project-scoped read logic as §7.2 / §9 (`ProjectFiles` sandbox rejecting `..`, escaping symlinks, `.env*`, `.pem`, `.key` with `403 ACCESS_DENIED`).
+     - Returns `structuredContent: { ok: true, project_id, data }` AND `content: [{ type: 'text', text: JSON.stringify({ ok: true, project_id, data }) }]`. On error, returns `isError: true` + `structuredContent: { ok: false, status, error: { error, code, project_id, retryable } }` (and mirrored JSON text).
+   - **`glasspipe_app_mutate`** (`annotations: { readOnlyHint: false }`):
+     - Input: `{ project_id: string, op: 'createRequest' | 'updateRequest' | 'deleteRequest' | 'rescan' | 'deleteRun', args?: Record<string, string>, body?: Record<string, unknown> }`.
+     - Enforces exact §9 rules: strictly 5 whitelisted ops, rejects `project_id` inside `args`/`body`, rejects serialized `body` > 64 KB with `400 INVALID_INPUT`, enforces `demo` read-only (`403 DEMO_READ_ONLY`), pins `expected_revision` (`409`), and broadcasts live WS updates so browser/IDE/TUI tabs stay synchronized.
+     - Returns the same `{ ok: true, project_id, data }` / `{ ok: false, status, error }` envelope.
+
+### 10.2 Stdio Proxy Forwarding (`cli/src/mcpProxy.ts`)
+- Advertises `capabilities: { tools: {}, prompts: {}, resources: {} }` on the stdio `Server`.
+- Forwards `ListResourcesRequestSchema`, `ReadResourceRequestSchema`, and `ListResourceTemplatesRequestSchema` to the upstream HTTP daemon (safe read-only retry on daemon restart, matching `tools/list`).
+- Preserves client `capabilities` (specifically `extensions`, including `io.modelcontextprotocol/ui`) when opening the upstream `Client` session so the daemon can inspect UI extension support.
+- `glasspipe_app_mutate` (`readOnlyHint: false`) is NEVER silently retried on lost session.
+
+### 10.3 Guest MCP App Bridge & UI Integration (`web/src/mcpApp.ts`, `web/src/transport.ts`, `web/src/App.tsx`, `web/src/NodeInspector.tsx`)
+1. **JSON-RPC `postMessage` Guest Protocol (`web/src/mcpApp.ts`)**:
+   - Zero external runtime dependencies; speaks JSON-RPC 2.0 to `window.parent` strictly verifying `event.source === parent` on every incoming message.
+   - **Handshake**:
+     1. Sends request `ui/initialize` (`{ protocolVersion: '2026-01-26', appInfo: { name: 'glasspipe', version: '1.3.0' }, appCapabilities: {} }`).
+     2. Applies returned `hostContext` (`theme: 'light' | 'dark'`, `styles.variables` CSS custom properties) and immediately sends notification `ui/notifications/initialized`.
+   - **Host → Guest Notifications**:
+     - `ui/notifications/tool-input`: records requested `{ project_id, view, board_id, node_id }`.
+     - `ui/notifications/tool-result`: extracts `{ project_id, project_name, view, board_id, node_id, url }` + optional initial `_meta.glasspipe.snapshot`, transitions host state to `'ready'`, and serves the initial snapshot on the first `GET /api/boards` without an extra round-trip (falling back to `tools/call` `glasspipe_app_read` if snapshot was stripped).
+     - `ui/notifications/host-context-changed`: updates light/dark theme & host CSS variables live.
+     - `ui/resource-teardown`: stops polling timers, removes listeners, cancels pending calls cleanly.
+   - **Guest → Host Requests & Notifications**:
+     - `tools/call` → `glasspipe_app_read` / `glasspipe_app_mutate` (reusing `hostRead()` / `hostMutate()` strict whitelists; unwraps `structuredContent` with `content[0].text` JSON fallback; never retries mutations on error).
+     - `ui/open-link` (`{ url }`): validates `loopbackOrigin(url)` before requesting the host to open the local Glasspipe tab.
+     - `ui/message` (`{ role: 'user', content: [{ type: 'text', text }] }`): sends a follow-up instruction into the host chat when the user clicks **"发回对话"**.
+     - `ui/notifications/size-changed` (`{ width, height }`): debounced `ResizeObserver` height notification clamped to `[360, 900]` px.
+   - **Adaptive Live Sync**: `subscribe()` polls `glasspipe_app_read` (`op: 'boards'`) every `5000ms` while `document.visibilityState !== 'hidden'` (paused when hidden), emitting `snapshot` only when `(instance_id, stream_id, seq)` advances, plus triggering an immediate refresh after any successful `glasspipe_app_mutate`.
+2. **Embedded Host Compatibility (`web/src/transport.ts`, `App.tsx`, `NodeInspector.tsx`)**:
+   - `HostCapabilities['mode']` becomes `'browser' | 'ide' | 'mcp-app'` with optional `readonly canSendMessage?: boolean`.
+   - `detectTransport()` activates `createMcpAppTransport()` when `window.__GLASSPIPE_HOST__?.mode === 'mcp-app'`.
+   - `mcp-app` mode NEVER calls `fetch`, `WebSocket`, `history.pushState`, or `history.replaceState` (safe inside `origin: "null"` / `srcdoc` sandboxed iframes).
+   - `App.tsx` honors initial `{ view, board_id, node_id }` delivered via `IdeHostState` (`status: 'ready'`), applies `data-theme="dark" | "light"` from `hostContext`, and `NodeInspector.tsx` renders a quiet **"发回对话"** action when `canSendMessage` is true.
+   - Zero occurrences of the 7 banned internal jargon terms across `web/`, `server/`, `cli/`, and built `mcp-app/viewer.html`.
+
+### 10.4 Packaging & Automated Acceptance (`scripts/build-mcp-app.mjs`, `scripts/build-release.mjs`, `npm run test:mcp-app`)
+- `scripts/build-mcp-app.mjs` bundles `web/dist` into a single self-contained HTML file (`server/dist/mcp-app/viewer.html`, copied to `cli/dist/mcp-app/viewer.html` by `build-release.mjs`), injecting `window.__GLASSPIPE_HOST__ = { mode: 'mcp-app', logo: 'data:image/svg+xml;base64,...' }` and escaping `</style>` / `</script>`.
+- `npm run test:mcp-app` runs both `scripts/test-mcp-app-server.mjs` (HTTP + stdio proxy + resource + tools + sandbox + WS sync) and `scripts/test-mcp-app-web.mjs` (guest JSON-RPC handshake + hydration + reads/writes + theme + resize + teardown + 0 banned words).
+
 
 
 
