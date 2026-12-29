@@ -1,7 +1,10 @@
 // Wire fields consumed by the terminal. The CLI must compile and ship independently of server/src.
-export type View = 'work' | 'journey' | 'arch';
+export type View = 'work' | 'journey' | 'arch' | 'git';
+/** The map views Tab cycles through. The Git workbench has its own Tab (sub-tabs). */
 export const views: View[] = ['work', 'journey', 'arch'];
-export const labels = { work: '工作白盒', journey: '用户全流程', arch: '系统架构' };
+/** Every top-bar tab, in key order: 1 2 3 4. */
+export const tabViews: View[] = ['work', 'journey', 'arch', 'git'];
+export const labels = { work: '工作白盒', journey: '用户全流程', arch: '系统架构', git: 'Git' };
 export interface Source {
   path: string;
   text?: string;
@@ -272,4 +275,80 @@ export function mapRows(s: Snapshot, board: Board, folded: Set<string>): Row[] {
     for (const [layer, list] of layers) list.forEach((n, i) => visit(n, 0, false, i ? undefined : layer));
   }
   return rows;
+}
+
+// ---- Git workbench and file tree (V1.5) ----
+export interface ModuleRef {
+  board_id: string;
+  node_id: string;
+  title: string;
+}
+export interface GitFileEntry {
+  path: string;
+  index: string;
+  working: string;
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+  orig_path?: string;
+  additions?: number;
+  deletions?: number;
+  modules: ModuleRef[];
+}
+export interface GitStatus {
+  is_git: boolean;
+  branch: string | null;
+  head: string | null;
+  detached: boolean;
+  ahead: number;
+  behind: number;
+  staged_count: number;
+  unstaged_count: number;
+  untracked_count: number;
+  files: GitFileEntry[];
+}
+export interface GitDiff extends Diff {
+  staged?: boolean;
+  commit?: string | null;
+  has_changes?: boolean;
+  files_changed?: { path: string; status: string; additions: number; deletions: number }[];
+}
+export interface GitBranches {
+  is_git: boolean;
+  current: string | null;
+  branches: {
+    name: string;
+    current: boolean;
+    head: string;
+    subject: string;
+    upstream?: string;
+    ahead: number;
+    behind: number;
+  }[];
+  worktrees: { path: string; branch: string | null; head: string; current: boolean }[];
+}
+export interface GitCommit {
+  hash: string;
+  short_hash: string;
+  subject: string;
+  author: string;
+  relative_time: string;
+  files: string[];
+  modules: ModuleRef[];
+}
+export interface GitLog {
+  is_git: boolean;
+  commits: GitCommit[];
+}
+export interface TreeFile {
+  path: string;
+  git_status?: string;
+  staged?: boolean;
+  unstaged?: boolean;
+  modules: ModuleRef[];
+}
+export interface FileTree {
+  truncated: boolean;
+  total: number;
+  files: TreeFile[];
 }

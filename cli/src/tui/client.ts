@@ -1,7 +1,20 @@
 import { request } from 'node:http';
 import WebSocket from 'ws';
 import { CliError, host, origin } from '../control.js';
-import type { Snapshot, Source, Draft, Diff, Hit, Mark, Preview } from './model.js';
+import type {
+  Snapshot,
+  Source,
+  Draft,
+  Diff,
+  Hit,
+  Mark,
+  Preview,
+  FileTree,
+  GitBranches,
+  GitDiff,
+  GitLog,
+  GitStatus,
+} from './model.js';
 
 const maxResponseBytes = 32 * 1024 * 1024;
 
@@ -30,9 +43,10 @@ export class Client {
     params: Record<string, string> = {},
     method = 'GET',
     body?: object,
+    timeout = 15000,
   ): Promise<T> {
     const query = new URLSearchParams({ ...params, project_id: this.project });
-    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15000)]);
+    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(timeout)]);
     return new Promise((resolve, reject) => {
       const req = request(
         `${origin(this.port)}${path}?${query}`,
@@ -104,6 +118,51 @@ export class Client {
   }
   rescan() {
     return this.json<{ seq: number }>('/api/projects/rescan', {}, 'POST', {});
+  }
+
+  // ---- Git workbench and file tree (V1.5). Every write returns the fresh status. ----
+  gitStatus() {
+    return this.json<GitStatus>('/api/git/status');
+  }
+  gitDiff(target: { path?: string; staged?: boolean; commit?: string }) {
+    return this.json<GitDiff>('/api/git/diff', {
+      ...(target.path && { path: target.path }),
+      ...(target.staged !== undefined && { staged: target.staged ? '1' : '0' }),
+      ...(target.commit && { commit: target.commit }),
+    });
+  }
+  gitBranches() {
+    return this.json<GitBranches>('/api/git/branches');
+  }
+  gitLog(limit = 25) {
+    return this.json<GitLog>('/api/git/log', { limit: String(limit) });
+  }
+  tree() {
+    return this.json<FileTree>('/api/tree');
+  }
+  gitStage(target: { paths?: string[]; all?: boolean }) {
+    return this.json<{ status: GitStatus }>('/api/git/stage', {}, 'POST', target);
+  }
+  gitUnstage(target: { paths?: string[]; all?: boolean }) {
+    return this.json<{ status: GitStatus }>('/api/git/unstage', {}, 'POST', target);
+  }
+  gitDiscard(path: string, untracked: boolean) {
+    return this.json<{ status: GitStatus }>('/api/git/discard', {}, 'POST', {
+      path,
+      ...(untracked && { untracked: true }),
+    });
+  }
+  gitCommit(message: string) {
+    return this.json<{ hash: string; subject: string; status: GitStatus }>('/api/git/commit', {}, 'POST', {
+      message,
+    });
+  }
+  gitCheckout(branch: string) {
+    return this.json<{ branch: string; status: GitStatus }>('/api/git/checkout', {}, 'POST', { branch });
+  }
+  // A push can wait on the network much longer than a local read.
+  gitPush() {
+    return this.json<{ output: string; status: GitStatus }>('/api/git/push', {}, 'POST', {}, 120000);
   }
 }
 

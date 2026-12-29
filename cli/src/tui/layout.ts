@@ -11,6 +11,7 @@ import type {
 } from './canvasTypes.js';
 import { CellBuffer, cleanText, drawBox, fitText, glyphFor, textWidth, type BoxStyle, type Tone } from './canvas.js';
 import type { Board, Run, Snapshot, Step, View } from './model.js';
+import type { ChangeCounts } from './git.js';
 
 /**
  * 2D spatial layouts for the terminal canvas (docs/CONTRACT.md §8.4).
@@ -90,9 +91,13 @@ function messageScene(view: View, width: number, height: number, message: string
 const label = (n: Step) => (n.short_title || n.title || n.id).trim();
 const subtitle = (n: Step) => n.spec?.responsibility || n.detail?.summary || n.trigger || n.outcome || '';
 
-function nodeBadges(s: Snapshot, board: Board, n: Step): Badge[] {
+function nodeBadges(s: Snapshot, board: Board, n: Step, changes?: ChangeCounts): Badge[] {
   const key = `${board.board_id}:${n.id}`;
   const out: Badge[] = [];
+  // Uncommitted files of this module: ✎ in the working tree, ● staged for the next commit.
+  const git = changes?.get(key);
+  if (git?.unstaged) out.push({ text: `✎${git.unstaged}`, tone: 'branch' });
+  if (git?.staged) out.push({ text: `●${git.staged}`, tone: 'ok' });
   if (n.child_board_id) {
     const child = s.boards[n.child_board_id];
     out.push({ text: child ? `+${child.nodes.length}` : '+', tone: 'drill' });
@@ -529,7 +534,7 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
 
   // Sizes: generous gaps (room for edge labels) on the wide strip, tighter when narrow.
   const content = (n: Step) => {
-    const b = nodeBadges(s, board, n);
+    const b = nodeBadges(s, board, n, input.changes);
     return textWidth(label(n)) + (b.length ? 1 + badgesWidth(b) : 0);
   };
   const widths = columns.map((c) =>
@@ -713,7 +718,7 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
       border: isSel ? 'selected' : planned ? 'planned' : 'border',
       text: label(n),
       textTone: isSel ? 'title' : undefined,
-      badges: nodeBadges(s, board, n),
+      badges: nodeBadges(s, board, n, input.changes),
       sub: subtitle(n),
     });
   }
@@ -920,7 +925,7 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
   // Branch steps show how many ways they go (`◇2`); collapsed steps show what is folded away
   // (`▸3`). Neither looks like the blue drill-down count (`+N`) from a child board.
   const badgesOf = (t: TreeNode) => {
-    const list = nodeBadges(s, board, t.node);
+    const list = nodeBadges(s, board, t.node, input.changes);
     const effect = effectBadge(t.node);
     if (effect) list.push(effect);
     const ways = branches.get(t.node.id) ?? 0;

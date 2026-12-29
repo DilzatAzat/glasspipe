@@ -20,7 +20,11 @@ export async function runTui(port: number, id: string, options: Options) {
   try {
     const state = new State(await api.boards(), api, options.view);
     if (options.once) {
+      // One frame: read the Git status (badge, card marks, workbench) before drawing.
+      if (state.view === 'git') await state.handle({ text: '4' }).catch(() => {});
+      else await state.refreshGit();
       stdout.write(render(state, ...size()).join('\n') + '\n');
+      state.dispose();
       return;
     }
     let finish: () => void, fail: (e: unknown) => void;
@@ -55,6 +59,10 @@ export async function runTui(port: number, id: string, options: Options) {
         setImmediate(draw);
       }
     }
+    // Git status and previews arrive in the background: repaint when they land.
+    state.changed = redraw;
+    if (state.view === 'git') void state.handle({ text: '4' }).then(redraw, error);
+    else void state.refreshGit().then(redraw);
     const feed = new LiveFeed(
       api,
       state.data,
@@ -126,6 +134,8 @@ export async function runTui(port: number, id: string, options: Options) {
         for (const signal of signals) process.off(signal, quit);
         input.dispose();
         feed.close();
+        state.changed = undefined;
+        state.dispose();
       }
     }
   } finally {
