@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" fill="none">
   <rect width="1200" height="280" rx="16" fill="#0D1117" stroke="#263244" stroke-width="1.5"/>
-  <text x="32" y="34" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" letter-spacing="1.2">1 LOCAL DAEMON  ·  3 ZERO-BROWSER NATIVE SURFACES  ·  ZERO REPO POLLUTION</text>
+  <text x="32" y="34" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="0.8">ONE BACKGROUND PROCESS ON 127.0.0.1  ·  TERMINAL, EDITOR, AND AI CHAT</text>
 
   <!-- Left: AI Clients -->
   <rect x="32" y="58" width="212" height="190" rx="12" fill="#161B22" stroke="#30363D" stroke-width="1.5"/>
-  <text x="48" y="84" fill="#C4B5FD" font-family="ui-monospace, monospace" font-size="11" font-weight="700">AI CLIENTS (MCP + SKILL)</text>
+  <text x="48" y="84" fill="#C4B5FD" font-family="ui-monospace, monospace" font-size="11" font-weight="700">AI CLIENTS (MCP)</text>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="600" fill="#E2E8F0">
     <rect x="48" y="98" width="180" height="28" rx="6" fill="#1E1B4B" stroke="#4C1D95"/>
     <text x="60" y="116">Claude Code / Desktop</text>
@@ -16,23 +16,23 @@
     <text x="60" y="224">Antigravity</text>
   </g>
 
-  <!-- Arrow AI -> Daemon -->
+  <!-- Arrow AI -> Server -->
   <path d="M 244 153 H 336" stroke="#A78BFA" stroke-width="2"/>
   <polygon points="335,148 345,153 335,158" fill="#A78BFA"/>
   <text x="292" y="142" text-anchor="middle" fill="#C4B5FD" font-family="ui-monospace, monospace" font-size="10.5">glasspipe mcp</text>
 
-  <!-- Center: Single-Port Daemon -->
+  <!-- Center: Server -->
   <rect x="346" y="58" width="302" height="190" rx="14" fill="#161B22" stroke="#3B82F6" stroke-width="2"/>
   <rect x="364" y="72" width="266" height="26" rx="7" fill="#172554"/>
-  <text x="497" y="89" text-anchor="middle" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">GLASSPIPE LOCAL DAEMON</text>
-  <text x="497" y="120" text-anchor="middle" fill="#F1F5F9" font-family="-apple-system, sans-serif" font-size="14" font-weight="700">127.0.0.1:3100  ·  Multi-Project</text>
-  <text x="497" y="140" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, monospace" font-size="11">REST + WS + MCP + ui://</text>
+  <text x="497" y="89" text-anchor="middle" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">GLASSPIPE SERVER</text>
+  <text x="497" y="120" text-anchor="middle" fill="#F1F5F9" font-family="-apple-system, sans-serif" font-size="14" font-weight="700">127.0.0.1:3100  ·  per project</text>
+  <text x="497" y="140" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, monospace" font-size="11">REST · WebSocket · MCP · ui://</text>
   <line x1="366" y1="156" x2="628" y2="156" stroke="#30363D"/>
-  <text x="366" y="179" fill="#34D399" font-family="ui-monospace, monospace" font-size="10.5">✓ State in ~/.glasspipe/projects/&lt;id&gt;/</text>
-  <text x="366" y="199" fill="#34D399" font-family="ui-monospace, monospace" font-size="10.5">✓ Read-only sandbox + secret redaction</text>
-  <text x="366" y="219" fill="#34D399" font-family="ui-monospace, monospace" font-size="10.5">✓ Zero .pipeline/ files in target repo</text>
+  <text x="366" y="179" fill="#34D399" font-family="ui-monospace, monospace" font-size="10.5">• Stores state in ~/.glasspipe/</text>
+  <text x="366" y="199" fill="#34D399" font-family="ui-monospace, monospace" font-size="10.5">• Blocks .env / .key / symlink escapes</text>
+  <text x="366" y="219" fill="#34D399" font-family="ui-monospace, monospace" font-size="10.5">• Never writes files into your repo</text>
 
-  <!-- Fan-out Daemon -> 3 Native Surfaces -->
+  <!-- Fan-out -->
   <path d="M 648 153 H 696 V 88 H 726" stroke="#60A5FA" stroke-width="2"/>
   <path d="M 648 153 H 726" stroke="#60A5FA" stroke-width="2"/>
   <path d="M 696 153 V 218 H 726" stroke="#60A5FA" stroke-width="2"/>
@@ -40,16 +40,16 @@
   <polygon points="725,148 735,153 725,158" fill="#60A5FA"/>
   <polygon points="725,213 735,218 725,223" fill="#60A5FA"/>
 
-  <!-- Right: 3 Zero-Browser Embedded Surfaces -->
+  <!-- Right: Clients -->
   <rect x="736" y="58" width="432" height="58" rx="10" fill="#161B22" stroke="#475569" stroke-width="1.5"/>
-  <text x="754" y="82" fill="#F1F5F9" font-family="-apple-system, sans-serif" font-size="14" font-weight="700">1. Terminal 2D TUI  (glasspipe tui)</text>
-  <text x="754" y="102" fill="#94A3B8" font-family="ui-monospace, monospace" font-size="10.5">Ghostty / tmux 2D canvas · SGR mouse · source &amp; diff</text>
+  <text x="754" y="82" fill="#F1F5F9" font-family="-apple-system, sans-serif" font-size="14" font-weight="700">Terminal TUI  (glasspipe tui)</text>
+  <text x="754" y="102" fill="#94A3B8" font-family="ui-monospace, monospace" font-size="10.5">2D box-and-arrow canvas · mouse &amp; keys · source &amp; diff</text>
 
   <rect x="736" y="124" width="432" height="58" rx="10" fill="#161B22" stroke="#3B82F6" stroke-width="1.5"/>
-  <text x="754" y="148" fill="#93C5FD" font-family="-apple-system, sans-serif" font-size="14" font-weight="700">2. IDE Full-Loop Sidebar  (.vsix)</text>
-  <text x="754" y="168" fill="#94A3B8" font-family="ui-monospace, monospace" font-size="10.5">VS Code / Cursor · jump-to-line · request &amp; review diff</text>
+  <text x="754" y="148" fill="#93C5FD" font-family="-apple-system, sans-serif" font-size="14" font-weight="700">VS Code / Cursor Sidebar  (.vsix)</text>
+  <text x="754" y="168" fill="#94A3B8" font-family="ui-monospace, monospace" font-size="10.5">Open exact lines · queue requests · approve diffs</text>
 
   <rect x="736" y="190" width="432" height="58" rx="10" fill="#161B22" stroke="#10B981" stroke-width="1.5"/>
-  <text x="754" y="214" fill="#6EE7B7" font-family="-apple-system, sans-serif" font-size="14" font-weight="700">3. AI Chat Inline View  (ui:// MCP Apps)</text>
+  <text x="754" y="214" fill="#6EE7B7" font-family="-apple-system, sans-serif" font-size="14" font-weight="700">AI Chat Inline View  (ui:// MCP Apps)</text>
   <text x="754" y="234" fill="#94A3B8" font-family="ui-monospace, monospace" font-size="10.5">show_glasspipe · sandboxed iframe · dark/light · ui/message</text>
 </svg>

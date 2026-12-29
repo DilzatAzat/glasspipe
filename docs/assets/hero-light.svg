@@ -1,103 +1,88 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" fill="none">
   <defs>
     <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
       <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#E2E8F0" stroke-width="1"/>
     </pattern>
-    <linearGradient id="glassPipe" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#2056C9" stop-opacity="0.14"/>
-      <stop offset="50%" stop-color="#3B82F6" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#087254" stop-opacity="0.14"/>
-    </linearGradient>
-    <linearGradient id="pipeStroke" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#2056C9"/>
-      <stop offset="55%" stop-color="#7145B4"/>
-      <stop offset="100%" stop-color="#087254"/>
+    <linearGradient id="glassTint" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2056C9" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#087254" stop-opacity="0.08"/>
     </linearGradient>
   </defs>
 
-  <!-- Canvas -->
-  <rect width="1200" height="320" rx="18" fill="#F8FAFC"/>
-  <rect width="1200" height="320" rx="18" fill="url(#grid)" opacity="0.65"/>
-  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="17.25" stroke="#D7E1EF" stroke-width="1.5"/>
+  <rect width="1200" height="300" rx="16" fill="#F8FAFC"/>
+  <rect width="1200" height="300" rx="16" fill="url(#grid)" opacity="0.6"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="15.25" stroke="#D7E1EF" stroke-width="1.5"/>
 
-  <!-- Top subtle metadata bar -->
-  <text x="48" y="42" fill="#50647E" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" letter-spacing="1.4">TRANSPARENT CODE &amp; AGENT PIPELINE COMPANION · ZERO REPO POLLUTION · LOCAL-FIRST MCP</text>
-  <rect x="1032" y="26" width="120" height="24" rx="12" fill="#EFF6FF" stroke="#BFDBFE"/>
-  <circle cx="1050" cy="38" r="4" fill="#087254"/>
-  <text x="1062" y="42" fill="#1E40AF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">V1.4 READY</text>
+  <!-- Top bar -->
+  <text x="48" y="40" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" letter-spacing="0.8">CODE-LINKED REPO MAP  ·  MCP &amp; MCP APPS  ·  READ-ONLY ON TARGET REPOS</text>
+  <rect x="1084" y="24" width="68" height="24" rx="12" fill="#EFF6FF" stroke="#BFDBFE"/>
+  <text x="1118" y="40" text-anchor="middle" fill="#1E40AF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">v1.4</text>
 
-  <!-- Left brand block -->
-  <g transform="translate(48, 76)">
-    <rect width="58" height="58" rx="15" fill="#2056C9"/>
-    <path d="M13 29h6.5c11 0 6.5-14.5 17.5-14.5h6.5M19.5 29c11 0 6.5 14.5 17.5 14.5h6.5" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round"/>
-    <rect x="8.5" y="23.5" width="11" height="11" rx="3" fill="#FFFFFF"/>
-    <rect x="35.5" y="9" width="13" height="11" rx="3" fill="#FFFFFF"/>
-    <rect x="35.5" y="38" width="13" height="11" rx="3" fill="#FFFFFF"/>
+  <!-- Brand -->
+  <g transform="translate(48, 74)">
+    <rect width="54" height="54" rx="14" fill="#2056C9"/>
+    <path d="M12 27h6c10.5 0 6-13.5 16.5-13.5h6M18 27c10.5 0 6 13.5 16.5 13.5h6" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round"/>
+    <rect x="8" y="22" width="10" height="10" rx="2.5" fill="#FFFFFF"/>
+    <rect x="33" y="8.5" width="12" height="10" rx="2.5" fill="#FFFFFF"/>
+    <rect x="33" y="35.5" width="12" height="10" rx="2.5" fill="#FFFFFF"/>
   </g>
-  <text x="126" y="116" fill="#16283C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="44" font-weight="800" letter-spacing="-0.8">Glasspipe</text>
-  <text x="48" y="166" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="18.5" font-weight="600">Turn black-box codebases &amp; AI agents</text>
-  <text x="48" y="193" fill="#50647E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="18.5" font-weight="500">into transparent glass pipes.</text>
+  <text x="118" y="112" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="42" font-weight="800" letter-spacing="-0.8">Glasspipe</text>
+  <text x="48" y="160" fill="#1E293B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="18" font-weight="600">See how a repo actually works, point at what to change,</text>
+  <text x="48" y="186" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="18" font-weight="500">and review the diff where you already work.</text>
 
-  <!-- Bottom-left surface pills -->
-  <g transform="translate(48, 224)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600">
-    <rect x="0" y="0" width="152" height="34" rx="8" fill="#FFFFFF" stroke="#D7E1EF"/>
-    <text x="16" y="21" fill="#16283C">&gt;_ Terminal TUI</text>
+  <!-- Surface chips -->
+  <g transform="translate(48, 214)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">
+    <rect x="0" y="0" width="144" height="32" rx="7" fill="#FFFFFF" stroke="#CBD5E1"/>
+    <text x="16" y="20" fill="#0F172A">glasspipe tui</text>
 
-    <rect x="164" y="0" width="160" height="34" rx="8" fill="#FFFFFF" stroke="#D7E1EF"/>
-    <text x="180" y="21" fill="#16283C">[] IDE Sidebar</text>
+    <rect x="156" y="0" width="164" height="32" rx="7" fill="#FFFFFF" stroke="#CBD5E1"/>
+    <text x="172" y="20" fill="#0F172A">VS Code / Cursor</text>
 
-    <rect x="336" y="0" width="184" height="34" rx="8" fill="#FFFFFF" stroke="#D7E1EF"/>
-    <text x="352" y="21" fill="#2056C9">ui:// MCP Apps</text>
+    <rect x="332" y="0" width="176" height="32" rx="7" fill="#FFFFFF" stroke="#93C5FD"/>
+    <text x="348" y="20" fill="#2056C9">ui:// MCP Apps</text>
   </g>
-  <text x="48" y="284" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">Claude Code · Codex · Cursor · VS Code · Antigravity · Claude Desktop</text>
+  <text x="48" y="272" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Claude Code · Codex · Cursor · VS Code · Antigravity · Claude Desktop</text>
 
-  <!-- Right architectural glass-pipe schematic -->
-  <g transform="translate(620, 74)">
-    <!-- Outer glass conduit -->
-    <rect x="0" y="10" width="532" height="202" rx="16" fill="url(#glassPipe)" stroke="#CBD5E1" stroke-width="1.2"/>
-    <text x="18" y="34" fill="#50647E" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">GLASSPIPE LIVE CONDUIT  ·  127.0.0.1</text>
+  <!-- Right diagram -->
+  <g transform="translate(620, 68)">
+    <rect x="0" y="0" width="532" height="198" rx="14" fill="url(#glassTint)" stroke="#CBD5E1" stroke-width="1.2"/>
+    <text x="18" y="24" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">127.0.0.1  ·  STATE IN ~/.glasspipe/</text>
 
-    <!-- Column 1: Source & Agents -->
-    <rect x="18" y="54" width="128" height="54" rx="10" fill="#FFFFFF" stroke="#16283C" stroke-width="1.5"/>
-    <text x="32" y="77" fill="#16283C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700">Your Repo</text>
-    <text x="32" y="95" fill="#64748B" font-family="ui-monospace, monospace" font-size="11">read-only scan</text>
+    <rect x="18" y="44" width="128" height="54" rx="9" fill="#FFFFFF" stroke="#334155" stroke-width="1.4"/>
+    <text x="32" y="67" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700">Repository</text>
+    <text x="32" y="85" fill="#64748B" font-family="ui-monospace, monospace" font-size="11">read-only</text>
 
-    <rect x="18" y="128" width="128" height="54" rx="10" fill="#FFFFFF" stroke="#7145B4" stroke-width="1.5"/>
-    <text x="32" y="151" fill="#7145B4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700">AI Agents</text>
-    <text x="32" y="169" fill="#64748B" font-family="ui-monospace, monospace" font-size="11">MCP + sessions</text>
+    <rect x="18" y="118" width="128" height="54" rx="9" fill="#FFFFFF" stroke="#7145B4" stroke-width="1.4"/>
+    <text x="32" y="141" fill="#7145B4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700">AI Clients</text>
+    <text x="32" y="159" fill="#64748B" font-family="ui-monospace, monospace" font-size="11">MCP + sessions</text>
 
-    <!-- Orthogonal glass pipes -->
-    <path d="M 146 81 H 178 V 118 H 204" stroke="url(#pipeStroke)" stroke-width="2.2" fill="none"/>
-    <path d="M 146 155 H 178 V 118" stroke="url(#pipeStroke)" stroke-width="2.2" fill="none"/>
-    <polygon points="204,113 213,118 204,123" fill="#2056C9"/>
+    <path d="M 146 71 H 178 V 108 H 204" stroke="#2056C9" stroke-width="2" fill="none"/>
+    <path d="M 146 145 H 178 V 108" stroke="#7145B4" stroke-width="2" fill="none"/>
+    <polygon points="204,103 213,108 204,113" fill="#2056C9"/>
 
-    <!-- Column 2: Transparent Core -->
-    <rect x="214" y="68" width="122" height="100" rx="12" fill="#FFFFFF" stroke="#2056C9" stroke-width="2"/>
-    <rect x="224" y="78" width="102" height="22" rx="6" fill="#EFF6FF"/>
-    <text x="275" y="93" text-anchor="middle" fill="#2056C9" font-family="ui-monospace, monospace" font-size="11" font-weight="700">WHITE-BOX</text>
-    <text x="275" y="119" text-anchor="middle" fill="#16283C" font-family="-apple-system, sans-serif" font-size="13" font-weight="700">Code-Anchored</text>
-    <text x="275" y="137" text-anchor="middle" fill="#50647E" font-family="-apple-system, sans-serif" font-size="12">Map · Trace · Diff</text>
-    <text x="275" y="155" text-anchor="middle" fill="#087254" font-family="ui-monospace, monospace" font-size="10.5">~/.glasspipe</text>
+    <rect x="214" y="58" width="122" height="100" rx="11" fill="#FFFFFF" stroke="#2056C9" stroke-width="1.8"/>
+    <text x="275" y="86" text-anchor="middle" fill="#2056C9" font-family="ui-monospace, monospace" font-size="11" font-weight="700">GLASSPIPE</text>
+    <text x="275" y="109" text-anchor="middle" fill="#0F172A" font-family="-apple-system, sans-serif" font-size="13" font-weight="700">Live Graph</text>
+    <text x="275" y="128" text-anchor="middle" fill="#475569" font-family="-apple-system, sans-serif" font-size="12">Source · Diff</text>
+    <text x="275" y="146" text-anchor="middle" fill="#087254" font-family="ui-monospace, monospace" font-size="10.5">Queue · Runs</text>
 
-    <!-- Fan-out pipes to 3 dimensions -->
-    <path d="M 336 118 H 362 V 66 H 380" stroke="#2056C9" stroke-width="2" fill="none"/>
-    <path d="M 336 118 H 380" stroke="#7145B4" stroke-width="2" fill="none"/>
-    <path d="M 362 118 V 170 H 380" stroke="#087254" stroke-width="2" fill="none"/>
-    <polygon points="379,61 388,66 379,71" fill="#2056C9"/>
-    <polygon points="379,113 388,118 379,123" fill="#7145B4"/>
-    <polygon points="379,165 388,170 379,175" fill="#087254"/>
+    <path d="M 336 108 H 362 V 56 H 380" stroke="#2056C9" stroke-width="1.8" fill="none"/>
+    <path d="M 336 108 H 380" stroke="#7145B4" stroke-width="1.8" fill="none"/>
+    <path d="M 362 108 V 160 H 380" stroke="#087254" stroke-width="1.8" fill="none"/>
+    <polygon points="379,51 388,56 379,61" fill="#2056C9"/>
+    <polygon points="379,103 388,108 379,113" fill="#7145B4"/>
+    <polygon points="379,155 388,160 379,165" fill="#087254"/>
 
-    <!-- Column 3: 3 White-Box Views -->
-    <rect x="389" y="45" width="126" height="42" rx="9" fill="#FFFFFF" stroke="#2056C9" stroke-width="1.5"/>
-    <text x="403" y="64" fill="#2056C9" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="700">User Journey</text>
-    <text x="403" y="79" fill="#64748B" font-family="ui-monospace, monospace" font-size="10.5">flows + errors</text>
+    <rect x="389" y="35" width="126" height="42" rx="8" fill="#FFFFFF" stroke="#2056C9" stroke-width="1.4"/>
+    <text x="403" y="54" fill="#2056C9" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="700">User Flows</text>
+    <text x="403" y="69" fill="#64748B" font-family="ui-monospace, monospace" font-size="10.5">paths + errors</text>
 
-    <rect x="389" y="97" width="126" height="42" rx="9" fill="#FFFFFF" stroke="#7145B4" stroke-width="1.5"/>
-    <text x="403" y="116" fill="#7145B4" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="700">Architecture</text>
-    <text x="403" y="131" fill="#64748B" font-family="ui-monospace, monospace" font-size="10.5">layers + calls</text>
+    <rect x="389" y="87" width="126" height="42" rx="8" fill="#FFFFFF" stroke="#7145B4" stroke-width="1.4"/>
+    <text x="403" y="106" fill="#7145B4" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="700">Architecture</text>
+    <text x="403" y="121" fill="#64748B" font-family="ui-monospace, monospace" font-size="10.5">modules + calls</text>
 
-    <rect x="389" y="149" width="126" height="42" rx="9" fill="#FFFFFF" stroke="#087254" stroke-width="1.5"/>
-    <text x="403" y="168" fill="#087254" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="700">Work White-Box</text>
-    <text x="403" y="183" fill="#64748B" font-family="ui-monospace, monospace" font-size="10.5">phases + diff</text>
+    <rect x="389" y="139" width="126" height="42" rx="8" fill="#FFFFFF" stroke="#087254" stroke-width="1.4"/>
+    <text x="403" y="158" fill="#087254" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="700">Agent Runs</text>
+    <text x="403" y="173" fill="#64748B" font-family="ui-monospace, monospace" font-size="10.5">phases + diffs</text>
   </g>
 </svg>
