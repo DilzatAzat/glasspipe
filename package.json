@@ -22,6 +22,8 @@
     "test:vscode": "npm run test --prefix extensions/vscode",
     "test:tui-canvas": "npm run build --prefix cli && node scripts/test-tui-canvas.mjs",
     "test:tui": "npm run build --prefix cli && node scripts/test-tui.mjs",
+    "test:tui-git": "npm run build --prefix cli && node scripts/test-tui-git.mjs",
+    "test:git-ops": "npm run build --prefix server && node scripts/test-git-ops.mjs",
     "test:v13": "node scripts/test-v13.mjs"
   }
 }

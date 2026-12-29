@@ -400,10 +400,10 @@ try {
   const prefix = ['generated', 'a'.repeat(160), 'b'.repeat(160), 'c'.repeat(160)].join('/');
   mkdirSync(join(bulk, prefix), { recursive: true });
   await git('init', '-b', 'main', bulk);
-  const bulkId = await register(bulk);
   const count = 13000;
   const leaf = n => `${String(n).padStart(5, '0')}-${'x'.repeat(170)}.txt`;
   for (let n = 0; n < count; n++) writeFileSync(join(bulk, prefix, leaf(n)), '');
+  const bulkId = await register(bulk);
   const bigStatus = await api('status', { project: bulkId });
   assert.equal(bigStatus.truncated, true);
   assert.equal(bigStatus.branch, 'main');
