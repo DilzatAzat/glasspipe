@@ -39,14 +39,28 @@ Glasspipe는 실제 소스 코드 줄에 연결된 저장소 인터랙티브 맵
 
 <h2 id="스크린샷">스크린샷</h2>
 
-### 터미널 2D TUI (`glasspipe tui`)
+### 1. VS Code / Cursor 내부 (사이드바 `.vsix`)
+코드 편집기 바로 옆 액티비티 바에 자리합니다. 노드를 열어 설명과 영향 줄 번호를 확인하고 **에디터에서 열기**를 누르면 오른쪽 편집기의 해당 줄로 바로 이동하며, 수정 요청 등록과 `git diff` 검토도 IDE 안에서 끝낼 수 있습니다.
+
+<p align="center">
+  <img src="../../docs/assets/preview-vscode.png" alt="VS Code와 Cursor 사이드바에서 코드 줄로 바로 이동하는 Glasspipe" width="100%" />
+</p>
+
+### 2. Claude / AI 채팅 창 내부 (MCP Apps `ui://`)
+MCP Apps를 지원하는 클라이언트(Claude Desktop, Cursor, VS Code Chat)에서 `show_glasspipe`를 호출하면 대화 스레드 안에 `ui://glasspipe/viewer`가 인라인으로 열립니다. 다크/라이트 테마가 자동 동기화되며 각 노드에서 바로 대화로 보낼 수 있습니다.
+
+<p align="center">
+  <img src="../../docs/assets/preview-claude-chat.png" alt="AI 채팅 스레드 안에 MCP Apps로 삽입된 Glasspipe" width="100%" />
+</p>
+
+### 3. 터미널 내부 (`glasspipe tui`)
 Ghostty나 tmux 창 안에서 2D 아키텍처 맵, 사용자 흐름, 실행 현황을 그대로 표시합니다. 마우스 클릭, 휠 스크롤, 방향키 이동을 지원하며 모달로 소스 코드(`v`), 통합 `git diff`(`g`), 수정 요청 등록(`r`), 검색(`/`)까지 터미널을 벗어나지 않고 처리할 수 있습니다.
 
 <p align="center">
   <img src="../../docs/assets/preview-tui.png" alt="tmux에서 실행 중인 Glasspipe 2D TUI" width="100%" />
 </p>
 
-### 세 가지 연동 뷰 (IDE 사이드바 · MCP Apps · 브라우저)
+### 세 가지 연동 뷰 (전체 캔버스 상세)
 
 <table>
   <tr>

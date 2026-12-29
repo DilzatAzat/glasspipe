@@ -4,6 +4,10 @@
 
 Glasspipe 实现了官方 **MCP Apps 扩展协议**（`io.modelcontextprotocol/ui`，版本 `2026-01-26`）。在支持 MCP Apps 的图形化 AI 客户端（例如 Claude Desktop、Cursor、VS Code Chat）里，Glasspipe 的交互视图可以直接嵌在聊天消息中渲染。
 
+<p align="center">
+  <img src="../../assets/preview-claude-chat.png" alt="Glasspipe 通过 MCP Apps 直接内嵌在 Claude / AI 对话窗中" width="100%" />
+</p>
+
 ---
 
 ## 1. 准备工作

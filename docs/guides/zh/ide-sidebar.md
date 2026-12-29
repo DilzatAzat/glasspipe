@@ -4,6 +4,10 @@
 
 Glasspipe 扩展把完整可交互界面嵌进 VS Code（`^1.85.0`）和 Cursor 的左侧活动栏里：看图、点代码直接跳行到编辑器、提修改要求、审 `git diff` 点通过或退回，全部在 IDE 里完成，不用切浏览器。
 
+<p align="center">
+  <img src="../../assets/preview-vscode.png" alt="Glasspipe 在 VS Code / Cursor 左侧边栏中点选节点并直达右侧源码行" width="100%" />
+</p>
+
 ---
 
 ## 1. 打包并安装 `.vsix`

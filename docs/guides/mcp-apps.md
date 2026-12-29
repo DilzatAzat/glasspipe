@@ -4,6 +4,10 @@
 
 Glasspipe implements the **MCP Apps extension specification** (`io.modelcontextprotocol/ui`, protocol `2026-01-26`), allowing graphical AI clients (such as Claude Desktop, Cursor, and VS Code Chat) to render an interactive Glasspipe view directly inside a conversation message.
 
+<p align="center">
+  <img src="../assets/preview-claude-chat.png" alt="Glasspipe MCP Apps view embedded inside an AI chat conversation" width="100%" />
+</p>
+
 ---
 
 ## 1. Prerequisites

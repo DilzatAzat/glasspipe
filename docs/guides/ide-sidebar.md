@@ -4,6 +4,10 @@
 
 The Glasspipe extension embeds the full read-write UI inside the VS Code (`^1.85.0`) or Cursor Activity Bar. You can inspect user flows, system architecture, and live agent runs, jump straight to source lines in your editor, queue change requests, and approve `git diff` without opening an external browser.
 
+<p align="center">
+  <img src="../assets/preview-vscode.png" alt="Glasspipe VS Code and Cursor sidebar next to source code" width="100%" />
+</p>
+
 ---
 
 ## 1. Build & Install the `.vsix`

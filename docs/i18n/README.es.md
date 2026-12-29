@@ -39,14 +39,28 @@ No necesitas abrir otra ventana del navegador ni configurar una API key adiciona
 
 <h2 id="capturas">Capturas</h2>
 
-### TUI 2D en Terminal (`glasspipe tui`)
+### 1. Dentro de VS Code / Cursor (barra lateral `.vsix`)
+Vive en la barra de actividad junto a tu editor. Abre cualquier nodo para revisar su explicación, las líneas afectadas y pulsar **Abrir en el editor** para saltar a la línea exacta en el código, o registra solicitudes y revisa `git diff` sin salir del IDE.
+
+<p align="center">
+  <img src="../../docs/assets/preview-vscode.png" alt="Barra lateral de Glasspipe en VS Code y Cursor saltando directo a una línea de código" width="100%" />
+</p>
+
+### 2. Dentro de Claude / Chat de IA (MCP Apps `ui://`)
+En clientes compatibles con MCP Apps (Claude Desktop, Cursor, VS Code Chat), invocar `show_glasspipe` incrusta `ui://glasspipe/viewer` directamente en la conversación, sincronizado con el tema claro/oscuro y con un botón en cada nodo para enviarlo de vuelta al chat.
+
+<p align="center">
+  <img src="../../docs/assets/preview-claude-chat.png" alt="Vista MCP Apps de Glasspipe integrada dentro de una conversación de IA" width="100%" />
+</p>
+
+### 3. Dentro de la Terminal (`glasspipe tui`)
 Muestra la arquitectura, los árboles de flujo y las ejecuciones de agentes dentro de un panel de terminal (Ghostty / tmux), con soporte para ratón, rueda de desplazamiento, flechas de navegación y paneles modales para código fuente (`v`), `git diff` (`g`), solicitudes de cambio (`r`) y búsqueda (`/`).
 
 <p align="center">
   <img src="../../docs/assets/preview-tui.png" alt="Glasspipe TUI 2D ejecutándose en tmux" width="100%" />
 </p>
 
-### Tres vistas conectadas (barra lateral del IDE, MCP Apps o navegador)
+### Tres vistas conectadas (detalle a lienzo completo)
 
 <table>
   <tr>

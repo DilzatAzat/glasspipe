@@ -39,14 +39,28 @@ You do not need a separate browser window or an extra LLM API key. Glasspipe run
 
 <h2 id="screenshots">Screenshots</h2>
 
-### Terminal 2D TUI (`glasspipe tui`)
-Renders the full architecture, flow trees, and agent runs inside a terminal pane (Ghostty / tmux) with mouse clicks, wheel scrolling, spatial arrow navigation, and modal views for source lines (`v`), unified `git diff` (`g`), and change requests (`r`).
+### 1. Inside VS Code / Cursor (Sidebar `.vsix`)
+Lives in the left Activity Bar next to your code. Inspect any step or module, check its impact lines, and click **Open in Editor** (`在编辑器打开`) to jump straight to that line—or submit change requests and review `git diff` without leaving the IDE.
+
+<p align="center">
+  <img src="docs/assets/preview-vscode.png" alt="Glasspipe sidebar inside VS Code and Cursor jumping directly to a source line" width="100%" />
+</p>
+
+### 2. Inside Claude / AI Chat (MCP Apps `ui://`)
+When your AI client supports MCP Apps (Claude Desktop, Cursor, VS Code Chat), calling `show_glasspipe` renders `ui://glasspipe/viewer` directly inside the conversation with automatic dark/light theme sync and a **Send to Chat** (`发回对话`) button on every node.
+
+<p align="center">
+  <img src="docs/assets/preview-claude-chat.png" alt="Glasspipe MCP Apps view embedded inline inside an AI chat conversation" width="100%" />
+</p>
+
+### 3. Inside Terminal (`glasspipe tui`)
+Renders the full 2D architecture, flow trees, and agent runs inside a terminal pane (Ghostty / tmux) with mouse clicks, wheel scrolling, spatial arrow navigation, and modal views for source lines (`v`), unified `git diff` (`g`), and change requests (`r`).
 
 <p align="center">
   <img src="docs/assets/preview-tui.png" alt="Glasspipe terminal 2D TUI in tmux" width="100%" />
 </p>
 
-### Three Views (IDE Sidebar, MCP Apps, or Browser)
+### Three Connected Views (Full-Canvas Breakdown)
 
 <table>
   <tr>

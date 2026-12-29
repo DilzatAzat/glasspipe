@@ -39,14 +39,28 @@ Glasspipe は、実際のソースコード行に紐づいたリポジトリの�
 
 <h2 id="スクリーンショット">スクリーンショット</h2>
 
-### ターミナル 2D TUI（`glasspipe tui`）
+### 1. VS Code / Cursor 内（サイドバー `.vsix`）
+左側のアクティビティバーからエディタと並べて表示できます。ノードを選んで説明や影響行を確認し、**エディタで開く**を押すと右側の該当行へそのままジャンプ。修正依頼の登録や `git diff` の確認も IDE 内で完結します。
+
+<p align="center">
+  <img src="../../docs/assets/preview-vscode.png" alt="VS Code / Cursor のサイドバーからエディタの該当行へジャンプする Glasspipe" width="100%" />
+</p>
+
+### 2. Claude / AI チャット内（MCP Apps `ui://`）
+MCP Apps 対応クライアント（Claude Desktop、Cursor、VS Code Chat）で `show_glasspipe` を呼び出すと、会話スレッド内に `ui://glasspipe/viewer` がインライン描画されます。ダーク/ライトテーマへ自動追従し、各ノードからそのままチャットへ返信できます。
+
+<p align="center">
+  <img src="../../docs/assets/preview-claude-chat.png" alt="AI チャット内に MCP Apps として埋め込まれた Glasspipe" width="100%" />
+</p>
+
+### 3. ターミナル内（`glasspipe tui`）
 Ghostty や tmux のペイン内に 2D の構成図・フロー図・実行状況を描画します。マウスクリック、ホイールスクロール、矢印キーによる空間移動に対応し、モーダルでソース表示（`v`）、`git diff`（`g`）、修正依頼の登録（`r`）、検索（`/`）を行えます。
 
 <p align="center">
   <img src="../../docs/assets/preview-tui.png" alt="tmux 上で動作する Glasspipe 2D TUI" width="100%" />
 </p>
 
-### 3 つの連動ビュー（IDE サイドバー / MCP Apps / ブラウザ）
+### 3 つの連動ビュー（フルキャンバス詳細）
 
 <table>
   <tr>

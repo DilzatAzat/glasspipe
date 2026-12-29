@@ -39,14 +39,28 @@ Glasspipe 為程式碼庫維護一張跟著原始碼同步的互動地圖：使�
 
 <h2 id="實機截圖">實機截圖</h2>
 
-### 終端機 2D TUI（`glasspipe tui`）
+### 1. 在 VS Code / Cursor 裡（左側邊欄 `.vsix`）
+安裝擴充套件後常駐在左側活動列，緊鄰程式碼編輯區。點開任意節點可檢視說明、影響行號與程式碼預覽，點 **「在編輯器開啟」** 直接跳到右側對應程式碼行，提交修改要求與檢視 `git diff` 也都在側邊欄完成。
+
+<p align="center">
+  <img src="../../docs/assets/preview-vscode.png" alt="Glasspipe 在 VS Code / Cursor 側邊欄中點選節點並直達右側程式碼行" width="100%" />
+</p>
+
+### 2. 在 Claude / AI 對話視窗裡（MCP Apps `ui://`）
+在支援 MCP Apps 的圖形用戶端（Claude Desktop、Cursor、VS Code Chat）中，請 AI 呼叫 `show_glasspipe`，對話訊息內就會原地嵌出可互動地圖：自動跟隨宿主深色／淺色主題，點選節點後還可按 **「發回對話」** 將修改要求送回輸入框。
+
+<p align="center">
+  <img src="../../docs/assets/preview-claude-chat.png" alt="Glasspipe 透過 MCP Apps 直接內嵌在 Claude / AI 對話視窗中" width="100%" />
+</p>
+
+### 3. 在終端機裡（`glasspipe tui`）
 直接在 Ghostty 或 tmux 窗格裡顯示 2D 框線架構圖、使用者流程與執行進度。支援滑鼠單擊選取、雙擊展開子流程、滾輪捲動，以及方向鍵選卡片、按 `v` 看原始碼、按 `g` 看 `git diff`、按 `r` 提交修改要求、按 `/` 搜尋。
 
 <p align="center">
   <img src="../../docs/assets/preview-tui.png" alt="Glasspipe 終端機 2D TUI 在 tmux 中的實機畫面" width="100%" />
 </p>
 
-### 三張連動檢視（IDE 側邊欄、AI 對話視窗或瀏覽器）
+### 三張連動檢視（完整畫布細節）
 
 <table>
   <tr>
