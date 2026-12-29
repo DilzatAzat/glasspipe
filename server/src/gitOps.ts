@@ -5,10 +5,12 @@ import { FileAccessError, isInside, segments } from './files.js';
 import { Mutex } from './mutex.js';
 import { NodeIndex } from './nodeindex.js';
 import { git, type ProcResult } from './proc.js';
+import { ProjectError } from './projectRegistry.js';
 import type { ProjectContext, ProjectManager } from './projects.js';
 import { boardDimension } from './types.js';
 
 const TREE_LIMIT = 2000;
+const LIST_BYTES = 8 * 1024 * 1024;
 const DIFF_FLAGS = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=all'];
 // A daemon launched from a Git hook must not inherit that repository's index or working tree.
 const env = {
@@ -18,8 +20,8 @@ const env = {
   GIT_LITERAL_PATHSPECS: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1',
 };
 
-function run(dir: string, args: string[], maxBytes?: number, timeoutMs?: number) {
-  return git(dir, args, { env, maxBytes, timeoutMs });
+function run(dir: string, args: string[], maxBytes?: number) {
+  return git(dir, args, { env, maxBytes });
 }
 
 // Remote URLs in Git diagnostics can include HTTP userinfo.
@@ -30,14 +32,37 @@ function diagnostic(text: string) {
 function check(r: ProcResult): string {
   if (r.truncated) throw new FileAccessError(500, 'Git output exceeded the safety limit');
   if (r.code !== 0) {
-    const message = diagnostic(r.stderr ?? '') || (r.failed ? 'Unable to start git' : 'Git command failed or timed out');
-    throw new FileAccessError(r.code === null ? 500 : 400, message);
+    if (r.code === null && !r.failed) {
+      throw new ProjectError(504, 'Git 操作超时，结果未知，请核对最新状态', 'GIT_TIMEOUT');
+    }
+    const message = diagnostic(r.stderr ?? '') || (r.failed ? 'Unable to start git' : 'Git command failed');
+    throw new ProjectError(r.failed ? 500 : 400, message, 'GIT_FAILED');
   }
   return r.stdout;
 }
 
 async function output(dir: string, args: string[]) {
   return check(await run(dir, args));
+}
+
+// Only the actual mutations get a long deadline. `checkout -- path` is discard;
+// switching branches uses `switch`. Never retry after an indeterminate outcome.
+async function writeGit(root: string, args: string[]) {
+  const timeoutMs = ['commit', 'switch', 'push'].includes(args[0]) ? 120_000 : 30_000;
+  const maxBytes = args[0] === 'push' ? 256 * 1024 : undefined;
+  const result = await git(root, args, { env, timeoutMs, maxBytes, killGroup: true });
+  check(result);
+  return result;
+}
+
+// Partial results are safe for display and for the complete leading branch headers.
+// Mutation candidate lists and the staged-file check must instead fail closed.
+async function readList(root: string, args: string[]) {
+  const result = await run(root, args, LIST_BYTES);
+  if (!result.truncated) check(result);
+  const records = result.stdout.split('\0');
+  records.pop(); // empty terminator, or an incomplete final field (possibly split UTF-8)
+  return { records, truncated: result.truncated };
 }
 
 function invalid(message: string): never {
@@ -52,7 +77,8 @@ function fileName(value: unknown): string {
   if (typeof value !== 'string') invalid('Expected a file path');
   const parts = segments(value);
   if (!parts.length || parts.join('/') !== value || value.includes('\uFFFD')) invalid('Expected a relative file path');
-  if (parts.some(p => /^\.env|^\.pipeline$|\.(pem|key)$/i.test(p))) denied();
+  // segments() already applies files.ts isSensitiveName to every component.
+  if (parts.some(p => p.toLowerCase() === '.pipeline')) denied();
   return value;
 }
 
@@ -120,22 +146,37 @@ function moduleLookup(ctx: ProjectContext) {
 
 type Lookup = ReturnType<typeof moduleLookup>;
 
-async function status(ctx: ProjectContext, root: string | null, modules: Lookup) {
-  let branch: string | null = null, head: string | null = null;
+const STATUS_ARGS = ['status', '--porcelain=v2', '--branch', '-z'];
+
+function branchInfo(records: string[]) {
+  let branch: string | null = null, oid: string | null = null;
   let detached = false, ahead = 0, behind = 0;
+  for (const row of records) {
+    if (!row.startsWith('# ')) break;
+    const [, key, value, other] = row.split(' ');
+    if (key === 'branch.oid') oid = value === '(initial)' ? null : value;
+    if (key === 'branch.head') {
+      detached = value === '(detached)';
+      branch = detached ? null : value;
+    }
+    if (key === 'branch.ab') {
+      ahead = Number(value);
+      behind = -Number(other);
+    }
+  }
+  return { branch, oid, detached, ahead, behind };
+}
+
+async function status(ctx: ProjectContext, root: string | null, modules: Lookup) {
+  const { records, truncated } = root ? await readList(root, [...STATUS_ARGS, '-uall']) : { records: [], truncated: false };
+  const { oid, ...info } = branchInfo(records);
   const files = [];
-  const records = root ? (await output(root, ['status', '--porcelain=v2', '--branch', '-z', '-uall'])).split('\0') : [];
   for (let i = 0; i < records.length; i++) {
     const row = records[i];
-    if (!row) continue;
-    const fields = row.split(' ');
-    if (row.startsWith('# branch.oid ')) head = fields[2] === '(initial)' ? null : fields[2].slice(0, 7);
-    else if (row.startsWith('# branch.head ')) {
-      detached = fields[2] === '(detached)';
-      branch = detached ? null : fields[2];
-    } else if (row.startsWith('# branch.ab ')) {
-      ahead = Number(fields[2]); behind = -Number(fields[3]);
-    } else if ('12u?'.includes(row[0])) {
+    if (row && '12u?'.includes(row[0])) {
+      const fields = row.split(' ');
+      // A type-2 record is complete only with the second NUL-delimited path.
+      if (row[0] === '2' && i + 1 >= records.length) break;
       // Fixed field counts before the path; preserve spaces, tabs and newlines in filenames.
       const offset = { '1': 8, '2': 9, u: 10, '?': 1 }[row[0]]!;
       const name = fields.slice(offset).join(' ');
@@ -147,7 +188,7 @@ async function status(ctx: ProjectContext, root: string | null, modules: Lookup)
         untracked, ...(orig && visible(orig) ? { orig_path: orig } : {}), modules: modules([name]) });
     }
   }
-  return { project_id: ctx.id, is_git: !!root, branch, head, detached, ahead, behind,
+  return { project_id: ctx.id, is_git: !!root, ...info, head: oid?.slice(0, 7) ?? null, ...(truncated && { truncated: true }),
     staged_count: files.filter(f => f.staged).length, unstaged_count: files.filter(f => f.unstaged).length,
     untracked_count: files.filter(f => f.untracked).length, files };
 }
@@ -216,26 +257,26 @@ async function walk(root: string) {
       }
     }
   }
-  return { names: files.sort(), total };
+  return { names: files.sort(), total, truncated: total > TREE_LIMIT };
 }
 
 async function listTree(ctx: ProjectContext, root: string | null) {
-  if (!root) return ctx.dir && !ctx.isDemo ? walk(ctx.dir) : { names: [], total: 0 };
-  const raw = await output(root, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']);
-  const unique = [...new Set(raw.split('\0').filter(visible))].sort();
+  if (!root) return ctx.dir && !ctx.isDemo ? walk(ctx.dir) : { names: [], total: 0, truncated: false };
+  const { records, truncated } = await readList(root, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']);
+  const unique = [...new Set(records.filter(visible))].sort();
   const names = await safeFiles(root, unique);
-  return { names: names.slice(0, TREE_LIMIT), total: names.length };
+  return { names: names.slice(0, TREE_LIMIT), total: names.length, truncated: truncated || names.length > TREE_LIMIT };
 }
 
 async function tree(ctx: ProjectContext, root: string | null, modules: Lookup) {
-  const [{ names, total }, changes] = await Promise.all([listTree(ctx, root), status(ctx, root, modules)]);
+  const [{ names, total, truncated }, changes] = await Promise.all([listTree(ctx, root), status(ctx, root, modules)]);
   const byName = new Map(changes.files.map(f => [f.path, f]));
   const files = names.map(path => {
     const f = byName.get(path);
     return { path, modules: f?.modules ?? modules([path]),
       ...(f ? { git_status: f.index + f.working, staged: f.staged, unstaged: f.unstaged } : {}) };
   });
-  return { files, truncated: total > TREE_LIMIT, total };
+  return { files, truncated: truncated || !!changes.truncated, total };
 }
 
 function emptyDiff(path: string, staged: boolean, commit: string | null) {
@@ -348,7 +389,7 @@ async function stage(root: string, body: Body, unstage: boolean) {
     if (head.code !== 0 && head.code !== 1) check(head);
     args = head.code === 0 ? ['reset', '-q', 'HEAD'] : ['rm', '--cached', '-q'];
   }
-  await output(root, [...args, '--', ...selected]);
+  await writeGit(root, [...args, '--', ...selected]);
 }
 
 async function mutate(root: string, op: string, body: Body) {
@@ -367,7 +408,7 @@ async function mutate(root: string, op: string, body: Body) {
       } else {
         const tracked = await output(root, ['ls-files', '--cached', '-z', '--', rel]);
         if (tracked !== `${rel}\0`) invalid('Expected one tracked file');
-        await output(root, ['checkout', '--', rel]);
+        await writeGit(root, ['checkout', '--', rel]);
       }
       return {};
     }
@@ -377,8 +418,13 @@ async function mutate(root: string, op: string, body: Body) {
       if (!message || message.includes('\0') || message.length > 4000) invalid('Expected a commit message of 1..4000 characters');
       const staged = await output(root, ['diff', '--cached', '--name-only', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', '--']);
       if (!staged) invalid('No staged changes to commit');
-      for (const file of staged.split('\0').filter(Boolean)) fileName(file);
-      await output(root, ['commit', '-m', message, '--']);
+      const blocked = staged.split('\0').filter(file => file && !visible(file));
+      if (blocked.length) {
+        const names = blocked.slice(0, 10).map(file => JSON.stringify(file)).join('、');
+        const more = blocked.length > 10 ? ` 等 ${blocked.length} 个文件` : '';
+        throw new ProjectError(403, `暂存区含受保护文件 ${names}${more}，请在终端取消暂存或确认后自行提交`, 'SENSITIVE_STAGED');
+      }
+      await writeGit(root, ['commit', '-m', message, '--']);
       const [hash, subject] = (await output(root, ['log', '-1', '--format=%H%x00%s', '--no-show-signature', 'HEAD', '--'])).trimEnd().split('\0');
       return { hash, subject };
     }
@@ -392,13 +438,28 @@ async function mutate(root: string, op: string, body: Body) {
       // Switching must not materialize or remove Glasspipe state from another branch.
       const changed = await output(root, ['diff', '--cached', ...DIFF_FLAGS, '--name-only', '-z', `refs/heads/${name}`, '--']);
       if (changed.split('\0').some(p => /(^|\/)\.pipeline(\/|$)/i.test(p))) denied();
-      await output(root, ['switch', '--', name]);
+      await writeGit(root, ['switch', '--', name]);
       return {};
     }
     case 'push': {
-      only(body);
-      const result = await run(root, ['push'], 256 * 1024, 30_000);
-      check(result);
+      only(body, 'expected_branch', 'expected_head');
+      const { expected_branch: branch, expected_head: head } = body;
+      if (branch !== undefined && (typeof branch !== 'string' || !branch || branch.startsWith('-'))) invalid('Invalid expected_branch');
+      if (head !== undefined && head !== null && (typeof head !== 'string' || !head || head.startsWith('-'))) {
+        invalid('Invalid expected_head');
+      }
+      // Compare inside the project write lock, after earlier queued operations have finished.
+      // The client may send the 7-character status HEAD or a full commit ID. Neither
+      // expectation is ever interpolated into a Git command.
+      if (branch !== undefined || head !== undefined) {
+        const { records } = await readList(root, [...STATUS_ARGS, '-uno', '--no-ahead-behind']);
+        const current = branchInfo(records);
+        if (!current.branch || (branch !== undefined && branch !== current.branch) ||
+            (head !== undefined && head !== current.oid && head !== current.oid?.slice(0, 7))) {
+          throw new ProjectError(409, '分支或提交已变化，请重新确认', 'CONFLICT');
+        }
+      }
+      const result = await writeGit(root, ['push']);
       return { output: diagnostic([result.stdout, result.stderr].filter(Boolean).join('\n')) };
     }
     default: invalid('Invalid Git operation');

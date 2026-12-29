@@ -20,6 +20,8 @@ export interface ProcResult {
 export interface ProcOptions {
   cwd?: string;
   timeoutMs?: number;
+  /** On POSIX, stop hooks and transports together with their parent at the deadline. */
+  killGroup?: boolean;
   maxBytes?: number;
   /** Extra environment variables. */
   env?: Record<string, string | undefined>;
@@ -35,11 +37,13 @@ const BASE_ENV = { GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' };
 
 export function runProcess(cmd: string, args: string[], opts: ProcOptions = {}): Promise<ProcResult> {
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
+  const isolated = opts.killGroup === true && process.platform !== 'win32';
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {
       child = spawn(cmd, args, {
         cwd: opts.cwd,
+        detached: isolated,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, ...BASE_ENV, ...opts.env },
       });
@@ -59,14 +63,23 @@ export function runProcess(cmd: string, args: string[], opts: ProcOptions = {}):
     });
     let size = 0;
     let truncated = false;
-    const timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const terminate = () => {
+      if (isolated && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch { /* The process group may already have exited. */ }
+      }
+      child.kill('SIGKILL');
+    };
+    const timer = setTimeout(terminate, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     child.stdout!.on('data', (chunk: Buffer) => {
       if (truncated) return;
       size += chunk.length;
       if (size > maxBytes) {
         truncated = true;
         chunks.push(chunk.subarray(0, chunk.length - (size - maxBytes)));
-        child.kill('SIGKILL');
+        terminate();
         return;
       }
       chunks.push(chunk);

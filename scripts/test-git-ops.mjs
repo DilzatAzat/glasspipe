@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { git as runGit, runProcess } from '../server/dist/proc.js';
+import { isSensitiveName } from '../server/dist/files.js';
 import { startServer } from '../server/dist/server.js';
 
 const WebSocket = createRequire(new URL('../server/package.json', import.meta.url))('ws');
@@ -88,6 +89,7 @@ try {
   const initial = await api('status');
   assert.equal(initial.branch, 'main');
   assert.equal(initial.head, null);
+  assert.ok(!('truncated' in initial));
   assert.equal(initial.untracked_count, 1);
   assert.deepEqual(initial.files[0].modules, [module]);
   assert.deepEqual((await api('log')).commits, []);
@@ -188,13 +190,33 @@ try {
   const detached = await api('status');
   assert.equal(detached.branch, null);
   assert.ok(detached.detached);
+  assert.equal((await post('push', { expected_head: detached.head }, 409)).code, 'CONFLICT');
   await post('checkout', { branch: 'main' });
   const pushFailure = await post('push', {}, 400);
+  assert.equal(pushFailure.code, 'GIT_FAILED');
   assert.match(pushFailure.error, /fatal:|error:/i);
+  const checkoutFailure = await post('checkout', { branch: 'linked' }, 400);
+  assert.equal(checkoutFailure.code, 'GIT_FAILED');
+  assert.match(checkoutFailure.error, /worktree|checked out/i);
   await git('init', '--bare', '-b', 'main', remote);
   await git('remote', 'add', 'origin', remote);
   await git('push', '-u', 'origin', 'main');
   // Deliberately create a historical secret outside the API; no patch may disclose it.
+  assert.ok(isSensitiveName('.envrc') && isSensitiveName('.env.example') && !isSensitiveName('.environment.ts'));
+  write('.env.example', secret);
+  write('.npmrc', secret);
+  write('.environment.ts', 'public');
+  assert.ok((await diff({ path: '.environment.ts' })).diff.includes('+public'));
+  await post('discard', { path: '.environment.ts', untracked: true });
+  await git('add', '--', '.env.example', '.npmrc');
+  const blocked = await post('commit', { message: 'blocked commit' }, 403);
+  assert.equal(blocked.code, 'SENSITIVE_STAGED');
+  assert.ok(blocked.error.includes('.env.example') && blocked.error.includes('.npmrc'));
+  assert.match(blocked.error, /终端.*取消暂存/);
+  assert.equal(await git('rev-parse', 'HEAD'), second.hash);
+  assert.deepEqual((await git('diff', '--cached', '--name-only')).split('\n'), ['.env.example', '.npmrc']);
+  await git('reset', '-q', 'HEAD', '--', '.env.example', '.npmrc');
+  console.log('PASS shared sensitive filename rules, protected index error and terminal recovery');
   await git('add', '--', '.env');
   write(source, 'public change\n');
   await git('add', '--', source);
@@ -205,10 +227,23 @@ try {
   assert.deepEqual(historical.files_changed.map(f => f.path), [source]);
   assert.equal((await api('status')).ahead, 1);
   assert.equal((await api('branches')).branches.find(b => b.current).ahead, 1);
-  const pushed = await post('push', {});
+  for (const body of [
+    { expected_branch: 'topic' }, { expected_head: second.status.head }, { expected_head: null },
+    { expected_branch: 'main', expected_head: second.hash }, { expected_branch: 'topic', expected_head: mixed },
+  ]) {
+    const conflict = await post('push', body, 409);
+    assert.equal(conflict.code, 'CONFLICT');
+    assert.match(conflict.error, /分支或提交已变化.*重新确认/);
+  }
+  for (const body of [{ expected_branch: 1 }, { expected_head: false }, { expected_branch: '--force' }, { expected_head: '--force' },
+    { expected_head: mixed, force: true }, { expected_branch: 'main', args: ['--force'] }]) await post('push', body, 400);
+  assert.equal(await git('rev-parse', 'origin/main'), second.hash);
+  const pushed = await post('push', { expected_branch: 'main', expected_head: mixed.slice(0, 7) });
   assert.equal(typeof pushed.output, 'string');
   assert.equal(pushed.status.ahead, 0);
   assert.equal(await git('rev-parse', 'origin/main'), mixed);
+  await post('push', { expected_head: mixed });
+  await post('push', {}); // backwards compatibility
   console.log('PASS branches, linked worktrees, detached HEAD, checkout, safe history, stderr and local-only push');
 
   writeFileSync(join(plain, 'outside.txt'), secret);
@@ -272,6 +307,32 @@ try {
   assert.deepEqual(latest[1].modules, batch.modules);
   assert.deepEqual(latest[2].files, [source]);
   console.log('PASS log file cap, empty commits, module cap and deduplication');
+  // A queued push must re-check the branch/HEAD *after* a concurrent commit releases the lock.
+  const hook = join(root, '.git', 'hooks', 'pre-commit');
+  const installHook = code => writeFileSync(hook, '#!/usr/bin/env node\n' + code + '\n', { mode: 0o755 });
+  write(source, 'queued update\n');
+  await post('stage', { paths: [source] });
+  installHook(`console.error('check failed at https://user:${secret}@example.invalid/path'); process.exit(1);`);
+  const rejected = await post('commit', { message: 'hook rejection' }, 400);
+  assert.equal(rejected.code, 'GIT_FAILED');
+  assert.match(rejected.error, /check failed at https:\/\/\[redacted\]@example.invalid/);
+  const confirmed = await api('status');
+  // Longer than the old 5s deadline: this commit must finish normally.
+  const started = join(temp, 'commit-started');
+  installHook(`require('node:fs').writeFileSync(${JSON.stringify(started)}, 'ready'); setTimeout(() => {}, 5500);`);
+  const committing = post('commit', { message: 'change HEAD while push is queued' });
+  for (let i = 0; i < 200 && !existsSync(started); i++) await sleep(20);
+  assert.ok(existsSync(started));
+  const [committed, drift] = await Promise.all([
+    committing,
+    post('push', { expected_branch: confirmed.branch, expected_head: confirmed.head }, 409),
+  ]);
+  assert.notEqual(committed.status.head, confirmed.head);
+  assert.equal(drift.code, 'CONFLICT');
+  assert.equal(await git('rev-parse', 'origin/main'), mixed);
+  rmSync(hook);
+  console.log('PASS hook rejection redaction, 5.5s successful hook and queued push drift under lock');
+
   mkdirSync(join(root, 'large'));
   for (let n = 0; n < 2000; n++) write(`large/${n}`, '');
   const capped = await api('tree');
@@ -308,7 +369,54 @@ try {
   const many = await api('tree', { project: plainId });
   assert.ok(many.truncated && many.files.length === 2000 && many.total === 2002);
   assert.equal(await git('diff', '--cached', '--name-only'), '');
-  for (const dir of [root, plain, other, join(root, 'src')]) assert.ok(!existsSync(join(dir, '.pipeline')));
+  // A real slow hook, with only the test process's 120s timer accelerated. No production
+  // override or daemon configuration can shorten the write deadline.
+  write(source, 'pending timeout\n');
+  await post('stage', { paths: [source] });
+  const slowHook = join(temp, 'slow-hook-started');
+  installHook(`require('node:fs').writeFileSync(${JSON.stringify(slowHook)}, 'ready'); setTimeout(() => {}, 6000);`);
+  const originalTimer = globalThis.setTimeout;
+  let deadlines = 0;
+  try {
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay === 120_000) { deadlines++; delay = 1000; }
+      return originalTimer(fn, delay, ...args);
+    };
+    const timeout = await post('commit', { message: 'timeout fixture' }, 504);
+    assert.equal(timeout.code, 'GIT_TIMEOUT');
+    assert.match(timeout.error, /Git 操作超时，结果未知，请核对最新状态/);
+  } finally {
+    globalThis.setTimeout = originalTimer;
+    rmSync(hook);
+  }
+  assert.ok(existsSync(slowHook));
+  assert.equal(deadlines, 1);
+  assert.equal(await git('rev-parse', 'HEAD'), committed.hash);
+  console.log('PASS slow pre-commit hook returns 504 GIT_TIMEOUT without replay');
+
+  // Long common directory prefixes exercise the actual byte limit without hundreds
+  // of thousands of files. The last, partial filename must never reach either UI.
+  const bulk = join(temp, 'bulk');
+  const prefix = ['generated', 'a'.repeat(160), 'b'.repeat(160), 'c'.repeat(160)].join('/');
+  mkdirSync(join(bulk, prefix), { recursive: true });
+  await git('init', '-b', 'main', bulk);
+  const bulkId = await register(bulk);
+  const count = 13000;
+  const leaf = n => `${String(n).padStart(5, '0')}-${'x'.repeat(170)}.txt`;
+  for (let n = 0; n < count; n++) writeFileSync(join(bulk, prefix, leaf(n)), '');
+  const bigStatus = await api('status', { project: bulkId });
+  assert.equal(bigStatus.truncated, true);
+  assert.equal(bigStatus.branch, 'main');
+  assert.ok(bigStatus.files.length >= 2000 && bigStatus.files.length < count);
+  assert.equal(bigStatus.untracked_count, bigStatus.files.length);
+  assert.ok(bigStatus.files.every((f, n) => f.path === `${prefix}/${leaf(n)}` && f.untracked));
+  const bigTree = await api('tree', { project: bulkId });
+  assert.equal(bigTree.truncated, true);
+  assert.equal(bigTree.files.length, 2000);
+  assert.ok(bigTree.total >= 2000 && bigTree.total < count);
+  assert.ok(bigTree.files.every((f, n) => f.path === `${prefix}/${leaf(n)}` && f.git_status === '??'));
+  console.log('PASS >8 MiB untracked lists retain only complete NUL records and a bounded tree');
+  for (const dir of [bulk, root, plain, other, join(root, 'src')]) assert.ok(!existsSync(join(dir, '.pipeline')));
   console.log(`PASS isolation, demo, non-Git fallback, tree cap, no project metadata (${requests} HTTP checks)`);
 } finally {
   socket?.terminate();
