@@ -10,6 +10,7 @@ export interface ProcResult {
   /** null when the process could not start or was killed by a signal. */
   code: number | null;
   stdout: string;
+  stderr?: string;
   /** Output went over `maxBytes`; stdout holds the first `maxBytes` bytes. */
   truncated: boolean;
   /** The process could not be started at all (command missing, bad cwd). */
@@ -19,9 +20,11 @@ export interface ProcResult {
 export interface ProcOptions {
   cwd?: string;
   timeoutMs?: number;
+  /** On POSIX, stop hooks and transports together with their parent at the deadline. */
+  killGroup?: boolean;
   maxBytes?: number;
   /** Extra environment variables. */
-  env?: Record<string, string>;
+  env?: Record<string, string | undefined>;
   /** Running children are added here so a caller can kill them on shutdown. */
   children?: Set<ChildProcess>;
 }
@@ -34,12 +37,14 @@ const BASE_ENV = { GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' };
 
 export function runProcess(cmd: string, args: string[], opts: ProcOptions = {}): Promise<ProcResult> {
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
+  const isolated = opts.killGroup === true && process.platform !== 'win32';
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {
       child = spawn(cmd, args, {
         cwd: opts.cwd,
-        stdio: ['ignore', 'pipe', 'ignore'],
+        detached: isolated,
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, ...BASE_ENV, ...opts.env },
       });
     } catch {
@@ -48,16 +53,33 @@ export function runProcess(cmd: string, args: string[], opts: ProcOptions = {}):
     }
     opts.children?.add(child);
     const chunks: Buffer[] = [];
+    const errors: Buffer[] = [];
+    let errorSize = 0;
+    // Drain both streams independently. Never kill a successful mutation for a verbose warning.
+    child.stderr!.on('data', (chunk: Buffer) => {
+      if (errorSize >= maxBytes) return;
+      errors.push(chunk.subarray(0, maxBytes - errorSize));
+      errorSize += chunk.length;
+    });
     let size = 0;
     let truncated = false;
-    const timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const terminate = () => {
+      if (isolated && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch { /* The process group may already have exited. */ }
+      }
+      child.kill('SIGKILL');
+    };
+    const timer = setTimeout(terminate, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     child.stdout!.on('data', (chunk: Buffer) => {
       if (truncated) return;
       size += chunk.length;
       if (size > maxBytes) {
         truncated = true;
         chunks.push(chunk.subarray(0, chunk.length - (size - maxBytes)));
-        child.kill('SIGKILL');
+        terminate();
         return;
       }
       chunks.push(chunk);
@@ -65,7 +87,7 @@ export function runProcess(cmd: string, args: string[], opts: ProcOptions = {}):
     const done = (r: Omit<ProcResult, 'truncated'>) => {
       clearTimeout(timer);
       opts.children?.delete(child);
-      resolve({ ...r, truncated });
+      resolve({ ...r, truncated, stderr: Buffer.concat(errors).toString('utf8') });
     };
     child.on('error', () => done({ code: null, stdout: '', failed: true }));
     child.on('close', (code) => done({ code, stdout: Buffer.concat(chunks).toString('utf8'), failed: false }));

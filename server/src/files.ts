@@ -112,6 +112,7 @@ const SECRET_NAMES = new Set([
   'id_dsa',
   'id_ecdsa',
   'id_ed25519',
+  '.envrc',
   '.npmrc',
   '.pypirc',
   '.netrc',
@@ -130,7 +131,7 @@ export function isSensitiveName(name: string): boolean {
   if (lower === '.env' || lower.startsWith('.env.')) return true;
   if (SECRET_NAMES.has(lower)) return true;
   if (/^id_(rsa|dsa|ecdsa|ed25519)(\.|$)/.test(lower) && !lower.endsWith('.pub')) return true;
-  return SECRET_EXTENSIONS.has(path.extname(lower));
+  return SECRET_EXTENSIONS.has(lower) || SECRET_EXTENSIONS.has(path.extname(lower));
 }
 
 const LANGUAGES: Record<string, string> = {

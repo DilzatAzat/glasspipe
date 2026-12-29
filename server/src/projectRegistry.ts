@@ -39,6 +39,10 @@ export type ErrorCode =
   | 'DAEMON_DRAINING'
   | 'DAEMON_STARTING'
   | 'REGISTRY_CORRUPT'
+  | 'GIT_FAILED'
+  | 'GIT_TIMEOUT'
+  | 'SENSITIVE_STAGED'
+  | 'CONFLICT'
   | 'INVALID_INPUT'
   | 'METHOD_NOT_ALLOWED'
   | 'UNSUPPORTED_MEDIA_TYPE'
@@ -49,7 +53,7 @@ export type ErrorCode =
 export class ProjectError extends StoreError {
   readonly code: ErrorCode;
   constructor(
-    readonly status: 400 | 403 | 404 | 409 | 500 | 503,
+    readonly status: 400 | 403 | 404 | 409 | 500 | 503 | 504,
     message: string,
     code?: ErrorCode,
     readonly projectId?: string,
