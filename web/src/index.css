@@ -1,0 +1,213 @@
+/* MCP Apps iframe (docs/CONTRACT.md §10.3). Only the mcp-app bridge sets data-host='mcp-app'
+   and data-theme, so the browser and IDE pages are unaffected. */
+html[data-host='mcp-app'] body {
+  padding: 0;
+  background: var(--bg);
+}
+/* The host sizes the iframe from our reported height; give it a stable target. */
+html[data-host='mcp-app'] #root {
+  height: 100vh;
+  min-height: 560px;
+}
+html[data-host='mcp-app'] header .left {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+html[data-host='mcp-app'] header .project {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+html[data-host='mcp-app'] header .project strong {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+html[data-host='mcp-app'] header .right,
+html[data-host='mcp-app'] header .search {
+  flex: none;
+}
+/* Host theming variables (hostContext.styles.variables) win over our palette when present. */
+html[data-host='mcp-app'] {
+  --ink: var(--color-text-primary, #16283c);
+  --soft: var(--color-text-secondary, #50647e);
+  --line: var(--color-border-primary, #d7e1ef);
+  --bg: var(--color-background-secondary, #f8fafc);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif);
+}
+
+/* ---- Dark theme from hostContext.theme ---- */
+html[data-theme='dark'] {
+  --ink: #e3eaf4;
+  --soft: #9fb0c6;
+  --blue: #7aa7ff;
+  --line: #2f3d52;
+  --bg: #111821;
+  --purple: #b99af0;
+  --green: #4fd1a0;
+  --red: #ff8a97;
+  --surface: #18212d;
+  --raised: #1f2a39;
+  --hover: #24324a;
+  --accent-tint: #1d2f4f;
+  color-scheme: dark;
+  color: var(--ink);
+  background: var(--bg);
+}
+html[data-host='mcp-app'][data-theme='dark'] {
+  --ink: var(--color-text-primary, #e3eaf4);
+  --soft: var(--color-text-secondary, #9fb0c6);
+  --line: var(--color-border-primary, #2f3d52);
+  --bg: var(--color-background-secondary, #111821);
+  --surface: var(--color-background-primary, #18212d);
+}
+html[data-theme='dark'] body {
+  background: var(--bg);
+}
+html[data-theme='dark'] input,
+html[data-theme='dark'] textarea,
+html[data-theme='dark'] select {
+  color: var(--ink);
+  border-color: #3a4a62;
+  background: var(--surface);
+}
+html[data-theme='dark'] header,
+html[data-theme='dark'] .search-dialog,
+html[data-theme='dark'] .missing-map,
+html[data-theme='dark'] .options section,
+html[data-theme='dark'] .dimensions button[aria-pressed='true'],
+html[data-theme='dark'] .btn,
+html[data-theme='dark'] .slot,
+html[data-theme='dark'] .harness-list button[aria-pressed='true'],
+html[data-theme='dark'] .phase-track,
+html[data-theme='dark'] .drawer,
+html[data-theme='dark'] .directory button,
+html[data-theme='dark'] .drawer .source-head {
+  color: var(--ink);
+  background: var(--surface);
+}
+html[data-theme='dark'] .search {
+  color: var(--soft);
+  background: var(--raised);
+  border-color: var(--line);
+}
+html[data-theme='dark'] .search:hover,
+html[data-theme='dark'] .slot:focus-within,
+html[data-theme='dark'] .slot:has(.planned, .guard, [data-effect='silent']) {
+  border-color: #4a5d7a;
+}
+html[data-theme='dark'] .dimensions,
+html[data-theme='dark'] .type,
+html[data-theme='dark'] .trace-number,
+html[data-theme='dark'] .harness-snippet pre,
+html[data-theme='dark'] .diff pre {
+  color: var(--ink);
+  background: var(--raised);
+}
+html[data-theme='dark'] .btn:hover,
+html[data-theme='dark'] .notice button[aria-pressed='true'] {
+  border-color: #3d5c94;
+  background: var(--accent-tint);
+  color: var(--blue);
+}
+html[data-theme='dark'] .btn[data-intent='quiet'] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--blue);
+}
+html[data-theme='dark'] .btn[data-intent='primary'],
+html[data-theme='dark'] .options section > .btn,
+html[data-theme='dark'] .missing-map .btn {
+  color: #0d1420;
+  background: var(--blue);
+  border-color: transparent;
+}
+html[data-theme='dark'] .btn[data-intent='primary']:hover,
+html[data-theme='dark'] .options section > .btn:hover {
+  background: #9dbfff;
+}
+html[data-theme='dark'] .trace [data-current='true'] .trace-number {
+  color: #0d1420;
+  background: var(--blue);
+}
+html[data-theme='dark'] .card:hover,
+html[data-theme='dark'] .harness-list button:hover,
+html[data-theme='dark'] .phase-track button:hover,
+html[data-theme='dark'] .step-detail:hover,
+html[data-theme='dark'] .search-results button[aria-selected='true'] {
+  background: var(--hover);
+}
+html[data-theme='dark'] .missing-map blockquote,
+html[data-theme='dark'] .options section + section {
+  background: var(--accent-tint);
+  border-color: #3d5c94;
+}
+html[data-theme='dark'] .step-detail {
+  border-left-color: var(--line);
+}
+html[data-theme='dark'] .crumbs button:not(:first-child)::after {
+  color: var(--soft);
+}
+html[data-theme='dark'] .toast {
+  color: #0d1420;
+  background: var(--ink);
+}
+html[data-theme='dark'] .notice {
+  background: #2b2414;
+}
+html[data-theme='dark'] .reason {
+  border-left-color: #b08a35;
+}
+html[data-theme='dark'] .branch .type {
+  color: #f0c36a;
+  background: #33280f;
+}
+html[data-theme='dark'] .outcome .type {
+  background: #12352a;
+}
+html[data-theme='dark'] .error .type {
+  background: #3a1a20;
+}
+html[data-theme='dark'] .code-window [data-focus='true'] {
+  background: #1f3560;
+}
+html[data-theme='dark'] .add {
+  color: #7ee2b0;
+  background: #133524;
+}
+html[data-theme='dark'] .del {
+  color: #ffa3ae;
+  background: #3d1820;
+}
+html[data-theme='dark'] .hunk {
+  background: #1c2b48;
+}
+html[data-theme='dark'] [data-tone] {
+  --tint: #253042;
+}
+html[data-theme='dark'] [data-tone='error'] {
+  --tint: #3a1a20;
+}
+html[data-theme='dark'] [data-tone='running'] {
+  --tone: #5fd0e6;
+  --tint: #123540;
+}
+html[data-theme='dark'] [data-tone='review'] {
+  --tint: #2d2245;
+}
+html[data-theme='dark'] [data-tone='ok'] {
+  --tint: #12352a;
+}
+html[data-theme='dark'] [data-tone='retry'] {
+  --tone: #f0c36a;
+  --tint: #33280f;
+}
+html[data-theme='dark'] .search-dialog,
+html[data-theme='dark'] .dimensions button[aria-pressed='true'] {
+  box-shadow: 0 12px 45px #00000066;
+}

@@ -25,6 +25,7 @@ import { WorkspaceBar, dimensions, type View } from './WorkspaceBar'
 import { defaultTransport, type IdeHostState, type Transport } from './transport'
 import { HostContext } from './host'
 import { useWorkspaceContext, type Highlight } from './workContext'
+import './index.css'
 function MissingMap({ dimension, project }: { dimension: BoardDimension; project: SnapshotPayload }) {
   const { name, icon: Icon, prompt } = dimensions[dimension]
   const instruction = `用 Glasspipe 为「${project.project_name}」补画${name}，${prompt}，保留已有地图。`
@@ -56,7 +57,32 @@ interface Replay {
   frames: Frame[]
   locations: Map<string, MapMemory>
 }
-function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; actions: BoardActions }) {
+type InitialTarget = Extract<IdeHostState, { status: 'ready' }>['initialTarget']
+/**
+ * Where the host's first target lands: the named board, or (without board_id) the current
+ * view's root board. A node is opened only if that board has it; no other board is guessed.
+ */
+export function initialFocus(
+  boards: SnapshotPayload['boards'],
+  root: PipelineBoard | undefined,
+  target: InitialTarget,
+): { board: string; node?: string } | undefined {
+  if (!target || target.view === 'runs') return
+  const b = target.board_id ? boards[target.board_id] : root
+  if (!b) return
+  const node = target.node_id && b.nodes.some((n) => n.id === target.node_id) ? target.node_id : undefined
+  if (!target.board_id && !node) return
+  return { board: b.board_id, node }
+}
+function Workspace({
+  snapshot: s,
+  actions,
+  initialTarget,
+}: {
+  snapshot: SnapshotPayload
+  actions: BoardActions
+  initialTarget?: InitialTarget
+}) {
   const runs = useMemo(() => sortRuns(s.runs).map((r) => macroRun(r, s.boards)), [s.runs, s.boards])
 
   const [stacks, setStacks] = useState<Record<BoardDimension, Frame[]>>({ journey: [], architecture: [] })
@@ -64,7 +90,11 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
   const overlayRun = runs.find((r) => r.id === replay?.runId)
   const { graph, context } = useWorkspaceContext(s, runs, overlayRun, actions.connection)
   const [view, setView] = useState<View>(() =>
-    graph.journeyRoot || !graph.archRoot ? 'journey' : 'architecture',
+    initialTarget?.view
+      ? initialTarget.view
+      : graph.journeyRoot || !graph.archRoot
+        ? 'journey'
+        : 'architecture',
   )
   const [work] = useState<WorkMemory>(() => ({ phases: new Map(), positions: new Map() }))
   const [mapLocations] = useState(() => new Map<string, MapMemory>())
@@ -226,6 +256,14 @@ function Workspace({ snapshot: s, actions }: { snapshot: SnapshotPayload; action
     inspect()
     restore(null)
   }
+  // The host's first target (MCP Apps tool arguments) is applied once, after the first render.
+  const targeted = useRef(false)
+  useEffect(() => {
+    if (targeted.current) return
+    targeted.current = true
+    const focus = initialFocus(s.boards, root, initialTarget)
+    if (focus) go(focus.board, focus.node)
+  }, [])
   useEffect(() => {
     if (replay && !overlayRun) {
       exit()
@@ -458,9 +496,11 @@ const ignoreDefault = () => {}
 export function ProjectPage({
   id,
   transport = defaultTransport,
+  initialTarget,
 }: {
   id: string | null
   transport?: Transport
+  initialTarget?: InitialTarget
 }) {
   const ide = !transport.capabilities.canSwitchProject
   const actions = useBoards(id, ide ? ignoreDefault : replaceProjectUrl, transport)
@@ -482,7 +522,7 @@ export function ProjectPage({
         </button>
       )}
       {s ? (
-        <Workspace key={s.project_id} snapshot={s} actions={actions} />
+        <Workspace key={s.project_id} snapshot={s} actions={actions} initialTarget={initialTarget} />
       ) : (
         <div className="loading">正在打开项目地图…</div>
       )}
@@ -560,6 +600,7 @@ function IdeApp({ transport }: { transport: Transport }) {
       key={`${state.generation}:${state.project_id}`}
       id={state.project_id}
       transport={transport}
+      initialTarget={state.initialTarget}
     />
   )
 }

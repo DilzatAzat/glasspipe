@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { X } from 'lucide-react'
+import { MessageSquareShare, X } from 'lucide-react'
 import type {
   AiRequest,
   MacroPhase,
@@ -86,6 +86,46 @@ function Description({ text }: { text: string }) {
   )
 }
 type Pin = Pick<AiRequest, 'id' | 'revision'>
+/** Text sent back into the host chat: the step, the chosen error and any open request. */
+export function chatMessage(
+  s: SnapshotPayload,
+  board: PipelineBoard,
+  node: PipelineNode,
+  single?: { code?: string | null; message: string },
+  request?: AiRequest,
+) {
+  return [
+    `请看 Glasspipe 项目「${s.project_name}」里的「${board.title} › ${title(node)}」（board_id: ${board.board_id}，node_id: ${node.id}）。`,
+    single && `报错：${single.code ? `${single.code} ` : ''}${single.message}`,
+    request && `待办 ${request.id}（${request.scope_label}）：${request.instruction}`,
+    projectPrompt(s),
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+function SendToChat({ text, send }: { text: string; send: (text: string) => Promise<void> }) {
+  const [status, setStatus] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle')
+  return (
+    <>
+      <Button
+        intent="quiet"
+        disabled={status === 'sending'}
+        onClick={() => {
+          setStatus('sending')
+          send(text).then(
+            () => setStatus('sent'),
+            () => setStatus('failed'),
+          )
+        }}
+      >
+        <MessageSquareShare />
+        发回对话
+      </Button>
+      {status === 'sent' && <small role="status">已发回对话</small>}
+      {status === 'failed' && <small role="status">对话没有接收，请重试。</small>}
+    </>
+  )
+}
 export function NodeInspector(props: Props) {
   const { board, node, hit, snapshot: s, actions, close, drafts } = props
   const host = actions.transport.capabilities
@@ -301,6 +341,12 @@ export function NodeInspector(props: Props) {
                   <Button intent="primary" onClick={() => edit(true)}>
                     提要求
                   </Button>
+                )}
+                {host.canSendMessage && actions.transport.sendMessage && (
+                  <SendToChat
+                    text={chatMessage(s, board, node, single, request)}
+                    send={(text) => actions.transport.sendMessage!(text)}
+                  />
                 )}
               </>
             }
