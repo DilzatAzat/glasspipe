@@ -5,7 +5,7 @@ import type { Context, Target } from './detect.js';
 import { hookEdits, spliceHooks } from './hooks.js';
 import { parseObject, removeNative } from './jsonc.js';
 import { checkBusy, editor, entry, field, validSkill, type Change } from './plan.js';
-import { Conflict, reason, type ClientSetupResult, type SetupAction, type SetupClientId } from './types.js';
+import { Conflict, Drift, reason, type ClientSetupResult, type SetupAction, type SetupClientId } from './types.js';
 
 export interface RecordEntry {
   client: SetupClientId;
@@ -140,7 +140,9 @@ function inverse(ctx: Context, target: Target, item: RecordEntry, now: Snapshot)
       (created ? previous !== '{}\n' : item.inverseHash !== item.beforeHash)
     )
       invalid();
-    if (spliceHooks(previous, hookEdits(ctx, target, previous)) !== now.text) invalid();
+    const reproduces = (compact: boolean) =>
+      spliceHooks(previous, hookEdits(ctx, target, previous, compact)) === now.text;
+    if (!reproduces(false) && !reproduces(true)) invalid();
     return created ? null : previous;
   }
   const edit = editor(target),
@@ -179,6 +181,17 @@ export function revert(ctx: Context, target: Target, item: RecordEntry, now: Sna
   atomic(item.path, now, inverse(ctx, target, item, now));
 }
 
+function undoReason(error: unknown, item: RecordEntry, changed: boolean) {
+  const message = reason(error);
+  if (item.kind !== 'hooks' || (!changed && !(error instanceof Drift))) return message;
+  const group = item.client === 'agy' ? 'glasspipe' : 'hooks';
+  const event = item.client === 'agy' ? 'PreInvocation' : 'UserPromptSubmit';
+  return (
+    `${message}；请手动核对 ${group}.Stop（… hook ${item.client} stop）` +
+    `和 ${group}.${event}（… hook ${item.client} prompt），仅移除本次新增的命令，保留原有条目。`
+  );
+}
+
 export function undoPlan(ctx: Context) {
   const { receipt, path, original } = load(ctx);
   const clients: ClientSetupResult[] = [];
@@ -198,14 +211,15 @@ export function undoPlan(ctx: Context) {
       continue;
     }
     if (item.status !== 'applied') continue;
+    let now: Snapshot | undefined;
     try {
-      const now = read(item.path);
+      now = read(item.path);
       inverse(ctx, target, item, now);
       action.status = 'undo';
       steps.unshift({ action, item, target, now });
     } catch (e) {
       action.status = 'skipped';
-      action.reason = reason(e);
+      action.reason = undoReason(e, item, now?.hash !== item.afterHash);
     }
   }
   return {
@@ -221,7 +235,7 @@ export function undoPlan(ctx: Context) {
           action.status = 'undone';
         } catch (e) {
           action.status = 'skipped';
-          action.reason = reason(e);
+          action.reason = undoReason(e, item, false);
           continue;
         }
         const text = JSON.stringify(receipt, null, 2) + '\n';

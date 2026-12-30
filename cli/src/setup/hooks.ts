@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Context, Target } from './detect.js';
-import { parseObject } from './jsonc.js';
+import { jsonStyle, parseObject } from './jsonc.js';
 import { Conflict, type Insertion } from './types.js';
 
 // Only the two launcher paths come from outside this module. Never interpolate
@@ -19,7 +19,7 @@ const conflict = (): never => {
 };
 
 /** Return insertions in application order, never reserialize the user's JSONC. */
-export function hookEdits(ctx: Context, target: Target, text: string): Insertion[] {
+export function hookEdits(ctx: Context, target: Target, text: string, compact = false): Insertion[] {
   const { launcherCommand, launcherArgs } = ctx.opts;
   const prefix = [launcherCommand, ...launcherArgs.slice(0, -1)].map(quote).join(' ');
   const command = (event: string) => ({
@@ -27,10 +27,20 @@ export function hookEdits(ctx: Context, target: Target, text: string): Insertion
     command: `${prefix} hook ${target.client} ${event}`,
   });
   const root = parseObject(text);
-  const insert = (at: number, fields: Record<string, unknown>, comma: boolean) => ({
-    at: at + 1,
-    text: JSON.stringify(fields).slice(1, -1) + (comma ? ',' : ''),
-  });
+  const { newline, indent } = jsonStyle(text);
+  // Preserve the original insertion offsets and surrounding trivia. Compact mode
+  // is only for validating receipts written before formatted hooks were added.
+  function insert(at: number, fields: Record<string, unknown>, comma: boolean, depth = 0): Insertion {
+    const array = text[at] === '[';
+    const value = array ? [fields] : fields;
+    if (compact) return { at: at + 1, text: JSON.stringify(value).slice(1, -1) + (comma ? ',' : '') };
+    const base = indent.repeat(depth);
+    const body = JSON.stringify(value, null, indent).slice(1, -2).replace(/\n/g, newline + base);
+    const tail = comma ? ',' : '';
+    const nextLine = /^[ \t]*\r?\n/.test(text.slice(at + 1));
+    const gap = nextLine ? '' : newline + base + (comma ? indent : '');
+    return { at: at + 1, text: body + tail + gap };
+  }
   if (target.client === 'agy') {
     const group = { Stop: [command('stop')], PreInvocation: [command('prompt')] };
     const old = root.members!.get('glasspipe');
@@ -63,15 +73,17 @@ export function hookEdits(ctx: Context, target: Target, text: string): Insertion
         if (hook.command === wanted.command) {
           if (found || hook.type !== 'command' || rule.matcher || hook.async) conflict();
           found = true;
-        } else if (hook.command.startsWith(`${prefix} hook `) || /\bglasspipe\b/i.test(hook.command))
+        } else if (
+          hook.command.startsWith(`${prefix} hook `) ||
+          /\bglasspipe(?:\.mjs)?['"]?\s+hook\s+(?:claude|codex|agy)\b/i.test(hook.command)
+        )
           conflict();
       }
     }
-    if (!found)
-      edits.push({ at: old.start + 1, text: JSON.stringify(entry) + (old.value.length ? ',' : '') });
+    if (!found) edits.push(insert(old.start, entry, !!old.value.length, 2));
   }
   if (!group) return [insert(root.start, { hooks: missing }, !!root.members!.size)];
-  if (Object.keys(missing).length) edits.push(insert(group.start, missing, !!group.members!.size));
+  if (Object.keys(missing).length) edits.push(insert(group.start, missing, !!group.members!.size, 1));
   return edits.sort((a, b) => b.at - a.at);
 }
 

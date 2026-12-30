@@ -67,12 +67,6 @@ function configChange(
 ): Change | undefined {
   const item = entry(ctx, target),
     edit = editor(target);
-  if (
-    target.client === 'claude' &&
-    ctx.env.CLAUDE_CONFIG_DIR &&
-    absolute(ctx.env.CLAUDE_CONFIG_DIR) !== absolute(ctx.home + '/.claude')
-  )
-    throw new Conflict('Claude 自定义目录与默认用户配置不一致，请手动配置');
   const text = before.hash === null && target.client !== 'codex' ? '{}\n' : before.text;
   const insertion = edit(text, item);
   if (!insertion) return;
@@ -114,6 +108,13 @@ export function plan(ctx: Context, source: string): Plan {
       const action: SetupAction = { kind, path, field: field(target, kind), status: 'noop' };
       record.actions.push(action);
       try {
+        if (
+          client === 'claude' &&
+          kind !== 'skill' &&
+          ctx.env.CLAUDE_CONFIG_DIR &&
+          absolute(ctx.env.CLAUDE_CONFIG_DIR) !== absolute(ctx.home + '/.claude')
+        )
+          throw new Conflict('CLAUDE_CONFIG_DIR 与默认用户配置不一致，请手动配置');
         const before = inspect(path);
         let change: Change | undefined;
         if (kind === 'mcp') {

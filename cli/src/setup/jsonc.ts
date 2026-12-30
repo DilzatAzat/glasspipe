@@ -101,6 +101,11 @@ function servers(root: Node) {
 export function hasLegacyEntry(text: string) {
   return !!servers(parseObject(text))?.members!.has('glasspipe');
 }
+export function jsonStyle(text: string) {
+  const newline = text.includes('\r\n') ? '\r\n' : '\n';
+  const indent = text.match(/\n([ \t]+)"/)?.[1] ?? '  ';
+  return { newline, indent };
+}
 export function jsonEdit(text: string, entry: ServerEntry): Insertion | undefined {
   const root = parseObject(text),
     group = servers(root);
@@ -117,8 +122,7 @@ export function jsonEdit(text: string, entry: ServerEntry): Insertion | undefine
     return;
   }
   const parent = group ?? root;
-  const newline = text.includes('\r\n') ? '\r\n' : '\n';
-  const indent = text.match(/\n([ \t]+)"/)?.[1] ?? '  ';
+  const { newline, indent } = jsonStyle(text);
   const base = group ? indent : '';
   const key = group ? 'glasspipe' : 'mcpServers';
   const value = group ? entry : { glasspipe: entry };

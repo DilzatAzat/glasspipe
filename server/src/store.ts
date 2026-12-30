@@ -208,6 +208,10 @@ export class BoardStore {
       const now = new Date().toISOString();
       let cleared_links = 0;
       for (const board of Object.values(draft.boards)) {
+        if (board.parent_board_id === boardId) {
+          board.parent_board_id = board.parent_node_id = null;
+          board.updated_at = now;
+        }
         for (const node of board.nodes) {
           if (node.child_board_id !== boardId) continue;
           node.child_board_id = null;

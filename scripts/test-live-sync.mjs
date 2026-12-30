@@ -99,7 +99,7 @@ async function installation() {
     codex: join(codex, 'hooks.json'),
     agy: join(home, '.gemini/config/hooks.json'),
   };
-  const thirdParty = { hooks: [{ type: 'command', command: 'Botmux hook claude --keep-secret' }] };
+  const thirdParty = { hooks: [{ type: 'command', command: '~/bin/notify-glasspipe-done.sh Botmux --keep-secret' }] };
   const originals = {
     claude: `{\r\n // keep me 🐚\r\n "theme":"私有", "hooks":{"Stop":[${JSON.stringify(thirdParty)},], "UserPromptSubmit":[${JSON.stringify(thirdParty)}],"Other":[]},\r\n}\r\n`,
     codex: JSON.stringify({ hooks: { Stop: [thirdParty] } }),
@@ -114,7 +114,7 @@ async function installation() {
   const first = await doctor();
   check(
     'doctor stopped + missing clients, no daemon launch',
-    first.daemon.status === 'stopped' &&
+    first.daemon.status === 'stopped' && first.daemon.port === null &&
       !first.project.registered &&
       first.clients.length === 4 &&
       first.clients.every((c) => c.skill === 'missing') &&
@@ -122,6 +122,13 @@ async function installation() {
   );
   const before = tree(home);
   await setup(['--dry-run']);
+  assert.deepEqual(tree(home), before);
+  const custom = await setup(['--client', 'claude'], 6, { CLAUDE_CONFIG_DIR: join(home, 'custom') });
+  check(
+    'custom CLAUDE_CONFIG_DIR conflicts on both MCP and hooks without writing',
+    ['mcp', 'hooks'].every((kind) => custom.clients[0].actions.some((a) =>
+      a.kind === kind && a.status === 'conflict' && a.reason.includes('CLAUDE_CONFIG_DIR'))),
+  );
   assert.deepEqual(tree(home), before);
   const legacy = await setup(['--no-hooks']);
   check(
@@ -131,6 +138,21 @@ async function installation() {
   await undo(legacy);
   const result = await setup();
   const receipt = json(result.receiptPath);
+  const ready = await doctor();
+  const note = ready.clients.find((c) => c.client === 'codex').hooks_note;
+  check(
+    'Codex hooks remain ok with trust review guidance in setup and doctor only when installed',
+    /启动 Codex.*批准 glasspipe.*Stop \/ UserPromptSubmit/.test(note) &&
+      ready.next_steps.includes(note) && result.summary.includes(note) && !legacy.summary.includes(note) &&
+      ready.clients.filter((c) => c.hooks_note).length === 1 && !first.clients.some((c) => c.hooks_note),
+  );
+  check(
+    'formatted hook insertions preserve JSONC comments, CRLF and user hooks mentioning glasspipe',
+    read(paths.claude).includes('// keep me 🐚') && !/(?<!\r)\n/.test(read(paths.claude)) &&
+      read(paths.claude).includes('\r\n   {\r\n    "hooks": [') &&
+      read(paths.agy).startsWith('{\n  "glasspipe": {\n    "Stop": [') &&
+      read(paths.codex).includes('notify-glasspipe-done.sh'),
+  );
   check(
     'receipt private, three hooks, hashes only',
     receipt.schema === 1 &&
@@ -187,7 +209,13 @@ async function installation() {
   }
   const changed = read(paths.claude) + ' ';
   write(paths.claude, changed);
-  await undo(result, 6);
+  const skipped = await undo(result, 6);
+  const hint = skipped.clients.find((c) => c.client === 'claude').actions.find((a) => a.kind === 'hooks');
+  check(
+    'skipped undo names only Glasspipe events and commands for manual review',
+    hint.status === 'skipped' && ['hooks.Stop', 'hooks.UserPromptSubmit', 'hook claude stop', 'hook claude prompt']
+      .every((part) => hint.reason.includes(part)) && !hint.reason.includes('Botmux'),
+  );
   check(
     'undo skips user edits; restores other files',
     read(paths.claude) === changed &&
@@ -216,8 +244,17 @@ async function installation() {
   check('undo preserves exact pre-existing Glasspipe entry', read(paths.codex) === JSON.stringify(partial));
   fs.unlinkSync(paths.codex);
   const created = await setup(['--client', 'codex']);
+  check('new Codex hooks group is readable', read(paths.codex).startsWith('{\n  "hooks": {\n    "Stop": ['));
+  // A schema-1 receipt from the old compact formatter must still be reversible.
+  const compact = JSON.stringify(json(paths.codex)) + '\n';
+  const old = json(created.receiptPath);
+  const oldHooks = old.entries.find((e) => e.kind === 'hooks');
+  oldHooks.spans = [{ at: 1, length: compact.length - 3 }];
+  oldHooks.afterHash = sha(compact);
+  write(paths.codex, compact);
+  write(created.receiptPath, JSON.stringify(old));
   await undo(created);
-  check('undo removes newly created hook file', !fs.existsSync(paths.codex));
+  check('undo removes newly created hook file from compact schema-1 receipt', !fs.existsSync(paths.codex));
   write(paths.codex, originals.codex);
   const fake = join(env.PATH, 'claude');
   write(fake, '#!/bin/sh\nexit 1\n');
@@ -228,6 +265,37 @@ async function installation() {
     failed.clients[0].actions.some((a) => a.kind === 'hooks' && a.status === 'rolled_back') && unchanged(),
   );
   fs.unlinkSync(fake);
+  const registry = join(state, 'projects.json');
+  const registered = (id) => JSON.stringify({ schema: 2, projects: [{ project_id: id, project_dir: repo }] });
+  write(registry, registered('a:b'));
+  const colon = await setup(['--client', 'claude'], 0, { CLAUDE_CONFIG_DIR: join(home, '.claude') });
+  check('colon ID accepted and default CLAUDE_CONFIG_DIR installs', !!colon.receiptPath);
+  await undo(colon);
+  if (process.platform !== 'win32') {
+    const fixture = join(state, 'projects', 'a:b');
+    write(join(fixture, 'boards.json'), JSON.stringify({ boards: { live: {} } }));
+    write(join(fixture, 'requests.json'), JSON.stringify({ requests: [{
+      id: 'REQ-01', board_id: 'live', node_title: 'A', scope_label: 'B', state: 'open', instruction: 'C',
+    }] }));
+    check('colon ID uses portable hook state filename',
+      !!(await hook('codex', 'prompt')).hookSpecificOutput &&
+      fs.existsSync(join(state, 'hook-state', `~${sha('a:b')}.json`)) &&
+      !fs.existsSync(join(state, 'hook-state', 'a:b.json')));
+  }
+  for (const invalid of ['{bad-secret', registered('bad/id')]) {
+    const applied = await setup(['--client', 'claude']);
+    write(registry, invalid);
+    const snapshot = tree(home);
+    const refused = await setup(['--client', 'codex'], 6);
+    assert.deepEqual(tree(home), snapshot);
+    const restored = await undo(applied);
+    check('registry errors block installation but not exact undo: ' + (invalid[1] === 'b' ? 'syntax' : 'row'),
+      refused.summary.includes(registry) && refused.summary.includes('解析失败') &&
+      !refused.summary.includes('bad-secret') && restored.summary.includes('警告') &&
+      restored.summary.includes(registry) && read(registry) === invalid && unchanged());
+    write(registry, registered('a:b'));
+  }
+  fs.unlinkSync(registry);
   await setup();
 }
 
@@ -266,6 +334,10 @@ async function storeChecks() {
   await store.mutate('live', (boards) => {
     boards.live = { board_id: 'live', title: 'Live', nodes: [], edges: [] };
   });
+  await store.mutate('child', (boards) => {
+    boards.child = { board_id: 'child', title: 'Child', nodes: [], edges: [],
+      parent_board_id: 'live', parent_node_id: 'from' };
+  });
   const before = store.snapshot(),
     rev = store.revision;
   await assert.rejects(store.deleteBoard('constructor'), StoreError);
@@ -277,10 +349,46 @@ async function storeChecks() {
   fs.rmdirSync(target.dataFile);
   fs.renameSync(target.dataFile + '.saved', target.dataFile);
   await store.deleteBoard('live');
+  const child = json(target.dataFile).boards.child;
+  check('delete clears parent board/node together on disk and in memory in one revision',
+    store.revision === rev + 1 && child.parent_board_id === null && child.parent_node_id === null &&
+    store.snapshot().boards.child.parent_board_id === null);
+  await store.deleteBoard('child');
   check(
     'demo/unknown/failed delete safe, last board deletion atomic',
-    store.revision === rev + 1 && empty(json(target.dataFile).boards),
+    store.revision === rev + 2 && empty(json(target.dataFile).boards),
   );
+}
+
+async function concurrentRefresh(manager, id, readFresh) {
+  // Hold the first computation until all six HTTP handlers are waiting for it.
+  const { refresh, refreshBoards } = manager;
+  let computations = 0, arrivals = 0, release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  manager.refresh = async function (ctx, force) {
+    if (ctx.id === id && force) {
+      computations++;
+      await gate;
+    }
+    return refresh.call(this, ctx, force);
+  };
+  manager.refreshBoards = function (ctx) {
+    if (ctx.id === id && ++arrivals === 6) release();
+    return refreshBoards.call(this, ctx);
+  };
+  try {
+    const batch = await Promise.all(Array.from({ length: 6 }, readFresh));
+    check(
+      'concurrent refresh=1 requests share one computation and watermark',
+      computations === 1 && batch.every((snap) => snap.seq === batch[0].seq),
+    );
+    await readFresh();
+    check('subsequent refresh=1 does not reuse a settled result', computations === 2);
+  } finally {
+    release();
+    manager.refresh = refresh;
+    manager.refreshBoards = refreshBoards;
+  }
 }
 
 async function live(server) {
@@ -341,6 +449,7 @@ async function live(server) {
       if (data.type === 'board_updated' && data.event === 'delete_board') resolve(data);
     }),
   );
+  await api(requests, { board_id: 'old', node_id: 'a', scope_label: '旧模块', instruction: '过期反馈' });
   const result = await pinned('delete_board', { board_id: 'old' });
   assert.deepEqual(result, {
     ok: true,
@@ -363,7 +472,15 @@ async function live(server) {
     'drift clean excludes planned and unverified',
     clean.project_id === id && clean.ok_count === 1 && clean.planned_count === 1 && !!clean.head_commit,
   );
-  await drift(3, '--port', server.port === 3100 ? '3101' : '3100');
+  const wrongPort = server.port === 3100 ? '3101' : '3100';
+  await drift(3, '--port', wrongPort);
+  const mismatch = await doctor('--port', wrongPort);
+  check('port mismatch reports the running instance and both ports without querying the wrong service',
+    mismatch.daemon.status === 'running' && mismatch.daemon.port === server.port &&
+    mismatch.project.ok_count === null && mismatch.next_steps.some((s) =>
+      s.includes(wrongPort) && s.includes(String(server.port))));
+  check('deleted board requests ignored by doctor, drift and prompt',
+    clean.open_requests === 0 && mismatch.project.open_requests === 0 && empty(await hook('codex', 'prompt')));
   check(
     'clean stop records private state',
     empty(await hook('claude', 'stop')) &&
@@ -384,6 +501,7 @@ async function live(server) {
       (await api(boards)).seq === fresh.seq,
   );
   check('demo refresh stays read-only', (await api('/api/boards?project_id=demo&refresh=1')).is_demo);
+  await concurrentRefresh(server.manager, id, () => api(boards + '&refresh=1'));
   for (const [client, data] of [
     ['claude', { stop_hook_active: true }],
     ['codex', { stop_hook_active: true }],
@@ -418,7 +536,7 @@ async function live(server) {
     empty(await hook('agy', 'stop')) && empty(await hook('codex', 'stop')),
   );
   const sig = json(stateFile).last_drift_sig;
-  check('deterministic drift signature', sig === sha(`${fresh.head_commit}|||live:app`));
+  check('deterministic drift signature', sig === sha(JSON.stringify([fresh.head_commit, [], [], ['live:app']])));
   write(app, original);
   check(
     'clean resets signature',
@@ -454,7 +572,7 @@ async function live(server) {
   check('prompt no open requests', empty(await hook('codex', 'prompt')));
   const add = async (instruction) =>
     (await api(requests, { board_id: 'live', node_id: 'app', scope_label: '页面', instruction })).request;
-  const r = await add('换标题');
+  const r = await add('换标题\r\n第二行 "引用"\u2028结尾');
   const session = { session_id: 'private-conversation', prompt: 'hello' };
   const message = (await installed('claude', 1, session)).hookSpecificOutput;
   check(
@@ -468,6 +586,11 @@ async function live(server) {
     'prompt dedupe, stop state retained',
     empty(await hook('claude', 'prompt', session)) && empty(await hook('claude', 'stop')),
   );
+  check('feedback is one quoted line, no orphan requests or trigger on bare REQ-',
+    message.additionalContext.split('\n').length === 2 &&
+    message.additionalContext.endsWith(JSON.stringify('换标题 第二行 "引用" 结尾')) &&
+    !message.additionalContext.includes('过期反馈') &&
+    empty(await hook('claude', 'prompt', { ...session, prompt: 'REQ-abc' })));
   for (const prompt of ['GlassPipe', '地图', '画板', '看板', '架构图', '标的那处', 'REQ-01'])
     check(
       `explicit prompt ${prompt}`,
@@ -593,6 +716,16 @@ async function main() {
   for (const key of Object.keys(process.env))
     if (/^(PIPELINE_|GLASSPIPE_)/.test(key)) delete process.env[key];
   Object.assign(process.env, { ...env, PATH: process.env.PATH });
+  const { driftSignature } = await import('../cli/dist/cli/hook.js');
+  const dirty = Object.freeze(['z|file', 'a,b']);
+  const missing = [{ key: 'live:x' }];
+  const signature = (files) => driftSignature('HEAD', files, missing, []);
+  check(
+    'drift signature sorts a copy, preserves filename boundaries and separates issue types',
+    signature(dirty) === signature(['a,b', 'z|file']) &&
+      signature(dirty) !== signature(['a', 'b', 'z|file']) &&
+      signature(dirty) !== driftSignature('HEAD', dirty, [], missing),
+  );
   const server = await startServer({
     host: '127.0.0.1',
     mode: 'daemon',
@@ -621,6 +754,26 @@ async function main() {
     'prompt works offline without starting daemon',
     !!(await hook('codex', 'prompt', { session_id: 'offline' })).hookSpecificOutput &&
       !fs.existsSync(join(state, 'daemon.json')),
+  );
+  // Interleave a competing write just before atomic() rechecks the original file.
+  const race = join(tmp, 'race.cjs');
+  write(race, `
+    const fs = require('node:fs');
+    const sync = fs.fsyncSync;
+    fs.fsyncSync = (fd) => {
+      sync(fd);
+      fs.fsyncSync = sync;
+      fs.appendFileSync(process.env.RACE_FILE, ' ');
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const saved = read(file);
+  const delivered = await hook('codex', 'prompt', { session_id: 'race' }, {
+    extra: { NODE_OPTIONS: `--require="${race}"`, RACE_FILE: file },
+  });
+  check(
+    'concurrent hook-state change preserves the winning write and still delivers prompt feedback',
+    delivered.hookSpecificOutput?.additionalContext.includes('REQ-') && read(file) === saved + ' ',
   );
   for (const path of [
     file,

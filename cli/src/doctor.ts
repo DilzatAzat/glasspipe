@@ -1,11 +1,13 @@
 import { inspect } from './control.js';
 import { freshSnapshot, localProject, openRequests, summarize } from './hook.js';
-import { runSetupCommand, type SetupCommandOptions } from './setup/index.js';
+import { codexHooksNote, runSetupCommand, type SetupCommandOptions } from './setup/index.js';
 
 // A setup preview is read-only. Plan Cursor separately: a Skill that Codex
 // *would* install is not yet a shared Skill that Cursor can use today.
-async function clientStatus(options: SetupCommandOptions) {
+async function clientStatus(options: SetupCommandOptions, steps: string[]) {
   const preview = await runSetupCommand({ ...options, dryRun: true });
+  if (preview.exitCode) steps.push(preview.summary);
+  else if (!preview.clients.length) steps.push('安装 AI 客户端后运行 glasspipe setup。');
   const clients = [];
   for (const detected of preview.clients) {
     const { client } = detected;
@@ -19,7 +21,10 @@ async function clientStatus(options: SetupCommandOptions) {
       if (action.status === 'noop') return 'ok';
       return action.status === 'add' ? 'missing' : 'conflict';
     };
-    clients.push({ client, mcp: status('mcp'), skill: status('skill'), hooks: status('hooks') });
+    const hooks = status('hooks');
+    const note = client === 'codex' && hooks === 'ok' ? codexHooksNote : undefined;
+    if (note) steps.push(note);
+    clients.push({ client, mcp: status('mcp'), skill: status('skill'), hooks, ...(note && { hooks_note: note }) });
   }
   return clients;
 }
@@ -32,11 +37,11 @@ export async function diagnose(
 ) {
   const steps: string[] = [];
   const info = await inspect();
-  const live =
-    info.status === 'running' && info.live.state === 'ready' && (!port || port === info.live.port)
-      ? info.live
-      : undefined;
-  if (!live)
+  const running = info.status === 'running' && info.live.state === 'ready' ? info.live : undefined;
+  const mismatch = running && port !== undefined && port !== running.port;
+  const live = mismatch ? undefined : running;
+  if (mismatch) steps.push(`指定端口 ${port} 与运行中服务的实际端口 ${running.port} 不一致，请核对 --port。`);
+  else if (!live)
     steps.push(
       info.status === 'running' || info.status === 'conflict'
         ? '运行 glasspipe status 核对实例和端口。'
@@ -77,13 +82,12 @@ export async function diagnose(
     return { code: issues.length ? 1 : 0, data: drift, text };
   }
   const daemon = {
-    status: live ? 'running' : 'stopped',
-    port: live?.port ?? port ?? 3100,
-    version: live?.version ?? null,
-    mcp_sessions: live?.mcp_sessions ?? 0,
+    status: running ? 'running' : 'stopped',
+    port: running?.port ?? null,
+    version: running?.version ?? null,
+    mcp_sessions: running?.mcp_sessions ?? 0,
   };
-  const clients = await clientStatus(options);
-  if (!clients.length) steps.push('安装 AI 客户端后运行 glasspipe setup。');
+  const clients = await clientStatus(options, steps);
   if (clients.some((c) => Object.values(c).includes('conflict')))
     steps.push('运行 glasspipe setup --dry-run 检查冲突，手动确认后再安装。');
   if (clients.some((c) => Object.values(c).includes('missing')))
@@ -99,7 +103,7 @@ export async function diagnose(
     open_requests: open,
   };
   const text = [
-    `服务 ${daemon.status} · 端口 ${daemon.port} · 版本 ${daemon.version ?? '—'} · MCP 会话 ${daemon.mcp_sessions}`,
+    `服务 ${daemon.status} · 端口 ${daemon.port ?? '—'} · 版本 ${daemon.version ?? '—'} · MCP 会话 ${daemon.mcp_sessions}`,
     ...clients.map((c) => `${c.client} · MCP ${c.mcp} · Skill ${c.skill} · Hooks ${c.hooks}`),
     `项目 ${project.project_id ?? '未登记'} · 画板 ${project.board_count} · 正常 ${project.ok_count ?? '—'} · 源码缺失 ${project.missing_count ?? '—'} · 源码已变 ${project.stale_count ?? '—'} · 待办 ${open}`,
     ...steps.map((s) => `→ ${s}`),

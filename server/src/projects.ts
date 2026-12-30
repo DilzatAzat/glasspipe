@@ -64,6 +64,7 @@ export interface ProjectContext {
   publishedRev: number;
   /** Serializes freshness computation and publication for this project. */
   derive: Mutex;
+  boardRefresh?: Promise<FreshnessResult>;
   /** AI request queue of this project (read-only for the demo). */
   requests: RequestStore;
   /** Harness runs reported over REST / MCP (read-only seed runs for the demo). */
@@ -886,6 +887,14 @@ export class ProjectManager {
       ctx.gitSig = sig ?? undefined;
       return boards;
     }
+  }
+
+  /** Only concurrent refresh=1 reads share work. A later read or explicit MCP check
+   * must still see edits even if the board revision has not changed. */
+  refreshBoards(ctx: ProjectContext): Promise<FreshnessResult> {
+    return ctx.boardRefresh ??= this.refresh(ctx, true).finally(() => {
+      ctx.boardRefresh = undefined;
+    });
   }
 
   /**

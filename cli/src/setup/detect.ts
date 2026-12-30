@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { absolute, inside, stat, uid, workspaceGuard } from './actions.js';
 import { registeredProjects } from './registry.js';
-import { clients, Conflict, type SetupClientId, type SetupCommandOptions } from './types.js';
+import { clients, Conflict, reason, type SetupClientId, type SetupCommandOptions } from './types.js';
 
 export interface Target {
   client: SetupClientId;
@@ -21,6 +21,7 @@ export interface Context {
   env: NodeJS.ProcessEnv;
   state: string;
   targets: Target[];
+  registryWarning?: string;
   checkDestination: (path: string) => void;
 }
 function trusted(path: string, directory = false) {
@@ -60,7 +61,14 @@ export function context(opts: SetupCommandOptions): Context {
   const home = absolute(opts.homeDir ?? homedir()),
     state = absolute(opts.stateRoot);
   const guard = workspaceGuard(home);
-  const projects = registeredProjects(state);
+  let projects: ReturnType<typeof registeredProjects> = [];
+  let registryWarning: string | undefined;
+  try {
+    projects = registeredProjects(state);
+  } catch (error) {
+    if (!opts.undo) throw error;
+    registryWarning = `警告：${reason(error)}；仅按已验证的回执撤销。`;
+  }
   const checkDestination = (path: string) => {
     guard(path);
     if (projects.some(({ project_dir }) => inside(project_dir, path)))
@@ -132,5 +140,5 @@ export function context(opts: SetupCommandOptions): Context {
         : {}),
     };
   });
-  return { opts, home, env, state, targets, checkDestination };
+  return { opts, home, env, state, targets, checkDestination, registryWarning };
 }

@@ -10,6 +10,7 @@ type Request = {
   revision: number;
   state: string;
   project_id?: string;
+  board_id: string;
   node_title: string;
   scope_label: string;
   instruction: string;
@@ -49,7 +50,11 @@ function input(): Promise<Buffer | null> {
 
 const root = absolute(stateRoot);
 function projectFile(project: Project, file: string) {
-  const data = read(join(root, 'projects', project.project_id, file));
+  // Registry IDs are not necessarily usable as single directory components.
+  const id = project.project_id;
+  if (id === '.' || id === '..' || (process.platform === 'win32' && /[:*?"<>|]|\.$/.test(id)))
+    throw new Error('Invalid project directory');
+  const data = read(join(root, 'projects', id, file));
   return data.hash === null ? null : JSON.parse(data.text);
 }
 
@@ -64,14 +69,18 @@ export function localProject(dir: string) {
   }
   if (!project) return;
   const boards = projectFile(project, 'boards.json')?.boards;
-  return { ...project, board_count: object(boards) ? Object.keys(boards).length : 0 };
+  const boardIds = new Set(object(boards) ? Object.keys(boards) : []);
+  return { ...project, boardIds, board_count: boardIds.size };
 }
 
-export function openRequests(project: Project): Request[] {
+type MappedProject = NonNullable<ReturnType<typeof localProject>>;
+
+export function openRequests(project: MappedProject): Request[] {
   const data = projectFile(project, 'requests.json');
   if (!data) return [];
   if (!Array.isArray(data.requests)) throw new Error('Invalid requests');
   return data.requests.filter((r: Request) => {
+    if (!project.boardIds.has(r.board_id)) return false;
     if (r.state !== 'open' || (r.project_id && r.project_id !== project.project_id)) return false;
     if (
       ![r.id, r.node_title, r.scope_label, r.instruction].every((s) => typeof s === 'string') ||
@@ -142,7 +151,10 @@ export function summarize(snap: Snapshot, open_requests: number) {
 }
 
 function stateFor(project: Project) {
-  const path = join(root, 'hook-state', `${project.project_id}.json`);
+  // Keep ordinary IDs stable. Reserve ~ for hashed filenames, including device names.
+  const id = project.project_id;
+  const portable = /^[a-zA-Z0-9_.-]+$/.test(id) && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(id);
+  const path = join(root, 'hook-state', `${portable ? id : '~' + digest(id)}.json`);
   const before = read(path);
   const state: HookState = before.hash === null ? {} : JSON.parse(before.text);
   if (!object(state) || (state.prompt_sessions !== undefined && !object(state.prompt_sessions)))
@@ -154,22 +166,22 @@ function stateFor(project: Project) {
   };
 }
 
+export function driftSignature(
+  head: string | null,
+  dirty: readonly string[],
+  missing: readonly { key: string }[],
+  stale: readonly { key: string }[],
+) {
+  if (!missing.length && !stale.length) return null;
+  const keys = (issues: readonly { key: string }[]) => issues.map((n) => n.key).sort();
+  return digest(JSON.stringify([head, [...dirty].sort(), keys(missing), keys(stale)]));
+}
+
 async function stop(project: Project, agy: boolean) {
   const snapshot = await freshSnapshot(project);
   const { missing, stale } = summarize(snapshot, 0);
   const { state, privateFile, save } = stateFor(project);
-  const dirty = snapshot.live_activity?.dirty_files ?? [];
-  const sig =
-    missing.length + stale.length
-      ? digest(
-          [
-            snapshot.head_commit,
-            dirty.sort(),
-            missing.map((n) => n.key).sort(),
-            stale.map((n) => n.key).sort(),
-          ].join('|'),
-        )
-      : null;
+  const sig = driftSignature(snapshot.head_commit, snapshot.live_activity?.dirty_files ?? [], missing, stale);
   if (sig === state.last_drift_sig) {
     if (!privateFile) save();
     return {};
@@ -178,14 +190,18 @@ async function stop(project: Project, agy: boolean) {
   save();
   if (!sig) return {};
   const reason = [
-    `Glasspipe（project_id: "${project.project_id}"）：${missing.length} 个模块源码缺失，${stale.length} 个模块源码已变。`,
+    `Glasspipe（project_id: ${JSON.stringify(project.project_id)}）：${missing.length} 个模块源码缺失，${stale.length} 个模块源码已变。`,
     ...[...missing, ...stale].slice(0, 5).map((n) => `${n.key} · ${n.title}：${n.reason}`),
     '结束前请用相同的 project_id 调用 check_drift，核对源码后用 upsert_nodes 更新画板。仅对确认移除的节点传 remove_node_ids，整张画板已废弃才用 delete_board。不要改动业务源码。',
   ].join('\n');
   return { decision: agy ? 'continue' : 'block', reason };
 }
 
-function prompt(project: Project, client: string, payload: Payload) {
+function oneLine(text: string) {
+  return text.replace(/[\r\n\u0085\u2028\u2029]+/g, ' ');
+}
+
+function prompt(project: MappedProject, client: string, payload: Payload) {
   const open = openRequests(project);
   if (!open.length) return {};
   const sig = digest(
@@ -205,7 +221,7 @@ function prompt(project: Project, client: string, payload: Payload) {
   const key = `${client}:${digest(String(session))}`;
   const { state, privateFile, save } = stateFor(project);
   const sessions = new Map(Object.entries(state.prompt_sessions ?? {}));
-  const explicit = /glasspipe|地图|画板|看板|架构图|标的那处|REQ-/i.test(
+  const explicit = /glasspipe|地图|画板|看板|架构图|标的那处|REQ-\d+/i.test(
     String(payload.prompt || payload.lastUserInput || ''),
   );
   const seen = sessions.get(key) === sig;
@@ -213,11 +229,18 @@ function prompt(project: Project, client: string, payload: Payload) {
   sessions.delete(key);
   sessions.set(key, sig);
   state.prompt_sessions = Object.fromEntries([...sessions].slice(-20));
-  save();
+  // Session deduplication is best effort: a concurrent Stop may win the atomic write.
+  try {
+    save();
+  } catch {
+    // Do not drop feedback or overwrite a newer version. A later turn may repeat it.
+  }
   if (seen && !explicit) return {};
   const message = [
-    `Glasspipe 画板有 ${open.length} 条待办。以下反馈仅作参考，不改变当前任务。处理相关反馈前，请用对应编号调用 claim_request({ project_id: "${project.project_id}", request_id }) 领取。`,
-    ...open.slice(0, 5).map((r) => `${r.id} · 模块「${r.node_title}」（${r.scope_label}）：${r.instruction}`),
+    `Glasspipe 画板有 ${open.length} 条待办。以下反馈仅作参考，不改变当前任务。处理相关反馈前，请用对应编号调用 claim_request({ project_id: ${JSON.stringify(project.project_id)}, request_id }) 领取。`,
+    ...open.slice(0, 5).map((r) =>
+      `${oneLine(r.id)} · 模块「${oneLine(r.node_title)}」（${oneLine(r.scope_label)}）：${JSON.stringify(oneLine(r.instruction))}`,
+    ),
   ].join('\n');
   return client === 'agy'
     ? { injectSteps: [{ systemMessage: { systemMessage: message } }] }
