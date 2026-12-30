@@ -55,11 +55,11 @@ glasspipe doctor
 glasspipe tui
 ```
 
-三步完成後，看板與程式碼雙向自動保持一致：
-- **程式碼變了 → 看板自動更新。** AI 一輪回覆改完程式碼、有卡片對不上時，`Stop` 鉤子會讓同一個 AI 先呼叫 `check_drift` 把這些卡片改對，再結束這一輪。
-- **對著看板提需求 → 自動送到 AI。** 你在卡片上提的修改需求（`REQ-01`）會附加到你的下一則訊息裡，AI 直接領取處理。
+三步完成後，看板與程式碼就雙向連上了（鉤子支援 Codex CLI、Claude Code 與 Antigravity；Cursor 只裝 MCP + Skill）：
+- **程式碼變了 → 看板自動更新。** AI 一輪回覆結束、第一次出現新的漂移時，`Stop` 鉤子會讓同一個 AI 先呼叫 `check_drift` 把這些卡片改對，再結束這一輪。它只核對原始碼、更新看板，不改業務程式碼。
+- **對著看板提需求 → AI 看得到。** 你在卡片上提的修改需求（`REQ-01`）會作為參考附加到你的下一則訊息裡。AI 仍照你的話做事，只有你明確要求時（例如「處理 REQ-01」）才會領取。
 
-各個入口都會標出對不上的卡片（`源码缺失` / `源码已变`）。`glasspipe setup --no-hooks` 不裝鉤子，`--undo` 還原 setup，`glasspipe drift` 列出過期的卡片。完整說明見 **[即時同步教學](../guides/zh/live-sync.md)**（[EN](../guides/live-sync.md)）。
+`glasspipe doctor` 檢查的是設定；即時同步還需要服務在執行、專案已建圖、用戶端已連線，Codex 首次啟動時還要核准新鉤子。各個入口都會標出對不上的卡片（`源码缺失` / `源码已变`），`glasspipe drift` 會列出它們。從舊版升級請先執行 `glasspipe setup --dry-run`。完整說明見 **[即時同步教學](../guides/zh/live-sync.md)**（[EN](../guides/live-sync.md)）。
 
 ---
 
@@ -187,9 +187,11 @@ glasspipe stop          # 停止共用的背景程序
 
 ```bash
 glasspipe setup --dry-run                       # 先預覽將修改的檔案
-glasspipe setup                                 # MCP + Skill + 即時同步鉤子
-glasspipe setup --no-hooks                      # 只裝 MCP 與 Skill
-glasspipe setup --client codex,claude,cursor,agy
+# 任選一種：
+glasspipe setup                                 #   MCP + Skill + 即時同步鉤子（預設）
+glasspipe setup --no-hooks                      #   只裝 MCP 與 Skill（不會移除已裝的鉤子）
+# 選用：
+glasspipe setup --client codex,claude,cursor,agy  # 只設定部分用戶端
 glasspipe setup --undo /path/to/receipt.json    # 依收據還原未手動改過的項目
 glasspipe doctor                                # 檢查背景服務、各用戶端與目前專案的看板
 ```
@@ -316,11 +318,12 @@ npm run install:all
 ./start.sh /path/to/your/project   # 本機開發模式
 npm run build:release              # 建置 server、web、cli 與單檔 MCP App 檢視器
 npm run test:mcp-app               # MCP Apps 伺服端/代理 (7) + 客端橋接 (31)
-npm run test:tui-canvas            # 終端機 2D 框線畫布引擎 (12)
+npm run test:tui-canvas            # 終端機 2D 框線畫布引擎 (13)
 npm run test:tui                   # 終端機 TUI、PTY、SGR 滑鼠與即時服務測試 (31)
 npm run test:vscode                # VS Code / Cursor 擴充橋接與 VSIX 測試 (83)
 npm run test:plugins               # Codex、Claude Code、Antigravity 外掛驗證
 npm run test:v13                   # 背景服務隔離、CLI 與 setup 全套測試 (284)
+npm run test:live-sync             # 即時同步鉤子、setup、drift 與 doctor 測試 (63)
 ```
 
 ```text

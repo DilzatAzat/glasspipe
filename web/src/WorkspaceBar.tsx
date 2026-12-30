@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react'
-import { Activity, ArrowLeft, Boxes, Check, Copy, Route, Send, TriangleAlert } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Activity, ArrowLeft, Boxes, Check, CircleAlert, Copy, Route, Send, TriangleAlert } from 'lucide-react'
 import { BOARD_DIMENSIONS, type BoardDimension } from './pipeline'
 import type { Hierarchy, Navigate } from './hierarchy'
 import type { WorkContext, Highlight } from './workContext'
 import { moduleKey, RUN_STATUS_LABELS } from './runs'
 import { StatusDot, Button } from './ui'
-import { driftSummary, SYNC_PROMPT } from './model'
+import { driftSummary, syncMessage } from './model'
 import { useHost } from './host'
 
 export const dimensions = {
@@ -62,29 +62,55 @@ export function WorkspaceBar(props: Props) {
 }
 
 /** Live drift summary (docs/CONTRACT.md §11.5). Hidden on the demo and when the map matches the code. */
+type SyncStatus = 'idle' | 'busy' | 'sent' | 'copied' | 'send-failed' | 'copy-failed'
 function DriftBar({ graph, go }: Pick<Props, 'graph' | 'go'>) {
   const host = useHost()
-  const [done, setDone] = useState('')
+  const [status, setStatus] = useState<SyncStatus>('idle')
   const { missing, stale, first } = driftSummary(graph.snapshot)
+  const message = syncMessage(graph.snapshot)
+  // Success fades; a failure stays until the user copies by hand or closes it.
   useEffect(() => {
-    if (!done) return
-    const timer = window.setTimeout(() => setDone(''), 2400)
+    if (status !== 'sent' && status !== 'copied') return
+    const timer = window.setTimeout(() => setStatus('idle'), 2400)
     return () => clearTimeout(timer)
-  }, [done])
+  }, [status])
+  // A different project or prompt starts clean.
+  useEffect(() => setStatus('idle'), [message])
   if (!missing && !stale) return null
   const parts = [missing && `${missing} 处源码缺失`, stale && `${stale} 处源码已变`].filter(Boolean).join(' · ')
   const send = host.capabilities.canSendMessage && host.sendMessage
   async function sync() {
+    if (status === 'busy') return
+    setStatus('busy')
     try {
-      if (send) await host.sendMessage!(SYNC_PROMPT)
-      else await navigator.clipboard.writeText(SYNC_PROMPT)
-      setDone(send ? '已发送' : '已复制')
+      if (send) await host.sendMessage!(message)
+      else await navigator.clipboard.writeText(message)
+      setStatus(send ? 'sent' : 'copied')
     } catch {
-      setDone(send ? '发送失败' : '复制失败')
+      // Never resend on its own: the host may already have received it.
+      setStatus(send ? 'send-failed' : 'copy-failed')
     }
   }
+  const failed = status === 'send-failed' || status === 'copy-failed'
+  const label =
+    status === 'busy'
+      ? send
+        ? '发送中…'
+        : '复制中…'
+      : status === 'sent'
+        ? '已发送'
+        : status === 'copied'
+          ? '已复制'
+          : failed
+            ? send
+              ? '发送失败'
+              : '复制失败'
+            : send
+              ? '让 AI 同步'
+              : '复制同步指令'
   return (
-    <div className="drift-bar" role="status" data-missing={missing > 0}>
+    <>
+    <div className="drift-bar" role="status" data-missing={missing > 0} data-sync={status}>
       <button
         className="drift-jump"
         title={first ? '跳到第一处，查看具体原因' : undefined}
@@ -97,14 +123,69 @@ function DriftBar({ graph, go }: Pick<Props, 'graph' | 'go'>) {
       <Button
         intent="quiet"
         className="drift-sync"
-        title={SYNC_PROMPT}
-        aria-label={`${send ? '发给 AI' : '复制同步指令'}：${SYNC_PROMPT}`}
-        aria-live="polite"
+        title={message}
+        aria-label={`${label}：${message}`}
+        aria-busy={status === 'busy'}
+        disabled={status === 'busy'}
         onClick={sync}
       >
-        {done === '已复制' || done === '已发送' ? <Check size={15} /> : send ? <Send size={15} /> : <Copy size={15} />}
-        <span>{done || (send ? '让 AI 同步' : '复制同步指令')}</span>
+        {status === 'sent' || status === 'copied' ? (
+          <Check size={15} aria-hidden="true" />
+        ) : failed ? (
+          <CircleAlert size={15} aria-hidden="true" />
+        ) : send ? (
+          <Send size={15} aria-hidden="true" />
+        ) : (
+          <Copy size={15} aria-hidden="true" />
+        )}
+        <span>{label}</span>
       </Button>
+    </div>
+    {failed && <SyncFallback text={message} sendFailed={status === 'send-failed'} close={() => setStatus('idle')} />}
+    </>
+  )
+}
+
+/** Manual fallback when the host refused the message or the clipboard is blocked. */
+function SyncFallback({ text, sendFailed, close }: { text: string; sendFailed: boolean; close: () => void }) {
+  const [note, setNote] = useState('')
+  const box = useRef<HTMLTextAreaElement>(null)
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text)
+      setNote('已复制，请粘贴到 AI 对话')
+    } catch {
+      // Clipboard blocked as well: select the text so Ctrl/⌘+C works.
+      box.current?.focus()
+      box.current?.select()
+      setNote('已选中全文，请按 Ctrl+C 或 ⌘C 复制')
+    }
+  }
+  return (
+    <div className="drift-fallback" role="alert">
+      <p>
+        {sendFailed
+          ? '对话没有接收这条同步指令。未自动重发，请复制后粘贴到 AI 对话：'
+          : '无法写入剪贴板。请手动复制下面的同步指令，粘贴到 AI 对话：'}
+      </p>
+      <textarea
+        ref={box}
+        readOnly
+        aria-label="同步指令"
+        value={text}
+        rows={3}
+        onFocus={(e) => e.currentTarget.select()}
+      />
+      <div className="drift-fallback-actions">
+        <Button intent="quiet" onClick={copy}>
+          <Copy size={15} aria-hidden="true" />
+          手动复制
+        </Button>
+        <Button intent="quiet" onClick={close}>
+          关闭
+        </Button>
+      </div>
+      {note && <small role="status">{note}</small>}
     </div>
   )
 }

@@ -1210,6 +1210,52 @@ const view = (scene, W, H, color = false, sx, sy) => {
   assert.ok(!plain(demo).join('').match(/!缺失|△变动/), 'demo has no drift badges');
   for (const word of BANNED) assert.ok(!lines.join('').includes(word) && !jl.join('').includes(word), `banned word ${word}`);
   pass('DRIFT: missing / stale badges, red border for missing, none for planned, unverified or demo');
+
+  // Short, narrow canvases (3-row cards, little width): drift badges have a hard budget, the
+  // title and the other badges give way, and drifted cards stay >= 14 wide (the canvas scrolls).
+  // Render the whole world so viewport clipping cannot hide a lost badge.
+  const topLeft = (rows, card) => cols(rows[card.y], card.x, card.x + 1);
+  for (const [w, h] of [[72, 12], [64, 12], [56, 14], [40, 10]]) {
+    for (const selId of ['canvas', 'projects', 'storage']) {
+      const sc = archScene(w, h, selId, arch, drifted);
+      const full = (color) => sc.render({ width: sc.worldWidth, height: sc.worldHeight, scrollX: 0, scrollY: 0, color });
+      const rows = plain(full(false));
+      const colored = full(true).lines;
+      const at = (id) => sc.cards.find((c) => c.id === id);
+      const text = (id) => cardRows(rows, at(id)).join('\n');
+      const tag = `${w}x${h} sel=${selId}`;
+      assert.ok(at('projects').width >= 14 && at('storage').width >= 14, `${tag}: drifted cards keep >= 14 cells`);
+      assert.match(text('projects'), /!缺失/, `${tag} missing badge:\n${text('projects')}`);
+      assert.match(text('storage'), /△变动/, `${tag} stale badge:\n${text('storage')}`);
+      for (const id of ['repo', 'tui', 'canvas', 'http-api'])
+        assert.doesNotMatch(text(id), /!缺失|△变动/, `${tag}: ${id} has no drift badge`);
+      // Per-card border: selected card bold cyan, unselected missing card red, others plain.
+      for (const card of sc.cards) {
+        const row = colored[card.y];
+        const corner = topLeft(rows, card);
+        const isSel = card.id === selId;
+        const cell = (() => {
+          // The ANSI sequence that paints this card's top-left corner.
+          let x = 0;
+          let tone = '';
+          for (const part of row.split(/(\x1b\[[0-9;]*m)/)) {
+            if (part.startsWith('\x1b[')) { tone = part; continue; }
+            for (const { segment } of new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(part)) {
+              if (x === card.x) return tone;
+              x += displayWidth(segment);
+            }
+          }
+          return '';
+        })();
+        assert.match(corner, /^[╭┏┌]$/, `${tag}: ${card.id} corner drawn: ${JSON.stringify(rows[card.y])}`);
+        if (isSel) assert.equal(cell, '\x1b[1;96m', `${tag}: selected ${card.id} keeps the selection border`);
+        else if (card.id === 'projects') assert.equal(cell, '\x1b[1;31m', `${tag}: unselected missing card is red`);
+        else assert.notEqual(cell, '\x1b[1;31m', `${tag}: ${card.id} is not red`);
+      }
+      bounded(view(sc, w, h, true), w, h, `drift ${tag}`);
+    }
+  }
+  pass('DRIFT: 72x12 / 64x12 / 56x14 / 40x10 keep !缺失 and △变动, per-card borders for selected / unselected');
 }
 
 console.log(`\n${passed} groups passed`);

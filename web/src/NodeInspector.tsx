@@ -254,6 +254,14 @@ export function NodeInspector(props: Props) {
         )}
       </div>
       <div className="drawer-body" ref={body}>
+        {/* Shared by the normal and review states: a reviewer needs to know the code moved too. */}
+        {drifted && (
+          <p className="drift-reason" role="status" data-drift={drifted.state}>
+            <strong>{DRIFT_LABELS[drifted.state]}</strong>
+            {drifted.reason && <span>{drifted.reason}</span>}
+            <small>在 AI 对话里说「{SYNC_PROMPT}」即可更新这一步。</small>
+          </p>
+        )}
         {review && (
           <section className="review">
             <div className="row">
@@ -315,13 +323,6 @@ export function NodeInspector(props: Props) {
           </section>
         )}
         <div hidden={review}>
-          {drifted && (
-            <p className="drift-reason" role="status" data-drift={drifted.state}>
-              <strong>{DRIFT_LABELS[drifted.state]}</strong>
-              {drifted.reason && <span>{drifted.reason}</span>}
-              <small>在 AI 对话里说「{SYNC_PROMPT}」即可更新这一步。</small>
-            </p>
-          )}
           {plan && <p>规划蓝图 · 尚未绑定代码文件</p>}
           {result && result !== title(node) && (
             <div className={single ? 'quote danger' : 'quote'}>{result}</div>

@@ -225,6 +225,11 @@ html[data-theme='dark'] .drift-bar[data-missing='true'] {
   --drift-tint: #3a1a20;
   --drift-ink: var(--red);
 }
+html[data-theme='dark'] .drift-fallback {
+  border-color: #6b2a35;
+  background: #3a1a20;
+  color: var(--ink);
+}
 html[data-theme='dark'] .drift-reason {
   background: #33280f;
   color: #f0c36a;

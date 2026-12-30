@@ -12,10 +12,16 @@ Glasspipe 支持 **Codex CLI**、**Claude Code**、**Cursor**、**Antigravity**�
 
 ```bash
 glasspipe setup --dry-run                       # 先看探测到的客户端和准备修改的文件
-glasspipe setup                                 # MCP + Skill + 实时同步钩子
-glasspipe setup --no-hooks                      # 只装 MCP 与 Skill
-glasspipe setup --client codex,claude,cursor,agy
 ```
+
+然后下面两条**任选一条**：
+
+```bash
+glasspipe setup                                 # MCP + Skill + 实时同步钩子（默认）
+glasspipe setup --no-hooks                      # 或：只装 MCP 与 Skill
+```
+
+两条命令都可以加 `--client codex,claude,cursor,agy` 指定客户端。`--no-hooks` 不会删除之前 setup 已装好的钩子，要删请用那次 setup 的回执撤销。没有终端时 setup 只预览，加 `--yes` 才会执行。
 
 安全机制：
 - 只改**用户级配置文件**，绝不向任何业务仓库写文件；
@@ -27,7 +33,7 @@ glasspipe setup --client codex,claude,cursor,agy
   glasspipe setup --undo /absolute/path/to/receipt.json
   ```
 
-`setup` 默认同时安装实时同步钩子，之后看板和代码自动保持一致，不用额外操作：`Stop` 钩子在一轮回复结束前让 AI 更新对不上的卡片，提示词钩子把看板上待处理的要求（`REQ-xx`）附加到你的下一条消息。完整说明见 **[实时同步教程](live-sync.md)**。`--undo` 也会移除 Glasspipe 的钩子条目，同一文件里的其他钩子保持不变。
+`setup` 默认同时为 Codex CLI、Claude Code 和 Antigravity 安装实时同步钩子（Cursor 只装 MCP + Skill，显示 `Hooks n/a`）。`Stop` 钩子第一次发现新的漂移时，会在一轮回复结束前让 AI 核对源码、更新对不上的卡片；提示词钩子把前 5 条待处理要求（`REQ-xx`）作为参考附加到你的下一条消息，只有你明确要求时 AI 才会领取。Codex 首次启动时会提示审查新钩子，请批准 glasspipe 钩子，否则不会运行。从 Skill 不同的旧版升级时会报 `conflict` 且不写入任何内容，见[从旧版升级](live-sync.md#从旧版-glasspipe-升级)。完整说明见 **[实时同步教程](live-sync.md)**。`--undo` 也会移除 Glasspipe 的钩子条目，同一文件里的其他钩子保持不变。
 
 ### `glasspipe setup` 对应的用户级配置路径
 
@@ -91,4 +97,4 @@ agy plugin validate --strict ./plugins/antigravity/glasspipe
 1. 重启对应 AI 客户端。
 2. 检查工具列表里是否出现 `resolve_project`、`get_cold_start_context` 和 `show_glasspipe`。
 3. 对 AI 说一句：「用 Glasspipe 解析当前工作区目录」。正常情况下会返回当前项目的 `project_id` 和项目地址。
-4. 在项目目录运行 `glasspipe doctor`。每个客户端应显示 `mcp ok · skill ok · hooks ok`（Cursor 没有钩子，显示 `hooks n/a`）。`glasspipe drift` 列出和源码对不上的卡片。
+4. 在项目目录运行 `glasspipe doctor`。每个客户端应显示 `MCP ok · Skill ok · Hooks ok`（Cursor 没有钩子，显示 `Hooks n/a`）。这只说明配置已就位；实时同步还需要服务在运行（第一行为 `running`）、当前项目已建图（画板数至少为 1）且客户端已连接（`MCP 会话` 大于 `0`）。用 `glasspipe tui` 打开看板，需要时先建图，再运行一次 `doctor`。`glasspipe drift` 列出和源码对不上的卡片。

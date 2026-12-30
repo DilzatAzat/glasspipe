@@ -55,11 +55,11 @@ glasspipe doctor
 glasspipe tui
 ```
 
-세 단계를 마치면 맵과 코드가 양방향으로 자동 동기화됩니다.
-- **코드가 바뀌면 → 맵이 갱신됩니다.** AI 한 턴이 끝났을 때 코드와 맞지 않는 카드가 있으면, `Stop` 훅이 같은 AI에게 `check_drift`를 실행해 해당 카드를 고친 뒤 턴을 마치게 합니다.
-- **맵에서 요청하면 → AI가 처리합니다.** 카드에 남긴 수정 요청(`REQ-01`)은 다음 메시지에 첨부되고, AI가 바로 가져가 처리합니다.
+세 단계를 마치면 맵과 코드가 양방향으로 연결됩니다(훅 지원: Codex CLI, Claude Code, Antigravity. Cursor는 MCP + Skill만).
+- **코드가 바뀌면 → 맵이 갱신됩니다.** AI 턴이 끝날 때 새로운 드리프트가 처음 발견되면, `Stop` 훅이 같은 AI에게 `check_drift`를 실행해 해당 카드를 고친 뒤 턴을 마치게 합니다. 코드 확인과 맵 갱신만 하고 애플리케이션 코드는 바꾸지 않습니다.
+- **맵에서 요청하면 → AI가 봅니다.** 카드에 남긴 수정 요청(`REQ-01`)은 참고 정보로 다음 메시지에 첨부됩니다. AI는 여전히 사용자의 말대로 움직이며, 명확히 요청할 때(예: "处理 REQ-01")만 요청을 가져갑니다.
 
-코드와 맞지 않는 카드는 모든 화면에 표시됩니다(`源码缺失` / `源码已变`). `glasspipe setup --no-hooks`는 훅을 건너뛰고, `--undo`는 setup을 되돌리며, `glasspipe drift`는 오래된 카드를 나열합니다. 자세한 내용: **[Live Sync 가이드](../guides/live-sync.md)** ([中文](../guides/zh/live-sync.md)).
+`glasspipe doctor`는 설정을 확인합니다. 동기화에는 서비스 실행, 프로젝트 맵, 클라이언트 연결도 필요하며, Codex는 처음 시작할 때 새 훅 승인을 요청합니다. 코드와 맞지 않는 카드는 모든 화면에 표시되고(`源码缺失` / `源码已变`) `glasspipe drift`로 나열됩니다. 이전 버전에서 업그레이드할 때는 먼저 `glasspipe setup --dry-run`을 실행하세요. 자세한 내용: **[Live Sync 가이드](../guides/live-sync.md)** ([中文](../guides/zh/live-sync.md)).
 
 ---
 
@@ -187,9 +187,11 @@ tmux에서 여러 CLI 에이전트를 함께 쓸 때는 4분할 구성이 편합
 
 ```bash
 glasspipe setup --dry-run                       # 파일 수정 없이 변경 계획만 확인
-glasspipe setup                                 # MCP + Skill + 동기화 훅
-glasspipe setup --no-hooks                      # MCP와 Skill만
-glasspipe setup --client codex,claude,cursor,agy
+# 둘 중 하나:
+glasspipe setup                                 #   MCP + Skill + 동기화 훅(기본)
+glasspipe setup --no-hooks                      #   MCP와 Skill만(설치된 훅은 지우지 않음)
+# 선택:
+glasspipe setup --client codex,claude,cursor,agy  # 일부 클라이언트만
 glasspipe setup --undo /path/to/receipt.json    # 수정되지 않은 항목 안전 롤백
 glasspipe doctor                                # 서비스, 각 클라이언트, 이 프로젝트의 맵 점검
 ```
@@ -316,11 +318,12 @@ npm run install:all
 ./start.sh /path/to/your/project   # 로컬 개발 모드
 npm run build:release              # server, web, cli, 단일 파일 MCP App 빌드
 npm run test:mcp-app               # MCP Apps 서버/stdio (7) + 게스트 브리지 (31)
-npm run test:tui-canvas            # 2D TUI 레이아웃·캔버스 엔진 (12)
+npm run test:tui-canvas            # 2D TUI 레이아웃·캔버스 엔진 (13)
 npm run test:tui                   # TUI, PTY, SGR 마우스, 라이브 서버 테스트 (31)
 npm run test:vscode                # VS Code / Cursor 확장 브리지 및 VSIX (83)
 npm run test:plugins               # Codex, Claude Code, Antigravity 플러그인 검증
 npm run test:v13                   # 데몬 격리, CLI, setup 전체 테스트 (284)
+npm run test:live-sync             # 동기화 훅, setup, drift, doctor 테스트 (63)
 ```
 
 ```text

@@ -55,11 +55,11 @@ glasspipe doctor
 glasspipe tui
 ```
 
-After these three steps the map stays in sync in both directions:
-- **Code changes → map updates.** When an AI turn leaves cards out of date, the `Stop` hook has the same AI run `check_drift` and fix those cards before it hands back control.
-- **Mark the map → the AI fixes it.** A change you queue on a card (`REQ-01`) is added to your next message, and the AI claims and handles it.
+After these three steps the map and the code are connected in both directions (hooks: Codex CLI, Claude Code and Antigravity; Cursor: MCP + Skill only):
+- **Code changes → map updates.** The first time a finished AI turn leaves new drift, the `Stop` hook has the same AI run `check_drift` and fix those cards before it hands back control. It only checks the code and updates the map, never application code.
+- **Mark the map → the AI sees it.** A change you queue on a card (`REQ-01`) is attached to your next message as reference. The AI still does what you ask; it claims a request only when you ask for it, e.g. *"处理 REQ-01"*.
 
-Out-of-date cards are marked on every surface (`源码缺失` / `源码已变`). `glasspipe setup --no-hooks` skips the hooks, `--undo` reverts setup, and `glasspipe drift` lists what is out of date. Full guide: **[Live Sync](docs/guides/live-sync.md)**.
+`glasspipe doctor` checks the config. Live sync also needs the service running, a map for the project and a connected client; Codex asks you to approve the new hooks on its first start. Out-of-date cards are marked on every surface (`源码缺失` / `源码已变`) and `glasspipe drift` lists them. Upgrading from an older Glasspipe: start with `glasspipe setup --dry-run`. Full guide: **[Live Sync](docs/guides/live-sync.md)**.
 
 ---
 
@@ -187,9 +187,11 @@ If you work in tmux with CLI agents, a 4-pane split works well: keep your main a
 
 ```bash
 glasspipe setup --dry-run                       # Preview changes without writing
-glasspipe setup                                 # MCP + Skill + live-sync hooks
-glasspipe setup --no-hooks                      # MCP + Skill only
-glasspipe setup --client codex,claude,cursor,agy
+# Pick one:
+glasspipe setup                                 #   MCP + Skill + live-sync hooks (default)
+glasspipe setup --no-hooks                      #   MCP + Skill only (does not remove installed hooks)
+# Optional:
+glasspipe setup --client codex,claude,cursor,agy  # limit to some clients
 glasspipe setup --undo /path/to/receipt.json    # Revert untouched entries
 glasspipe doctor                                # Check service, clients and this project's map
 ```
@@ -316,11 +318,12 @@ npm run install:all
 ./start.sh /path/to/your/project   # Local dev mode
 npm run build:release              # Build server, web, cli, and single-file MCP App viewer
 npm run test:mcp-app               # MCP Apps server/stdio (7) + guest bridge (31)
-npm run test:tui-canvas            # 2D TUI layout and canvas engine (12)
+npm run test:tui-canvas            # 2D TUI layout and canvas engine (13)
 npm run test:tui                   # TUI, PTY, SGR mouse, and live daemon tests (31)
 npm run test:vscode                # VS Code / Cursor extension bridge and VSIX (83)
 npm run test:plugins               # Codex, Claude Code, and Antigravity plugin checks
 npm run test:v13                   # Daemon isolation, CLI, and setup suite (284)
+npm run test:live-sync             # Live-sync hooks, setup, drift and doctor (63)
 ```
 
 ```text

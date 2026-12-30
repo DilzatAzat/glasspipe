@@ -55,11 +55,11 @@ glasspipe doctor
 glasspipe tui
 ```
 
-この 3 ステップで、マップとコードは双方向に自動で揃います。
-- **コードが変わる → マップが更新される。** AI の 1 ターンでカードとコードがずれた場合、`Stop` フックが同じ AI に `check_drift` を実行させ、該当カードを直してからターンを終えます。
-- **マップで依頼する → AI が対応する。** カードに登録した修正依頼（`REQ-01`）は次のメッセージに添付され、AI がそのまま引き受けます。
+この 3 ステップで、マップとコードが双方向につながります（フック対応：Codex CLI・Claude Code・Antigravity。Cursor は MCP + Skill のみ）。
+- **コードが変わる → マップが更新される。** AI のターン終了時に新しいずれが初めて見つかると、`Stop` フックが同じ AI に `check_drift` を実行させ、該当カードを直してからターンを終えます。確認するのはコードとマップの更新だけで、アプリのコードは変えません。
+- **マップで依頼する → AI に見える。** カードに登録した修正依頼（`REQ-01`）は参考として次のメッセージに添付されます。AI はあなたの指示どおりに動き、明確に頼んだとき（例：「处理 REQ-01」）だけ依頼を引き受けます。
 
-ずれたカードはすべての表示先で示されます（`源码缺失` / `源码已变`）。`glasspipe setup --no-hooks` でフックを省略、`--undo` で setup を取り消し、`glasspipe drift` で古くなったカードを一覧できます。詳細は **[Live Sync ガイド](../guides/live-sync.md)**（[中文](../guides/zh/live-sync.md)）。
+`glasspipe doctor` が確認するのは設定です。同期にはサービスの起動、プロジェクトのマップ、クライアントの接続も必要で、Codex は初回起動時に新しいフックの承認を求めます。ずれたカードはすべての表示先で示され（`源码缺失` / `源码已变`）、`glasspipe drift` で一覧できます。旧バージョンからの更新はまず `glasspipe setup --dry-run` を実行してください。詳細は **[Live Sync ガイド](../guides/live-sync.md)**（[中文](../guides/zh/live-sync.md)）。
 
 ---
 
@@ -187,9 +187,11 @@ tmux で複数の CLI エージェントを使う場合は、左上にメイン�
 
 ```bash
 glasspipe setup --dry-run                       # 変更予定を確認（書き込みなし）
-glasspipe setup                                 # MCP + Skill + 同期フック
-glasspipe setup --no-hooks                      # MCP と Skill のみ
-glasspipe setup --client codex,claude,cursor,agy
+# どちらか一方：
+glasspipe setup                                 #   MCP + Skill + 同期フック（既定）
+glasspipe setup --no-hooks                      #   MCP と Skill のみ（導入済みのフックは削除しない）
+# 任意：
+glasspipe setup --client codex,claude,cursor,agy  # 一部のクライアントだけ
 glasspipe setup --undo /path/to/receipt.json    # 未変更の項目を安全にロールバック
 glasspipe doctor                                # サービス・各クライアント・このプロジェクトのマップを確認
 ```
@@ -316,11 +318,12 @@ npm run install:all
 ./start.sh /path/to/your/project   # ローカル開発モード
 npm run build:release              # server / web / cli / 単一ファイル MCP App をビルド
 npm run test:mcp-app               # MCP Apps サーバー・stdio (7) + ゲストブリッジ (31)
-npm run test:tui-canvas            # 2D TUI レイアウト・キャンバスエンジン (12)
+npm run test:tui-canvas            # 2D TUI レイアウト・キャンバスエンジン (13)
 npm run test:tui                   # TUI・PTY・SGR マウス・ライブサーバー統合テスト (31)
 npm run test:vscode                # VS Code / Cursor 拡張ブリッジ・VSIX テスト (83)
 npm run test:plugins               # Codex / Claude Code / Antigravity プラグイン検証
 npm run test:v13                   # サーバー分離・CLI・setup テストスイート (284)
+npm run test:live-sync             # 同期フック・setup・drift・doctor テスト (63)
 ```
 
 ```text

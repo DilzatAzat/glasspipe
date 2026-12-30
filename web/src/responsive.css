@@ -269,9 +269,10 @@
   }
 }
 
-/* 310px IDE sidebar: keep the counts, shorten the action to its icon. */
+/* 310px IDE sidebar: keep the counts, shorten the action to its icon. A failure keeps its
+   label visible (the icon changes too), so the state never hides in a 1x1 clip. */
 @container (max-width:360px) {
-  .drift-bar .drift-sync span {
+  .drift-bar:not([data-sync$='-failed']) .drift-sync span {
     position: absolute;
     width: 1px;
     height: 1px;

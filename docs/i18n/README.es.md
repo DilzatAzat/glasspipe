@@ -55,11 +55,11 @@ glasspipe doctor
 glasspipe tui
 ```
 
-Tras estos tres pasos, el mapa y el código se mantienen sincronizados en ambos sentidos:
-- **Cambia el código → se actualiza el mapa.** Si un turno de la IA deja tarjetas desfasadas, el hook `Stop` hace que la misma IA ejecute `check_drift` y corrija esas tarjetas antes de devolverte el control.
-- **Marcas el mapa → la IA lo resuelve.** Un cambio que dejas en una tarjeta (`REQ-01`) se añade a tu siguiente mensaje y la IA lo reclama y lo atiende.
+Tras estos tres pasos, el mapa y el código quedan conectados en ambos sentidos (hooks: Codex CLI, Claude Code y Antigravity; Cursor: solo MCP + Skill):
+- **Cambia el código → se actualiza el mapa.** La primera vez que un turno de la IA deja una desviación nueva, el hook `Stop` hace que la misma IA ejecute `check_drift` y corrija esas tarjetas antes de devolverte el control. Solo revisa el código y actualiza el mapa; nunca cambia el código de la aplicación.
+- **Marcas el mapa → la IA lo ve.** Un cambio que dejas en una tarjeta (`REQ-01`) se adjunta a tu siguiente mensaje como referencia. La IA sigue haciendo lo que pides y solo reclama una solicitud cuando se lo pides, p. ej. *"处理 REQ-01"*.
 
-Las tarjetas desfasadas se señalan en todas las superficies (`源码缺失` / `源码已变`). `glasspipe setup --no-hooks` omite los hooks, `--undo` revierte el setup y `glasspipe drift` lista lo que está desfasado. Guía completa: **[Live Sync](../guides/live-sync.md)** ([中文](../guides/zh/live-sync.md)).
+`glasspipe doctor` comprueba la configuración. La sincronización también necesita el servicio en marcha, un mapa del proyecto y un cliente conectado; Codex pide aprobar los hooks nuevos al iniciarse por primera vez. Las tarjetas desfasadas se señalan en todas las superficies (`源码缺失` / `源码已变`) y `glasspipe drift` las lista. Si actualizas desde una versión anterior, empieza con `glasspipe setup --dry-run`. Guía completa: **[Live Sync](../guides/live-sync.md)** ([中文](../guides/zh/live-sync.md)).
 
 ---
 
@@ -187,9 +187,11 @@ Si trabajas en tmux con agentes CLI, un diseño de 4 paneles funciona muy bien: 
 
 ```bash
 glasspipe setup --dry-run                       # Previsualizar cambios sin escribir
-glasspipe setup                                 # MCP + Skill + hooks de sincronización
-glasspipe setup --no-hooks                      # Solo MCP y Skill
-glasspipe setup --client codex,claude,cursor,agy
+# Elige una:
+glasspipe setup                                 #   MCP + Skill + hooks de sincronización (por defecto)
+glasspipe setup --no-hooks                      #   Solo MCP y Skill (no elimina hooks ya instalados)
+# Opcional:
+glasspipe setup --client codex,claude,cursor,agy  # solo algunos clientes
 glasspipe setup --undo /path/to/receipt.json    # Revertir entradas no modificadas
 glasspipe doctor                                # Comprobar servicio, clientes y el mapa de este proyecto
 ```
@@ -316,11 +318,12 @@ npm run install:all
 ./start.sh /path/to/your/project   # Modo desarrollo local
 npm run build:release              # Compilar server, web, cli y visor MCP App único
 npm run test:mcp-app               # MCP Apps servidor/stdio (7) + cliente (31)
-npm run test:tui-canvas            # Motor de lienzo y diseño 2D TUI (12)
+npm run test:tui-canvas            # Motor de lienzo y diseño 2D TUI (13)
 npm run test:tui                   # Pruebas de TUI, PTY, ratón SGR y servidor en vivo (31)
 npm run test:vscode                # Puente de extensión VS Code / Cursor y VSIX (83)
 npm run test:plugins               # Validación de plugins de Codex, Claude Code y Antigravity
 npm run test:v13                   # Aislamiento del demonio, CLI y setup (284)
+npm run test:live-sync             # Hooks de sincronización, setup, drift y doctor (63)
 ```
 
 ```text

@@ -672,7 +672,9 @@ async function driftViews(snapshot, api) {
   const strip = (w) => stripAnsi(render(s, w, 20)[1]);
   assert.match(strip(140), /⚠ 1 源码缺失 · 2 源码已变/, strip(140));
   assert.match(strip(56), /⚠ 1 源码缺失 · 2 源码已变/, strip(56));
-  assert.match(strip(40), /⚠ 缺1 变2/, strip(40));
+  // The summary outranks the descriptive text: at 40 the full form still fits, at 30 the compact one.
+  assert.match(strip(40), /⚠ 1 源码缺失 · 2 源码已变/, strip(40));
+  assert.match(strip(30), /⚠ 缺1 变2/, strip(30));
   for (const w of [140, 56, 48, 40]) assert.match(strip(w), / ⚠/, `summary keeps a space before it at ${w}`);
   for (const w of [140, 100, 80, 56, 48, 30]) bounds(render(s, w, 20, true), w, 20);
   // The summary is red while anything is missing.
@@ -697,6 +699,31 @@ async function driftViews(snapshot, api) {
   await press(s, 'esc');
   // Footer summary names the drift of the selected card too.
   assert.match(stripAnsi(render(s, 140, 20).at(-1)), /源码已变/);
+  // All four views carry the summary, longest form that fits, compact before it disappears.
+  // The descriptive text is cut first; displayWidth stays within cols at every width.
+  for (const v of ['work', 'journey', 'arch', 'git']) {
+    const vs = new State(structuredClone(data), api, v);
+    vs.connected = true;
+    const line = (w) => stripAnsi(render(vs, w, 20)[1]);
+    assert.match(line(140), /⚠ 1 源码缺失 · 2 源码已变/, `${v} @140: ${line(140)}`);
+    if (v !== 'git') {
+      for (const w of [56, 40, 30, 28, 26, 24, 20, 16, 12, 10])
+        assert.match(line(w), /⚠( 1 源码缺失 · 2 源码已变| 缺1 变2|3)/, `${v} @${w}: ${JSON.stringify(line(w))}`);
+      assert.match(line(28), /⚠ 缺1 变2/, `${v} @28 keeps the compact counts: ${line(28)}`);
+    } else {
+      // Git keeps its sub-tabs ([变更] [分支] [日志], 20 cells); the summary follows them.
+      for (const w of [80, 56, 40, 30, 26, 24, 16, 10]) assert.match(line(w), /⚠( 1 源码缺失 · 2 源码已变| 缺1 变2|3)/, `git @${w}: ${JSON.stringify(line(w))}`);
+      assert.match(line(56), /^\[变更\] \[分支\] \[日志\].*⚠ 1 源码缺失 · 2 源码已变$/, `git @56: ${line(56)}`);
+      assert.match(line(30), /^\[变更\] \[分支\] \[日志\].*⚠ 缺1 变2$/, `git @30: ${line(30)}`);
+      assert.match(line(24), /^\[变更\] \[分支\] \[日志\].*⚠3$/, `git @24 falls back to the total: ${line(24)}`);
+    }
+    for (let w = 1; w <= 160; w++) {
+      for (const color of [false, true]) {
+        const out = render(vs, w, 20, color);
+        for (const row of out) assert(displayWidth(stripAnsi(row)) <= w, `${v} @${w} color=${color}: ${JSON.stringify(stripAnsi(row))}`);
+      }
+    }
+  }
   // Clean projects and the demo show nothing.
   const clean = new State({ ...structuredClone(snapshot), node_freshness: {} }, api, 'arch');
   assert.doesNotMatch(stripAnsi(render(clean, 140, 20)[1]), /⚠/);

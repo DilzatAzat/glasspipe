@@ -12,10 +12,16 @@ Quit the target AI clients before editing their config files, then preview the p
 
 ```bash
 glasspipe setup --dry-run                       # Inspect detected clients & planned edits
-glasspipe setup                                 # MCP + Skill + live-sync hooks
-glasspipe setup --no-hooks                      # MCP + Skill only
-glasspipe setup --client codex,claude,cursor,agy
 ```
+
+Then run **one** of these:
+
+```bash
+glasspipe setup                                 # MCP + Skill + live-sync hooks (default)
+glasspipe setup --no-hooks                      # or: MCP + Skill only
+```
+
+Add `--client codex,claude,cursor,agy` to either command to pick clients. `--no-hooks` does not remove hooks that an earlier setup installed; undo that setup's receipt instead. Without a terminal, setup only previews; add `--yes` to apply.
 
 Safety guarantees:
 - Writes **user-level** config only—never touches your repositories.
@@ -27,7 +33,7 @@ Safety guarantees:
   glasspipe setup --undo /absolute/path/to/receipt.json
   ```
 
-By default setup also installs the live-sync hooks, so the map and the code stay in step without extra commands: the `Stop` hook has the AI update drifted cards before a turn ends, and the prompt hook adds open map requests (`REQ-xx`) to your next message. Full guide: **[Live Sync](live-sync.md)**. `--undo` removes Glasspipe's hook entries too, and leaves every other hook in the file unchanged.
+By default setup also installs the live-sync hooks for Codex CLI, Claude Code and Antigravity (Cursor: MCP + Skill only, `Hooks n/a`). The `Stop` hook has the AI check the code and update drifted cards before a turn ends, the first time it sees new drift. The prompt hook attaches the first five open map requests (`REQ-xx`) to your next message as reference; the AI claims one only when you ask for it. Codex asks you to review new hooks on its first start: approve the glasspipe hooks, or they do not run. Upgrading from an older Glasspipe with a different Skill reports `conflict` and writes nothing; see [Upgrading](live-sync.md#upgrading-from-an-older-glasspipe). Full guide: **[Live Sync](live-sync.md)**. `--undo` removes Glasspipe's hook entries too, and leaves every other hook in the file unchanged.
 
 ### User-Level Files Managed by `glasspipe setup`
 
@@ -91,4 +97,4 @@ For **Claude Desktop** or any client that takes a JSON MCP config:
 1. Restart your AI client.
 2. Check that `resolve_project`, `get_cold_start_context`, and `show_glasspipe` appear in the client's MCP tool list.
 3. Ask the AI: *"Use Glasspipe to resolve this workspace directory."* It should return your `project_id` and project URL.
-4. Run `glasspipe doctor` in the project. Each client should read `mcp ok · skill ok · hooks ok` (Cursor has no hooks, so `hooks n/a`). `glasspipe drift` lists cards that no longer match the code.
+4. Run `glasspipe doctor` in the project. Each client should read `MCP ok · Skill ok · Hooks ok` (Cursor has no hooks, so `Hooks n/a`). That only proves the config is in place: live sync also needs the service running (first line `running`), a map for this project (at least one board) and a connected client (`MCP 会话` above `0`). Open the map with `glasspipe tui`, draw it if needed, then run `doctor` again. `glasspipe drift` lists cards that no longer match the code.

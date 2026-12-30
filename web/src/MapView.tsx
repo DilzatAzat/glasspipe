@@ -209,14 +209,15 @@ export function MapView({
           <span className="card-text">
             <span className="card-heading">
               <strong>{text}</strong>
-              {effect && !text.includes(effect) && <Badge>{effect}</Badge>}
-              {codeBadge}
-              {plan && <Badge>规划中</Badge>}
+              {/* Drift comes right after the title and never shrinks; the other badges truncate. */}
               {stale && (
-                <Badge tone={stale.state === 'missing' ? 'error' : 'stale'} title={driftTitle}>
+                <Badge tone={stale.state === 'missing' ? 'error' : 'stale'} title={stale.reason} drift>
                   {driftText}
                 </Badge>
               )}
+              {effect && !text.includes(effect) && <Badge title={effect}>{effect}</Badge>}
+              {codeBadge}
+              {plan && <Badge>规划中</Badge>}
             </span>
             {runState || status ? (
               <span className="marks">

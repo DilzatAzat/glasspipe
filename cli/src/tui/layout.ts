@@ -23,7 +23,10 @@ import type { ChangeCounts } from './git.js';
  */
 
 type Point = [number, number];
-type Badge = { text: string; tone: Tone };
+/** `keep`: never dropped for room (drift); the title and other badges shrink first. */
+type Badge = { text: string; tone: Tone; keep?: boolean };
+/** Narrowest card that still fits a drift badge next to a few title cells. */
+const DRIFT_MIN_W = 14;
 type WorldHit = { x: number; y: number; width: number; height: number; target: HitTarget };
 
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
@@ -96,8 +99,8 @@ function nodeBadges(s: Snapshot, board: Board, n: Step, changes?: ChangeCounts):
   const out: Badge[] = [];
   // Drift comes first: it is the one badge that says this card no longer matches the code.
   const d = drift(s, board, n);
-  if (d === 'missing') out.push({ text: '!缺失', tone: 'error' });
-  else if (d === 'stale') out.push({ text: '△变动', tone: 'branch' });
+  if (d === 'missing') out.push({ text: '!缺失', tone: 'error', keep: true });
+  else if (d === 'stale') out.push({ text: '△变动', tone: 'branch', keep: true });
   // Uncommitted files of this module: ✎ in the working tree, ● staged for the next commit.
   const git = changes?.get(key);
   if (git?.unstaged) out.push({ text: `✎${git.unstaged}`, tone: 'branch' });
@@ -148,7 +151,14 @@ function paintCard(buf: CellBuffer, c: CardPaint) {
   const remaining = () => room - badgesWidth(badges) - 1;
   // Prefer a slightly shorter title over losing the entire subtitle to a compact badge.
   const below = c.h >= 4 && badges.length > 0 && remaining() < titleW && (!c.sub || remaining() < 8);
-  while (badges.length && (below ? badgesWidth(badges) > inner : remaining() < Math.min(4, titleW))) badges.pop();
+  // Drop the last badge that may go; drift badges stay and the title gives way instead.
+  const drop = () => {
+    for (let i = badges.length - 1; i >= 0; i--) if (!badges[i].keep) return !!badges.splice(i, 1);
+    return false;
+  };
+  while (badges.length && (below ? badgesWidth(badges) > inner : remaining() < Math.min(4, titleW)) && drop());
+  // Only a card too narrow for the drift badge itself loses it (never happens at DRIFT_MIN_W).
+  while (badges.length && badgesWidth(badges) > (below ? inner : room)) badges.pop();
   const bw = badgesWidth(badges);
   const titleRoom = below || !badges.length ? room : room - bw - 1;
   if (titleRoom > 0) buf.text(x, c.y + 1, fitText(c.text, titleRoom), c.textTone, titleRoom);
@@ -541,8 +551,9 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
     const b = nodeBadges(s, board, n, input.changes);
     return textWidth(label(n)) + (b.length ? 1 + badgesWidth(b) : 0);
   };
-  const widths = columns.map((c) =>
-    clamp(Math.max(...c.nodes.map(content), textWidth(c.title ?? '')) + 4, 12, 26),
+  const minW = columns.map((c) => (c.nodes.some((n) => drift(s, board, n)) ? DRIFT_MIN_W : 12));
+  const widths = columns.map((c, ci) =>
+    clamp(Math.max(...c.nodes.map(content), textWidth(c.title ?? '')) + 4, minW[ci], 26),
   );
   let gap = 14;
   // [source end + 2, target x - 4] has gap - 5 slots. Only widen the affected
@@ -550,7 +561,14 @@ export function buildArchScene(input: ArchSceneInput): CanvasScene {
   const gapAt = (ci: number) => Math.max(gap, lanes[ci].sources.length + 5);
   const total = () => widths.reduce((a, b) => a + b, 0) + lanes.reduce((sum, _, ci) => sum + gapAt(ci), 0);
   for (const g of [12, 10, 8, 7]) if (total() > VW) gap = g;
-  while (total() > VW && widths.some((w) => w > 12)) widths[widths.indexOf(Math.max(...widths))]--;
+  // Shrink the widest column first, never a drifted column below DRIFT_MIN_W: scroll instead.
+  for (;;) {
+    if (total() <= VW) break;
+    const free = widths.map((w, ci) => (w > minW[ci] ? w : -1));
+    const widest = Math.max(...free);
+    if (widest < 0) break;
+    widths[free.indexOf(widest)]--;
+  }
   if (columns.length > 1 && total() < VW) {
     // Leave room for rightmost bypass/return channels (sideX plus an optional loop offset).
     const exits = edges.filter((e) => colOf.get(e.source) === columns.length - 1).length;
@@ -988,7 +1006,7 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
         });
         y += 1;
       } else if (i) y += 1;
-      const w = Math.max(12, Math.min(VW - indent, contentOf(t) + 4));
+      const w = Math.max(drift(s, board, t.node) ? DRIFT_MIN_W : 12, Math.min(VW - indent, contentOf(t) + 4));
       const card: CanvasCard = { id: t.node.id, x: indent, y, width: w, height: 3, col: t.depth, row: i, neighbors: {} };
       t.card = card;
       cards.push(card);
@@ -1037,7 +1055,11 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
   roots.forEach(assign);
   const depths = Math.max(...all.map((t) => t.depth)) + 1;
   const colW = Array.from({ length: depths }, (_, d) =>
-    clamp(Math.max(...all.filter((t) => t.depth === d).map(contentOf)) + 4, 12, 32),
+    clamp(
+      Math.max(...all.filter((t) => t.depth === d).map(contentOf)) + 4,
+      all.some((t) => t.depth === d && drift(s, board, t.node)) ? DRIFT_MIN_W : 12,
+      32,
+    ),
   );
   const labelW = Array.from({ length: depths }, (_, d) =>
     Math.min(24, Math.max(0, ...all.filter((t) => t.depth === d + 1 && t.parent).map((t) => {
@@ -1050,7 +1072,14 @@ export function buildJourneyScene(input: JourneySceneInput): CanvasScene {
   const total = () => colW.reduce((a, b) => a + b, 0) + gaps.slice(0, depths - 1).reduce((a, b) => a + b, 0);
   for (const cap of [14, 8, 4, 0])
     for (let d = 0; d < depths - 1 && total() > VW; d++) gaps[d] = Math.min(gaps[d], cap ? 7 + cap : 5);
-  while (total() > VW && colW.some((w) => w > 12)) colW[colW.indexOf(Math.max(...colW))]--;
+  const colMin = colW.map((_, d) => (all.some((t) => t.depth === d && drift(s, board, t.node)) ? DRIFT_MIN_W : 12));
+  for (;;) {
+    if (total() <= VW) break;
+    const free = colW.map((w, d) => (w > colMin[d] ? w : -1));
+    const widest = Math.max(...free);
+    if (widest < 0) break;
+    colW[free.indexOf(widest)]--;
+  }
   const vgap = slot * 4 - 1 <= VH ? 1 : 0;
   const slotH = 3 + vgap;
   const colX: number[] = [];

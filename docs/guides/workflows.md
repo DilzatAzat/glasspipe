@@ -4,7 +4,7 @@
 
 Every Glasspipe surface—Terminal 2D TUI, VS Code / Cursor sidebar, MCP Apps chat, and browser—shares the same live state. Here are the four workflows teams use day to day.
 
-With the live-sync hooks installed by `glasspipe setup`, two of these workflows run by themselves: code changes trigger a map update before the AI's turn ends, and a request you queue on a card arrives in the AI's next prompt. See **[Live Sync](live-sync.md)**.
+With the live-sync hooks installed by `glasspipe setup` (Codex CLI, Claude Code and Antigravity), two of these workflows need less from you: new drift has the AI check the code and update the map before its turn ends, and a request you queue on a card is attached to the AI's next prompt as reference. The AI still follows what you ask in that prompt. See **[Live Sync](live-sync.md)**.
 
 ---
 
@@ -69,7 +69,7 @@ In Claude Code, Codex, Cursor, or Antigravity, say:
 
 The agent calls `claim_request` atomically (so two agents never grab the same item), edits only the targeted scope, syncs affected map cards, and calls `complete_request`.
 
-With the live-sync hooks, you can skip that message: the prompt hook adds up to five open requests (`REQ-01 · 模块「…」：…`) to your next prompt and the agent claims them. Mention `REQ-01` to add them again in the same session.
+With the live-sync hooks, the prompt hook attaches the first five open requests (`REQ-01 · 模块「…」：…`) to your next prompt as reference, so you can just say *"处理 REQ-01"*. The agent claims a request only when you ask for it; a question about the map is answered without claiming anything or changing code. Mentioning Glasspipe, the map or `REQ-xx` attaches the same five again in the session; it does not add a request outside them. With more than five open, the agent finds the one you mean with `list_requests`.
 
 ### Step 3 — Inspect `git diff` and approve or reopen
 The card lights up as waiting for review. Open its unified `git diff` (`g` in TUI, or click diff in IDE/MCP App/Web):

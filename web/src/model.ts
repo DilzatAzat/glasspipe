@@ -46,6 +46,16 @@ export function planned(s: SnapshotPayload, b: Board, n: Step) {
 export type Drift = 'missing' | 'stale'
 export const DRIFT_LABELS: Record<Drift, string> = { missing: '源码缺失', stale: '源码已变' }
 export const SYNC_PROMPT = '用 Glasspipe check_drift 并把看板同步到最新源码'
+/**
+ * The sync prompt plus the project it is about. `ui/message` and the clipboard carry plain text,
+ * not a project-bound tool call: name the project so a chat in another workspace stops first.
+ */
+export function syncMessage(s: SnapshotPayload) {
+  return [
+    SYNC_PROMPT,
+    `项目：「${s.project_name}」（project_id: ${JSON.stringify(s.project_id)}）。调用 check_drift / upsert_nodes 时都传这个 project_id；若当前工作区不是这个项目，先确认再改，不要写到其他项目的看板。`,
+  ].join('\n')
+}
 export function drift(s: SnapshotPayload, b: Board, n: Step): { state: Drift; reason?: string } | undefined {
   if (s.is_demo || n.planned) return undefined
   const fresh = s.node_freshness[`${b.board_id}:${n.id}`]

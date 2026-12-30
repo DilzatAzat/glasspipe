@@ -97,9 +97,25 @@
   max-height: 100%;
   overflow: hidden;
 }
+/* The title keeps a readable minimum; badges that do not fit beside it wrap to the next line.
+   The drift badge never shrinks, other badges (state effect, error code) truncate instead. */
 .card-heading {
-  gap: 7px;
+  gap: 2px 7px;
   min-width: 0;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.card-heading strong {
+  flex: 1 1 auto;
+  min-width: min(100%, 6em);
+}
+.card-heading .badge:not([data-drift-badge]) {
+  display: inline-block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .card-heading strong {
   font-size: 16px;
@@ -111,9 +127,12 @@
   overflow: hidden;
   overflow-wrap: anywhere;
 }
+/* With a wrapped badge row the description gives way first, never the title or the badges. */
 .card-text small {
   display: block;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  min-height: 0;
+  overflow: hidden;
 }
 .marks {
   gap: 4px;
