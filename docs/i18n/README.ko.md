@@ -323,7 +323,7 @@ npm run test:tui                   # TUI, PTY, SGR 마우스, 라이브 서버 �
 npm run test:vscode                # VS Code / Cursor 확장 브리지 및 VSIX (83)
 npm run test:plugins               # Codex, Claude Code, Antigravity 플러그인 검증
 npm run test:v13                   # 데몬 격리, CLI, setup 전체 테스트 (284)
-npm run test:live-sync             # 동기화 훅, setup, drift, doctor 테스트 (63)
+npm run test:live-sync             # 동기화 훅, setup, drift, doctor 테스트 (80)
 ```
 
 ```text

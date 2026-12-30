@@ -323,7 +323,7 @@ npm run test:tui                   # Pruebas de TUI, PTY, ratón SGR y servidor 
 npm run test:vscode                # Puente de extensión VS Code / Cursor y VSIX (83)
 npm run test:plugins               # Validación de plugins de Codex, Claude Code y Antigravity
 npm run test:v13                   # Aislamiento del demonio, CLI y setup (284)
-npm run test:live-sync             # Hooks de sincronización, setup, drift y doctor (63)
+npm run test:live-sync             # Hooks de sincronización, setup, drift y doctor (80)
 ```
 
 ```text

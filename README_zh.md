@@ -323,7 +323,7 @@ npm run test:tui                   # 终端 TUI、PTY、SGR 鼠标与实时服�
 npm run test:vscode                # VS Code / Cursor 扩展桥接与 VSIX 测试 (83)
 npm run test:plugins               # Codex、Claude Code、Antigravity 插件校验
 npm run test:v13                   # 后台服务隔离、CLI 与 setup 全套测试 (284)
-npm run test:live-sync             # 实时同步钩子、setup、drift 与 doctor 测试 (63)
+npm run test:live-sync             # 实时同步钩子、setup、drift 与 doctor 测试 (80)
 ```
 
 ```text

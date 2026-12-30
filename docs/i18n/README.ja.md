@@ -323,7 +323,7 @@ npm run test:tui                   # TUI・PTY・SGR マウス・ライブサー
 npm run test:vscode                # VS Code / Cursor 拡張ブリッジ・VSIX テスト (83)
 npm run test:plugins               # Codex / Claude Code / Antigravity プラグイン検証
 npm run test:v13                   # サーバー分離・CLI・setup テストスイート (284)
-npm run test:live-sync             # 同期フック・setup・drift・doctor テスト (63)
+npm run test:live-sync             # 同期フック・setup・drift・doctor テスト (80)
 ```
 
 ```text

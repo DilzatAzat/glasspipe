@@ -793,7 +793,7 @@ Command: `glasspipe hook <claude|codex|agy> <stop|prompt>`
     - `agy`: if `payload.continuationActive === true` OR (`payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL'`) → `{}`.
   - Fetches `GET /api/boards?project_id=<id>&refresh=1` from the running daemon (1.8s timeout). If unreachable → `{}`.
   - Collects `missing` and `stale` nodes from `snapshot.node_freshness` (excluding `planned` and `unverified`). If `0` drifted nodes → records clean state in `<stateRoot>/hook-state/<id>.json` (`0600`) and outputs `{}`.
-  - Computes deterministic `driftSig = sha256(head_commit + '|' + sortedDirtyFiles + '|' + sortedMissingKeys + '|' + sortedStaleKeys)`.
+  - Computes deterministic `driftSig = sha256(JSON.stringify([head_commit, sortedDirtyFiles, sortedMissingKeys, sortedStaleKeys]))`.
   - If `<stateRoot>/hook-state/<id>.json` already recorded `last_drift_sig === driftSig` → outputs `{}` (prevents nagging on repeated pure-Q&A turns when code did not change).
   - Otherwise persists `last_drift_sig` atomically (`0600`) and emits:
     - `claude` / `codex`: `{ "decision": "block", "reason": "<Chinese sync prompt naming project_id, missing/stale counts, top 5 drifted nodes & reasons, directing check_drift -> upsert_nodes / remove_node_ids / delete_board>" }`

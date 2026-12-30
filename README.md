@@ -323,7 +323,7 @@ npm run test:tui                   # TUI, PTY, SGR mouse, and live daemon tests 
 npm run test:vscode                # VS Code / Cursor extension bridge and VSIX (83)
 npm run test:plugins               # Codex, Claude Code, and Antigravity plugin checks
 npm run test:v13                   # Daemon isolation, CLI, and setup suite (284)
-npm run test:live-sync             # Live-sync hooks, setup, drift and doctor (63)
+npm run test:live-sync             # Live-sync hooks, setup, drift and doctor (80)
 ```
 
 ```text
