@@ -95,13 +95,14 @@ const help = [
   'n 切换待确认项    a 确认通过    x 还要再改',
   '/ 全局搜索    Enter 查找或跳转    退格编辑',
   'f 文件树：Tab 按模块 / 按目录    / 过滤    m 跳到模块',
-  '4 Git：左侧 文件 · 分支 · 提交 同屏，Tab 循环，b 分支，l 日志',
-  '单击任一面板或其中一行即聚焦并选中；j / k 选行',
+  '4 Git：左侧 文件 · 变更 / [b] 本地分支 / [l] 提交历史 同屏',
+  'Git 里 Tab 只在这三个列表间循环；1–4 仍切换顶栏视图',
+  '单击列表、标题或行即聚焦并选中；j / k 选行；状态和右侧预览只读',
   's / 空格 暂存或取消（分组头 = 整个模块）    S 全部',
   'c 提交    u 丢弃改动    P 推送（都会先确认）',
   'Enter 跳到模块或切换分支    t 切换已暂存 / 未暂存差异',
   'J / K、PgUp / PgDn 滚动右侧差异    底栏提示可点击',
-  '滚轮：左侧面板滚动该面板，右侧滚动差异',
+  '滚轮：列表上滚动该列表，右侧滚动差异；状态框不响应',
   'R 重新扫描    ? 帮助    q / Ctrl-C 退出',
 ];
 function modalLines(s: State, width: number, height: number) {
@@ -226,9 +227,14 @@ function header(s: State, width: number, color: boolean) {
   const tabViews = [...views, 'git' as const];
   const tabsWidth = displayWidth(tabs.join(''));
   const space = Math.max(0, width - tabsWidth);
-  const brand = brandFor(space);
-  const room = space - displayWidth(brand + statusText) - 1;
-  const prefix = pad(brand + (room > 0 ? fit(s.data.project_name, room) + ' ' : '') + statusText, space);
+  // The connection state is reserved first and never cut; brand and project share what is left.
+  const status = displayWidth(statusText) < space ? statusText : '';
+  // Room left of the status, keeping one space before it.
+  const left = space - (status ? displayWidth(status) + 1 : 0);
+  // The brand needs its own width plus a few cells for the project name.
+  const brand = brandFor(left);
+  const room = left - displayWidth(brand);
+  const prefix = pad(brand + (room > 1 ? fit(s.data.project_name, room - 1) + ' ' : '') + status, space);
   let text = paint(prefix, cyan, color);
   s.tabs = [];
   let x = space;

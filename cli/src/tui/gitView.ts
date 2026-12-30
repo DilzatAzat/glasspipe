@@ -13,6 +13,7 @@ import {
   gitTabs,
   hasWorkingChange,
   lineStats,
+  fileKey,
   moduleTitle,
   treeMark,
   type GitTab,
@@ -67,6 +68,8 @@ const focusBorder = '1;32',
   magenta = '35';
 
 // ---- rich diff ----
+/** Lines longer than this skip grapheme-level work: sliced linearly, tinted as a whole. */
+export const LONG_LINE = 4000;
 /** Common prefix and suffix of a removed and an added line, in whole graphemes. */
 function changedSpan(a: string, b: string) {
   const x = clusters(a),
@@ -91,41 +94,84 @@ function wordLine(sign: string, parts: string[], base: string, word: string): Ri
 }
 
 /**
- * A unified diff as tinted rows: file headers gold with a rule, `@@` cyan, removed lines on
- * dark red and added lines on dark green. A run of removed lines directly followed by the
- * same number of added lines is a modification: the changed words are highlighted.
+ * The path a `diff --git a/X b/Y` header names. Paths may themselves contain ` b/`, so the
+ * header is matched against known paths (`files_changed`, the previewed file) first; a
+ * header with equal halves is split in the middle; anything else is shown as Git wrote it.
  */
-export function richDiff(text: string): Rich[] {
-  const lines = clean(text || '').length ? text.split('\n').map(clean) : [];
+export function headerPath(header: string, known: string[] = []) {
+  const rest = header.slice('diff --git '.length);
+  for (const p of known) if (rest === `a/${p} b/${p}` || rest.endsWith(` b/${p}`)) return p;
+  // `a/P b/P` with the same P on both sides (no rename): "a/" + P + " b/" + P, so the
+  // length fixes P and the halves must match exactly. Anything else stays as Git wrote it.
+  if (rest.startsWith('a/') && (rest.length - 5) % 2 === 0) {
+    const n = (rest.length - 5) / 2;
+    const left = rest.slice(2, 2 + n);
+    if (n > 0 && rest.slice(2 + n) === ` b/${left}`) return left;
+  }
+  return rest;
+}
+
+/**
+ * A unified diff as tinted rows. A small state machine walks it: outside a hunk only file
+ * headers and Git bookkeeping lines are recognised; inside an `@@` hunk every line is body
+ * text decided by its first character, so `---`, `+++` or `-- comment` are never mistaken for
+ * headers or dropped. Each iteration consumes at least one line.
+ *
+ * File headers are gold with a rule, `@@` cyan, removed lines on dark red, added lines on dark
+ * green. A run of removed lines directly followed by the same number of added lines is a
+ * modification: the changed part of each pair is highlighted.
+ */
+export function richDiff(text: string, known: string[] = []): Rich[] {
+  const lines = (text || '').split('\n').map(clean);
+  if (lines.length && lines.at(-1) === '') lines.pop();
   if (!lines.length) return [rich('没有差异', dim)];
   const out: Rich[] = [];
-  for (let i = 0; i < lines.length; i++) {
+  let inHunk = false;
+  // Lines left in the current hunk per side; a hunk header without counts falls back to
+  // "until the next header", which is also what a truncated diff needs.
+  let oldLeft = Infinity,
+    newLeft = Infinity;
+  const body = (t: string) => t === '' || ' -+\\'.includes(t[0]);
+  let i = 0;
+  while (i < lines.length) {
     const t = lines[i];
-    if (t.startsWith('diff --git ')) {
-      // `path ─────`: the rule is drawn to the pane width when the row is painted.
-      const path = t.replace(/^diff --git a\/(.*?) b\/.*$/, '$1');
-      if (out.length) out.push(rich(''));
-      out.push({ segs: [seg(path, fileHead), seg(' ')], rule: gold });
+    if (!inHunk || oldLeft <= 0 && newLeft <= 0 || !body(t)) {
+      inHunk = false;
+      if (t.startsWith('diff --git ')) {
+        if (out.length) out.push(rich(''));
+        out.push({ segs: [seg(headerPath(t, known), fileHead), seg(' ')], rule: gold });
+      } else if (t.startsWith('@@')) {
+        const m = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(t);
+        oldLeft = m ? Number(m[1] ?? 1) : Infinity;
+        newLeft = m ? Number(m[2] ?? 1) : Infinity;
+        inHunk = true;
+        out.push(rich(t, hunk));
+      } else if (/^(index |--- |\+\+\+ )/.test(t)) {
+        // Git's own bookkeeping outside a hunk: the header above already names the file.
+      } else {
+        // Mode, rename and binary notes, or text past the end of a hunk: shown dimmed, never dropped.
+        out.push(rich(t, dim));
+      }
+      i++;
       continue;
     }
-    // Git's own bookkeeping lines: the header above already names the file.
-    if (/^(index |--- |\+\+\+ )/.test(t)) continue;
-    if (/^(new file mode|deleted file mode|similarity |rename |old mode|new mode|Binary files)/.test(t)) {
-      out.push(rich(t, dim));
-      continue;
-    }
-    if (t.startsWith('@@')) {
-      out.push(rich(t, hunk));
-      continue;
-    }
-    if (t.startsWith('-')) {
+    // Inside a hunk: decide by the first character only.
+    const sign = t[0];
+    if (sign === '-') {
       let j = i;
-      while (j < lines.length && lines[j].startsWith('-') && !lines[j].startsWith('---')) j++;
+      while (j < lines.length && lines[j][0] === '-' && oldLeft > 0) {
+        j++;
+        oldLeft--;
+      }
       let k = j;
-      while (k < lines.length && lines[k].startsWith('+') && !lines[k].startsWith('+++')) k++;
+      while (k < lines.length && lines[k][0] === '+' && newLeft > 0) {
+        k++;
+        newLeft--;
+      }
       const removed = lines.slice(i, j),
         added = lines.slice(j, k);
-      if (removed.length && removed.length === added.length) {
+      const short = [...removed, ...added].every((l) => l.length <= LONG_LINE);
+      if (removed.length && removed.length === added.length && short) {
         const pairs = removed.map((r, n) => changedSpan(r.slice(1), added[n].slice(1)));
         for (const p of pairs) out.push(wordLine('-', p.a, delLine, delWord));
         for (const p of pairs) out.push(wordLine('+', p.b, addLine, addWord));
@@ -133,22 +179,54 @@ export function richDiff(text: string): Rich[] {
         for (const r of removed) out.push(rich(r, delLine, delLine));
         for (const a of added) out.push(rich(a, addLine, addLine));
       }
-      i = k - 1;
+      i = Math.max(k, i + 1);
       continue;
     }
-    if (t.startsWith('+')) out.push(rich(t, addLine, addLine));
-    else out.push(rich(t));
+    if (sign === '+') {
+      out.push(rich(t, addLine, addLine));
+      newLeft--;
+    } else if (sign === '\\') out.push(rich(t, dim));
+    else {
+      out.push(rich(t));
+      oldLeft--;
+      newLeft--;
+    }
+    i++;
   }
   return out;
+}
+/** Wraps one long single-tone segment linearly: ASCII is sliced, other text by graphemes. */
+function wrapLong(text: string, tone: string | undefined, width: number): Seg[][] {
+  const rows: Seg[][] = [];
+  if (/^[ -~]*$/.test(text)) {
+    for (let i = 0; i < text.length; i += width) rows.push([{ text: text.slice(i, i + width), tone }]);
+    return rows.length ? rows : [[]];
+  }
+  return wrapSegs([{ text, tone }], width);
 }
 /** Rich rows wrapped to `width`; a tinted line keeps its tint on every wrapped row. */
 function wrapRich(rows: Rich[], width: number): Rich[] {
   return rows.flatMap((r) => {
-    if (!r.rule) return wrapSegs(r.segs, width).map((segs) => ({ segs, fill: r.fill }));
-    // A file header: the path, then a rule to the edge.
-    const segs = fitSegs(r.segs, width);
-    return [{ segs: [...segs, seg('─'.repeat(Math.max(0, width - segsWidth(segs))), r.rule)] }];
+    if (r.rule) {
+      // A file header: the path, then a rule to the edge.
+      const segs = fitSegs(r.segs, width);
+      return [{ segs: [...segs, seg('─'.repeat(Math.max(0, width - segsWidth(segs))), r.rule)] }];
+    }
+    if (r.segs.length === 1 && r.segs[0].text.length > LONG_LINE)
+      return wrapLong(r.segs[0].text, r.segs[0].tone, width).map((segs) => ({ segs, fill: r.fill }));
+    return wrapSegs(r.segs, width).map((segs) => ({ segs, fill: r.fill }));
   });
+}
+/** Parsed and wrapped diffs, keyed by preview, width and the text itself. */
+const diffCache = new Map<string, { text: string; rows: Rich[] }>();
+export function diffRows(key: string, text: string, width: number, known: string[] = []): Rich[] {
+  const id = `${key}\n${width}\n${known.join('\n')}`;
+  const hit = diffCache.get(id);
+  if (hit && hit.text === text) return hit.rows;
+  const rows = wrapRich(richDiff(text, known), width);
+  if (diffCache.size > 16) diffCache.delete(diffCache.keys().next().value!);
+  diffCache.set(id, { text, rows });
+  return rows;
 }
 const fromLines = (lines: Line[]): Rich[] => lines.map((l) => rich(l.text, l.tone));
 
@@ -170,11 +248,12 @@ export function gitContext(s: State, width: number, color: boolean) {
     x += size;
   }
   const st = g.status;
-  const stale = g.tab === 'changes' && st && s.gitStale ? '刷新失败，数据可能过期 · ' : '';
-  const summary =
+  // Out-of-date status blocks writes from every panel, so say it whichever panel has focus.
+  const stale = st && s.gitStale ? '刷新失败，数据可能过期 · ' : g.stale[g.tab] ? '列表可能已过期，正在刷新 · ' : '';
+  const counts =
     g.tab === 'changes'
       ? st?.is_git
-        ? `${stale}已暂存 ${st.staged_count} · 未暂存 ${st.unstaged_count} · 新文件 ${st.untracked_count}`
+        ? `已暂存 ${st.staged_count} · 未暂存 ${st.unstaged_count} · 新文件 ${st.untracked_count}`
         : ''
       : g.tab === 'branches'
         ? g.branches?.is_git
@@ -183,17 +262,26 @@ export function gitContext(s: State, width: number, color: boolean) {
         : g.log?.is_git
           ? `最近 ${g.log.commits.length} 条提交`
           : '';
+  const summary = stale + counts;
   const room = Math.max(0, width - x);
   return text + paint(spread('', summary, room), stale ? gold : dim, color);
 }
 
 // ---- left panels: each a list of rows, or a message when there is nothing to list ----
-type Item = { segs: Seg[]; index: number; check?: number };
+/**
+ * One list row. `format` builds its text for a width and runs only for visible rows, so a
+ * list of thousands of files costs the same as a screenful. `key` names what the row shows
+ * (file and its state, branch and HEAD, commit hash): a click is only acted on while the
+ * current data still has that key at that row.
+ */
+type Item = { index: number; key: string; format: (width: number) => { segs: Seg[]; check: boolean } };
 type Listing = { items: Item[]; message?: Rich[] };
 
 const notGit = () => [rich('当前项目不是 Git 仓库', cyan), rich('在项目目录运行 git init 后，这里会显示改动、分支和提交。', dim)];
+/** Cells a checkbox row needs before `[ ]` is clickable: the box and two of the path. */
+const CHECK_MIN = 3 + 1 + 1 + 1 + 2;
 
-function listing(s: State, tab: GitTab, width: number): Listing {
+function listing(s: State, tab: GitTab): Listing {
   const g = s.git;
   if (tab === 'changes') {
     const st = g.status;
@@ -202,19 +290,32 @@ function listing(s: State, tab: GitTab, width: number): Listing {
     if (!st.files.length) return { items: [], message: [rich('✓ 工作区干净', green), rich('没有未提交的改动', dim)] };
     return {
       items: s.gitChanges.map((r, index) => {
-        if (r.kind === 'group') return { segs: [seg('── ', dim), seg(`◆ ${r.title} (${r.files.length})`, magenta)], index };
+        if (r.kind === 'group')
+          return {
+            index,
+            key: `${r.key}|${r.files.map((x) => fileKey(x.path, x)).join(',')}`,
+            format: () => ({ segs: [seg('── ', dim), seg(`◆ ${r.title} (${r.files.length})`, magenta)], check: false }),
+          };
         const f = r.file;
-        const letter = fileCode(f);
-        const tone = f.untracked ? red : fullyStaged(f) ? green : gold;
-        const stats = lineStats(f);
-        const left: Seg[] = [seg(`${fileMark(f)} `, fullyStaged(f) ? green : f.staged ? gold : dim), seg(letter, tone), seg(` ${filePath(f)}`)];
-        const room = width - (stats ? displayWidth(stats) + 1 : 0);
-        const shown = fitSegs(left, Math.max(1, room));
-        const gap = Math.max(stats ? 1 : 0, width - segsWidth(shown) - displayWidth(stats));
         return {
-          segs: [...shown, ...(stats ? [seg(' '.repeat(gap)), seg(`+${f.additions ?? 0}`, green), seg(` -${f.deletions ?? 0}`, red)] : [])],
           index,
-          check: 0,
+          key: fileKey(r.key, f),
+          format: (width: number) => {
+            const tone = f.untracked ? red : fullyStaged(f) ? green : gold;
+            const stats = lineStats(f);
+            const left: Seg[] = [seg(`${fileMark(f)} `, fullyStaged(f) ? green : f.staged ? gold : dim), seg(fileCode(f), tone), seg(` ${filePath(f)}`)];
+            // Line counts give way first: the box and the path must stay readable.
+            // `[ ] M ` is 6 cells; keep the counts only when 12 cells of the path still show.
+            const withStats = stats && width - displayWidth(stats) - 1 >= 6 + 12;
+            const room = withStats ? width - displayWidth(stats) - 1 : width;
+            const shown = fitSegs(left, Math.max(1, room));
+            const gap = Math.max(withStats ? 1 : 0, width - segsWidth(shown) - (withStats ? displayWidth(stats) : 0));
+            return {
+              segs: [...shown, ...(withStats ? [seg(' '.repeat(gap)), seg(`+${f.additions ?? 0}`, green), seg(` -${f.deletions ?? 0}`, red)] : [])],
+              // Only a fully drawn `[ ]` next to an identifiable file is a button.
+              check: width >= CHECK_MIN,
+            };
+          },
         };
       }),
     };
@@ -225,18 +326,22 @@ function listing(s: State, tab: GitTab, width: number): Listing {
     if (!b.is_git) return { items: [], message: notGit() };
     if (!b.branches.length) return { items: [], message: [rich('还没有本地分支', dim)] };
     return {
-      items: b.branches.map((br, index) => {
-        const track = [br.ahead ? `↑${br.ahead}` : '', br.behind ? `↓${br.behind}` : ''].filter(Boolean).join(' ');
-        return {
-          segs: [
-            seg(br.current ? '* ' : '  ', green),
-            seg(br.name, br.current ? green : undefined),
-            ...(br.current && !track ? [seg(' ✓', green)] : []),
-            ...(track ? [seg(`  ${track}`, gold)] : []),
-          ],
-          index,
-        };
-      }),
+      items: b.branches.map((br, index) => ({
+        index,
+        key: `b:${br.name}@${br.head}`,
+        format: () => {
+          const track = [br.ahead ? `↑${br.ahead}` : '', br.behind ? `↓${br.behind}` : ''].filter(Boolean).join(' ');
+          return {
+            segs: [
+              seg(br.current ? '* ' : '  ', green),
+              seg(br.name, br.current ? green : undefined),
+              ...(br.current && !track ? [seg(' ✓', green)] : []),
+              ...(track ? [seg(`  ${track}`, gold)] : []),
+            ],
+            check: false,
+          };
+        },
+      })),
     };
   }
   const log = g.log;
@@ -244,15 +349,19 @@ function listing(s: State, tab: GitTab, width: number): Listing {
   if (!log.is_git) return { items: [], message: notGit() };
   if (!log.commits.length) return { items: [], message: [rich('还没有提交', dim)] };
   return {
-    items: log.commits.map((c, index) => {
-      const tags = c.modules.length ? ` [${modulesText(s, c.modules)}]` : '';
-      const time = c.relative_time;
-      const left: Seg[] = [seg('○ ', cyan), seg(c.short_hash, hashTone), seg(` ${c.subject}`), ...(tags ? [seg(tags, magenta)] : [])];
-      const room = width - displayWidth(time) - 1;
-      const shown = room >= 12 ? fitSegs(left, room) : fitSegs(left, width);
-      const gap = width - segsWidth(shown) - displayWidth(time);
-      return { segs: room >= 12 ? [...shown, seg(' '.repeat(Math.max(1, gap))), seg(time, dim)] : shown, index };
-    }),
+    items: log.commits.map((c, index) => ({
+      index,
+      key: `c:${c.hash}`,
+      format: (width: number) => {
+        const tags = c.modules.length ? ` [${modulesText(s, c.modules)}]` : '';
+        const time = c.relative_time;
+        const left: Seg[] = [seg('○ ', cyan), seg(c.short_hash, hashTone), seg(` ${c.subject}`), ...(tags ? [seg(tags, magenta)] : [])];
+        const room = width - displayWidth(time) - 1;
+        const shown = room >= 12 ? fitSegs(left, room) : fitSegs(left, width);
+        const gap = width - segsWidth(shown) - displayWidth(time);
+        return { segs: room >= 12 ? [...shown, seg(' '.repeat(Math.max(1, gap))), seg(time, dim)] : shown, check: false };
+      },
+    })),
   };
 }
 
@@ -303,7 +412,7 @@ function pane(s: State, width: number): Pane {
   if (g.tab === 'changes') {
     const st = g.status;
     if (!st) return { title: '未暂存改动', body: [rich(g.errors.changes ?? '正在读取 Git 状态…', dim)] };
-    if (!st.is_git) return { title: '提交详情', body: notGit() };
+    if (!st.is_git) return { title: '仓库状态', body: notGit() };
     const row = s.gitChanges[g.index.changes];
     if (!row) return { title: '提交详情', body: cleanOverview(s) };
     if (row.kind === 'group')
@@ -326,7 +435,7 @@ function pane(s: State, width: number): Pane {
     if (!p?.data) body.push(rich(p?.error ?? '正在读取差异…', p?.error ? gold : dim));
     else {
       body.push({ segs: [seg(`+${p.data.stats.additions}`, green), seg(`  −${p.data.stats.deletions}`, red)] });
-      body.push(...wrapRich(richDiff(p.data.diff), width));
+      body.push(...diffRows(p.key, p.data.diff, width, [f.path, ...(f.orig_path ? [f.orig_path] : [])]));
       if (p.data.truncated) body.push(rich('差异已截短', gold));
     }
     return {
@@ -369,7 +478,7 @@ function pane(s: State, width: number): Pane {
   }
   const log = g.log;
   if (!log) return { title: '提交详情', body: [rich(g.errors.log ?? '正在读取提交历史…', dim)] };
-  if (!log.is_git) return { title: '提交详情', body: notGit() };
+  if (!log.is_git) return { title: '仓库状态', body: notGit() };
   const c = log.commits[g.index.log];
   if (!c) return { title: '提交详情', body: [rich('还没有提交', dim)] };
   const body: Rich[] = [...fromLines(wrap(`${c.author} · ${c.relative_time}`, width, dim))];
@@ -383,7 +492,7 @@ function pane(s: State, width: number): Pane {
   body.push(rich(''));
   if (!p?.data) body.push(rich(p?.error ?? '正在读取差异…', p?.error ? gold : dim));
   else {
-    body.push(...wrapRich(richDiff(p.data.diff), width));
+    body.push(...diffRows(p.key, p.data.diff, width, (p.data.files_changed ?? []).map((x) => x.path)));
     if (p.data.truncated) body.push(rich('差异已截短', gold));
   }
   return { title: '提交详情', head: [{ segs: [seg(c.short_hash, hashTone), seg(` ${c.subject}`, cyan)] }], body };
@@ -423,8 +532,13 @@ interface Box {
   focus: boolean;
 }
 
+// The top bar owns 1–4. Panels name the keys that really reach them (b, l); files are
+// reached with Tab, so that title carries no key.
 const panelTitles: Record<GitTab, string> = { changes: '文件 · 变更', branches: '本地分支', log: '提交历史' };
-const panelKeys: Record<GitTab, string> = { changes: '2', branches: '3', log: '4' };
+const panelKeys: Record<GitTab, string> = { changes: '', branches: 'b', log: 'l' };
+/** ` (过期)` when the list on screen may no longer match the repository. */
+const staleMark = (s: State, tab: GitTab) =>
+  (tab === 'changes' ? s.gitStale : s.git.stale[tab]) ? [seg(' (过期)', gold)] : [];
 
 /** Draws one left list panel into `out` (rows `y..y+h-1`) and records its hit areas. */
 function drawPanel(s: State, out: string[][], box: Box, color: boolean) {
@@ -433,7 +547,7 @@ function drawPanel(s: State, out: string[][], box: Box, color: boolean) {
   const tone = box.focus ? focusBorder : restBorder;
   const inner = Math.max(0, box.w - 2);
   const view = Math.max(0, box.h - 2);
-  const { items, message } = listing(s, tab, inner);
+  const { items, message } = listing(s, tab);
   const sel = g.index[tab];
   const at = items.findIndex((it) => it.index === sel);
   let scroll = g.listScroll[tab];
@@ -458,6 +572,7 @@ function drawPanel(s: State, out: string[][], box: Box, color: boolean) {
       rows.push(boxRow(' '.repeat(inner), tone, color, box.w));
       continue;
     }
+    const { segs, check } = item.format(inner);
     g.rows.push({
       x: box.x + 1,
       y,
@@ -465,12 +580,14 @@ function drawPanel(s: State, out: string[][], box: Box, color: boolean) {
       height: 1,
       index: item.index,
       tab,
-      ...(item.check !== undefined && { check: { x: box.x + 1 + item.check, y, width: 3, height: 1 } }),
+      key: item.key,
+      epoch: g.epoch,
+      ...(check && { check: { x: box.x + 1, y, width: 3, height: 1 } }),
     });
     // The focused panel's selection is a bright bar; other panels mark theirs in reverse.
     const barTone = box.focus ? bar : '7';
     const body =
-      item.index === sel ? paintSegs([{ text: segsText(fitSegs(item.segs, inner)), tone: barTone }], inner, color, barTone) : paintSegs(item.segs, inner, color);
+      item.index === sel ? paintSegs([{ text: segsText(fitSegs(segs, inner)), tone: barTone }], inner, color, barTone) : paintSegs(segs, inner, color);
     rows.push(boxRow(body, tone, color, box.w));
   }
   rows.push(boxBottom(counter, box.w, tone, color, box.focus ? focusTitle : undefined));
@@ -478,6 +595,7 @@ function drawPanel(s: State, out: string[][], box: Box, color: boolean) {
 }
 
 function drawStatus(s: State, out: string[][], box: Box, color: boolean) {
+  s.git.statusBox = { x: box.x, y: box.y, width: box.w, height: box.h };
   const tone = restBorder;
   const inner = Math.max(0, box.w - 2);
   const rows = [boxTop(box.title, box.w, tone, color)];
@@ -497,7 +615,8 @@ function drawPane(s: State, out: string[][], box: Box, color: boolean) {
   g.diffMax = Math.max(0, body.length - view);
   g.diffScroll = clamp(g.diffScroll, g.diffMax);
   const counter = g.diffMax ? `${g.diffScroll + 1}/${g.diffMax + 1}` : '';
-  const title: Seg[] = [seg('[0]', dim), seg('─', tone), seg(p.title, cyan)];
+  // The preview is read-only: a plain title and how to scroll it, no key that focuses it.
+  const title: Seg[] = [seg(p.title, cyan), ...(g.diffMax ? [seg(' · J/K 滚动', dim)] : [])];
   const rows = [boxTop(title, box.w, tone, color)];
   for (const h of head.slice(0, Math.max(0, box.h - 2))) rows.push(boxRow(paintSegs(h.segs, inner, color, h.fill), tone, color, box.w));
   for (let i = 0; i < view; i++) {
@@ -533,15 +652,16 @@ export function gitBody(s: State, width: number, height: number, color: boolean)
   g.rows = [];
   g.panels = [];
   g.pane = undefined;
+  g.statusBox = undefined;
   if (height <= 0 || width <= 0) {
     g.diffMax = 0;
     return Array.from({ length: Math.max(0, height) }, () => '');
   }
   const out: string[][] = [];
   const title = (tab: GitTab, focus: boolean): Seg[] => [
-    seg(`[${panelKeys[tab]}]`, focus ? focusTitle : dim),
-    seg('─', focus ? focusBorder : restBorder),
+    ...(panelKeys[tab] ? [seg(`[${panelKeys[tab]}]`, focus ? focusTitle : dim), seg('─', focus ? focusBorder : restBorder)] : []),
     seg(panelTitles[tab], focus ? focusTitle : undefined),
+    ...staleMark(s, tab),
   ];
   if (width >= 76 && height >= 11) {
     const lw = Math.max(30, Math.min(54, Math.round(width * 0.38)));
@@ -549,7 +669,7 @@ export function gitBody(s: State, width: number, height: number, color: boolean)
     const { status, h } = leftHeights(height, g.tab, sizes);
     let y = top;
     if (status) {
-      drawStatus(s, out, { title: [seg('[1]', dim), seg('─', restBorder), seg('状态')], x: 0, y, w: lw, h: status, focus: false }, color);
+      drawStatus(s, out, { title: [seg('状态')], x: 0, y, w: lw, h: status, focus: false }, color);
       y += status;
     }
     for (const tab of gitTabs) {

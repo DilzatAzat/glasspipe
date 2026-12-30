@@ -32,10 +32,10 @@ The top tabs always read `[1 工作白盒] [2 用户全流程] [3 系统架构] 
 Like Lazygit, the workbench shows everything at once in rounded boxes:
 
 ```text
-╭─[1]─状态───────────────────╮╭─[0]─未暂存改动─────────────────────────────────╮
+╭─状态───────────────────────╮╭─未暂存改动─────────────────────────────────────╮
 │● 演示项目 → main ↑1 ✎2 ●1  ││M src/api.ts · 未暂存的改动                     │
 ╰────────────────────────────╯│模块：接口层                                    │
-╭─[2]─文件 · 变更────────────╮│+2  −1                                          │
+╭─文件 · 变更────────────────╮│+2  −1                                          │
 │── ◆ 接口层 (1)             ││src/api.ts ─────────────────────────────────────│
 │[ ] M src/api.ts       +2 -2││@@ -1,4 +1,5 @@ import (                        │
 │── ◆ 代码感知 (1)           ││ func main() {                                  │
@@ -47,20 +47,22 @@ Like Lazygit, the workbench shows everything at once in rounded boxes:
 │                            ││                                                │
 │                            ││                                                │
 ╰─────────────────────2 of 6─╯│                                                │
-╭─[3]─本地分支───────────────╮│                                                │
+╭─[b]─本地分支───────────────╮│                                                │
 │* main ✓                    ││                                                │
+│  feat/tree  ↑2 ↓1          ││                                                │
 ╰─────────────────────1 of 2─╯│                                                │
-╭─[4]─提交历史───────────────╮│                                                │
+╭─[l]─提交历史───────────────╮│                                                │
 │○ c00ffee 改进代码… 1 小时前││                                                │
+│○ c10ffee Fix typo… 2 小时前││                                                │
 ╰────────────────────1 of 12─╯╰────────────────────────────────────────────────╯
 ```
 
-- **Left**: `[1] 状态` (project → branch, ↑ahead ↓behind, dirty counts), `[2] 文件 · 变更` grouped by architecture module (`[●]` staged, `[◐]` partly staged, `[ ]` not staged), `[3] 本地分支` and `[4] 提交历史` (`○ hash subject [module] time`). Each box shows `N of M` for its selection. Branches and commits stay visible even when the working tree is clean.
-- **Right**: `[0]` previews the selected item: the file's unstaged or staged diff, a commit's files and diff, or a branch with all worktrees. With a clean tree it shows the current branch and the latest commit.
-- **Diff colors**: file headers gold with a rule, `@@` cyan, removed lines on dark red, added lines on dark green, and the changed words of a modified line highlighted. `--once` without a terminal prints plain text.
-- **Focus**: the focused box has a bright green border, the others grey. On a terminal under 20 rows (a tmux bottom pane) the status box is left out; the focused box gets the room and the other two keep three rows each. Under 76 columns or 11 rows the workbench is one column: the focused box above, the preview below.
-- **Mouse**: click a box, its title or a row to focus it and select that row (click the selected row again for `Enter`; click `[ ]` to stage). The wheel scrolls the box under the pointer; over the preview it scrolls the diff.
-- **Keys**: `Tab` cycles the boxes, `b` branches, `l` log, `j`/`k` select, `J`/`K` or `PgUp`/`PgDn` scroll the diff, `s`/`Space` stage, `S` all, `c` commit, `u` discard, `P` push, `t` staged/unstaged side, `v` source, `r` request, `f` file tree.
+- **Left**: `状态` (project → branch, ↑ahead ↓behind, dirty counts; read-only), `文件 · 变更` grouped by architecture module (`[●]` staged, `[◐]` partly staged, `[ ]` not staged), `[b] 本地分支` and `[l] 提交历史` (`○ hash subject [module] time`). The three lists show `N of M` for their selection; `(过期)` after a title means that list could not be refreshed. Branches and commits stay visible even when the working tree is clean.
+- **Right**: the read-only preview of the selected item: the file's unstaged or staged diff, a commit's files and diff, or a branch with all worktrees. With a clean tree it shows the current branch and the latest commit; outside a Git repository its title is `仓库状态`.
+- **Diff colors**: file headers gold with a rule, `@@` cyan, removed lines on dark red, added lines on dark green, and the changed part of a modified line highlighted. `--once` without a terminal prints plain text, and waits for the selected diff.
+- **Layout by terminal size** (total rows, including the top bar, the context strip and the footer): at least 76 columns and 23 rows shows the status box; 76+ columns and 14–22 rows leaves it out, gives the focused list the room and keeps three rows for each other list. Anything smaller is one column, with the preview below the focused list from 12 rows.
+- **Mouse**: click a list, its title or a row to focus it and select that row. Click the selected row again (at its current position, after any reflow) for `Enter`; click a whole `[ ]` to stage or unstage. A click on a list that changed since it was drawn does nothing and asks you to click again. The wheel scrolls the list under the pointer, or the diff over the preview; the status box ignores it.
+- **Keys**: in the workbench `Tab` cycles the three lists only; `1`–`4` still switch the top views. `b` branches, `l` log, `j`/`k` select, `J`/`K` or `PgUp`/`PgDn` scroll the diff, `s`/`Space` stage, `S` all, `c` commit, `u` discard, `P` push, `t` staged/unstaged side, `v` source, `r` request, `f` file tree. Writes wait for a fresh Git status: when the context strip shows `刷新失败，数据可能过期`, nothing is written until a refresh succeeds.
 
 ### Live drift
 
@@ -114,7 +116,8 @@ Useful tmux tips:
 ### Keyboard
 | Keys | Action |
 |---|---|
-| `1` / `2` / `3` or `Tab` | Switch views (Work / User Flows / Architecture) |
+| `1` / `2` / `3` / `4` | Switch views (Work / User Flows / Architecture / Git) |
+| `Tab` | Cycle the three map views; in Git, cycle its three lists (never switches to another view) |
 | `← ↑ ↓ →` or `h j k l` | Move selection spatially across cards |
 | `H J K L` | Pan canvas manually |
 | `Enter` | Drill into `+N` child board, jump from Work module to map, or open Detail |

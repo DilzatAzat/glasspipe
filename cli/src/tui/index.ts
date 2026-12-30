@@ -21,8 +21,11 @@ export async function runTui(port: number, id: string, options: Options) {
     const state = new State(await api.boards(), api, options.view);
     if (options.once) {
       // One frame: read the Git status (badge, card marks, workbench) before drawing.
-      if (state.view === 'git') await state.handle({ text: '4' }).catch(() => {});
-      else await state.refreshGit();
+      if (state.view === 'git') {
+        await state.handle({ text: '4' }).catch(() => {});
+        // The frame shows the selected diff, not its loading text (bounded wait).
+        await state.settlePreview(5000);
+      } else await state.refreshGit();
       stdout.write(render(state, ...size()).join('\n') + '\n');
       state.dispose();
       return;
