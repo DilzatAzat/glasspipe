@@ -230,21 +230,32 @@ function wrapLong(text: string, tone: string | undefined, width: number): Seg[][
   while (i < text.length) {
     ascii.lastIndex = i;
     const m = ascii.exec(text);
-    if (m) {
+    // A run that stops before a non-ASCII character leaves its last character to the
+    // grapheme scanner: it may be the base of a cluster (`1` + U+FE0F + U+20E3, `e` + U+0301).
+    const end = m ? i + m[0].length : i;
+    const take = m ? (end < text.length ? m[0].length - 1 : m[0].length) : 0;
+    if (take > 0) {
       // Fill the current row, then whole rows straight from the run.
-      let run = m[0];
+      let run = m![0].slice(0, take);
       i += run.length;
       while (run.length) {
-        const take = Math.min(width - used, run.length);
-        row += run.slice(0, take);
-        used += take;
-        run = run.slice(take);
+        const fill = Math.min(width - used, run.length);
+        row += run.slice(0, fill);
+        used += fill;
+        run = run.slice(fill);
         if (used === width) flush();
       }
       continue;
     }
-    // One grapheme starting here (the segmenter only sees a short window).
-    const g = clusters(text.slice(i, i + 16))[0];
+    // One grapheme starting here. The segmenter sees a short window; when the window holds a
+    // single cluster that may continue past it (long ZWJ or combining sequences), widen it.
+    let span = 16;
+    let parts = clusters(text.slice(i, i + span));
+    while (parts.length === 1 && i + span < text.length) {
+      span *= 2;
+      parts = clusters(text.slice(i, i + span));
+    }
+    const g = parts[0];
     i += g.length;
     let n = displayWidth(g);
     let piece = g;

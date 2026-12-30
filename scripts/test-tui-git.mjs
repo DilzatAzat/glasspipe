@@ -2001,6 +2001,116 @@ function gate(api, name) {
   pass('Q5 mixed (+甲 + 120k x) line wraps in linear time cold and after resize; diff cache is a true LRU of 16');
 }
 
+// Q9 (extends Q5). Mixed long lines keep every grapheme whole across the ASCII / non-ASCII
+// boundary and lose no character: keycap, combining accent, long ZWJ / combining sequences.
+{
+  const { diffRows } = await import('../cli/dist/cli/tui/gitView.js');
+  const added = (label, body, w) =>
+    diffRows(label, `@@ -0,0 +1 @@\n+${body}`, w)
+      .filter((r) => r.fill === '37;48;5;22')
+      .map((r) => r.segs.map((x) => x.text).join(''));
+  const keycap = '1️⃣' + 'a'.repeat(68) + 'CD' + 'y'.repeat(4100);
+  const k = added('q9-keycap', keycap, 72);
+  for (const r of k) assert(displayWidth(r) <= 72, `keycap row ${displayWidth(r)} > 72`);
+  assert.equal(k.join(''), '+' + keycap, 'keycap line intact');
+  assert(k[0].startsWith('+1️⃣'), 'keycap cluster kept whole');
+  // The full workbench at 120×18 (inner width 72), color and plain: C and D both on screen.
+  const api = fakeGit();
+  api.gitDiff = async (t) => ({ project_id: 'proj', path: t.path, staged: t.staged, has_changes: true, truncated: false, diff: `@@ -0,0 +1 @@\n+${keycap}`, stats: { additions: 1, deletions: 0 } });
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  for (const color of [false, true]) {
+    const rows = render(s, 120, 18, color).map(stripAnsi);
+    bounds(render(s, 120, 18, color), 120, 18);
+    const pane = s.git.pane;
+    const inner = rows.slice(pane.y + 1, pane.y + pane.height - 1).map((r) => {
+      let x = 0, out = '';
+      for (const { segment } of new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(r)) {
+        if (x > pane.x && x < pane.x + pane.width - 1) out += segment;
+        x += displayWidth(segment);
+      }
+      return out;
+    });
+    for (const r of inner) assert(displayWidth(r) <= pane.width - 2, `color=${color}: ${displayWidth(r)} > ${pane.width - 2}`);
+    const text = inner.join('');
+    assert(text.includes('aC') && text.includes('Dy'), `color=${color}: C and D both shown`);
+    assert(!/a…\s*y/.test(text), `color=${color}: nothing cut between the a run and the y run`);
+  }
+  // Inner width 6: the accent stays with its e.
+  const accent = 'abcdé' + 'z'.repeat(4100);
+  const a = added('q9-accent', accent, 6);
+  assert.equal(a[0], '+abcdé');
+  assert.equal(a.join(''), '+' + accent);
+  for (const r of a) assert(displayWidth(r) <= 6);
+  // A ZWJ family and an e with 17 combining marks (more than 16 UTF-16 units) stay whole.
+  const family = '\u{1F468}‍\u{1F469}‍\u{1F467}‍\u{1F466}';
+  const marks = 'e' + Array.from({ length: 17 }, (_, i) => String.fromCharCode(0x301 + i)).join('');
+  const long = family + marks + 'q'.repeat(4100);
+  const z = added('q9-zwj', long, 10);
+  assert.equal(z.join(''), '+' + long);
+  assert(z[0].startsWith('+' + family + marks), 'long clusters on one row, unsplit');
+  for (const r of z) assert(displayWidth(r) <= 10);
+  // Still linear: cold and resize of the 120 KiB mixed line.
+  const mixed = `@@ -0,0 +1 @@\n+1️⃣${'x'.repeat(120000)}é`;
+  let t = performance.now();
+  diffRows('q9-mixed', mixed, 72);
+  const cold = performance.now() - t;
+  t = performance.now();
+  diffRows('q9-mixed', mixed, 51);
+  const resize = performance.now() - t;
+  assert(cold < 100 && resize < 100, `cold ${cold.toFixed(1)} ms, resize ${resize.toFixed(1)} ms`);
+  console.log(`  perf: keycap + 120k x + é cold ${cold.toFixed(1)} ms, resize ${resize.toFixed(1)} ms`);
+  pass('Q9 mixed long lines: keycap 1️⃣ / e + U+0301 / ZWJ family / 17 combining marks stay whole, C and D both shown at 120×18, zero lost characters, still < 100 ms');
+}
+
+// Q10. HEAD moves while the first branch/log reads are still running: those old reads are
+// dropped, a fresh refresh fills the lists, and checkout back to main works.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  await press(s, 'b');
+  // Re-enter on main and hold this entry's branch and log reads (they describe main).
+  const gb = gate(api, 'gitBranches'), gl = gate(api, 'gitLog');
+  const again = s.handle({ text: '4' });
+  await settle();
+  // Whatever reads are now in flight were started before the move.
+  if (!gb.waiting.length) void s['loadTab']('branches', true);
+  if (!gl.waiting.length) void s['loadTab']('log', true);
+  await settle();
+  assert(gb.waiting.length >= 1 && gl.waiting.length >= 1, 'old reads held');
+  const old = { b: gb.waiting.splice(0), l: gl.waiting.splice(0) };
+  // Another terminal checks out feat/tree with a new commit; the TUI sees it in the status.
+  const newCommit = { hash: 'abcdef1234567', short_hash: 'abcdef1', subject: '另一条分支的新提交', author: 'Dev', relative_time: '刚刚', files: ['x.ts'], modules: [] };
+  const realLog = api.gitLog;
+  gl.restore();
+  gb.restore();
+  api.external({ branch: 'feat/tree', head: 'abcdef1' });
+  api.gitLog = async (limit) => (api.calls.push(['log', limit]), { project_id: 'proj', is_git: true, commits: [newCommit] });
+  await s.refreshGit();
+  for (let i = 0; i < 5; i++) await settle();
+  // The old replies (taken before the move: main, old log) arrive last.
+  api.external({ branch: 'main' });
+  for (const w of old.b) w.run();
+  api.external({ branch: 'feat/tree' });
+  api.gitLog = realLog;
+  for (const w of old.l) w.run();
+  await Promise.all([...old.b, ...old.l].map((w) => w.d.promise.catch(() => {})));
+  for (let i = 0; i < 5; i++) await settle();
+  await again;
+  const text = plain(s, 140, 28).join('\n');
+  assert.equal(s.git.branches.current, 'feat/tree', 'branches from after the move');
+  assert.match(text, /\* feat\/tree/);
+  assert.equal(s.git.log.commits[0].hash, 'abcdef1234567', 'log from after the move');
+  assert.deepEqual(s.git.stale, {}, 'stale cleared by the fresh reads only');
+  // Enter on main really checks out.
+  s.git.index.branches = s.git.branches.branches.findIndex((b) => b.name === 'main');
+  await press(s, 'enter');
+  assert.deepEqual(last(api, 'checkout'), ['checkout', 'main']);
+  assert.doesNotMatch(s.notice, /已在分支 main 上/);
+  pass('Q10 HEAD moved while old branch/log reads were held: late replies dropped, * feat/tree + new log, stale cleared, Enter on main checks out');
+}
+
 // Q6. Header paths: an exact two-sided match first, then one unambiguous rename pair.
 {
   const { headerPath } = await import('../cli/dist/cli/tui/gitView.js');

@@ -155,6 +155,11 @@ export class State {
   private listRefresh?: { id: string; load: Promise<unknown> };
   /** Successful and failed writes so far: a refresh started before a write is not shared after it. */
   private writes = 0;
+  /**
+   * Bumped when the status shows the branch, HEAD or tracking moved: list reads started
+   * before that describe another repository state and are void (never shared, never applied).
+   */
+  private listVersion = 0;
   /** Entering or leaving the workbench, or disposing, ends a round: its late replies are dropped. */
   private gitRound = 0;
   /** The preview read in flight, so a one-frame render can wait for it. */
@@ -1006,6 +1011,13 @@ export class State {
     if (moved) {
       if (g.branches) g.stale.branches = true;
       if (g.log) g.stale.log = true;
+      // Reads already in flight saw the old state: drop them, so their late replies cannot
+      // overwrite the new lists or clear the stale marks.
+      this.listVersion++;
+      this.listToken.branches++;
+      this.listToken.log++;
+      delete this.listLoad.branches;
+      delete this.listLoad.log;
       if (this.view === 'git') void this.refreshLists().then(() => this.changed?.());
     }
     this.gitStale = false;
@@ -1054,8 +1066,9 @@ export class State {
    * refresh (a write's own refresh and a moved-HEAD refresh never read twice).
    */
   private refreshLists(): Promise<unknown> {
-    // Only a refresh still running, started in this round with no write since, is shared.
-    const id = `${this.gitRound}:${this.writes}`;
+    // Only a refresh still running, started in this round with no write and no moved HEAD
+    // since, is shared.
+    const id = `${this.gitRound}:${this.writes}:${this.listVersion}`;
     if (this.listRefresh?.id === id) return this.listRefresh.load;
     const load: Promise<unknown> = Promise.all([this.loadTab('branches', true), this.loadTab('log', true)]).finally(() => {
       if (this.listRefresh?.load === load) this.listRefresh = undefined;
@@ -1087,7 +1100,8 @@ export class State {
     }
     const token = ++this.listToken[tab];
     const round = this.gitRound;
-    const mine = () => token === this.listToken[tab] && round === this.gitRound;
+    const version = this.listVersion;
+    const mine = () => token === this.listToken[tab] && round === this.gitRound && version === this.listVersion;
     try {
       if (tab === 'branches') {
         const data = await api.gitBranches!.call(this.api);
