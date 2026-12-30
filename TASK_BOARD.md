@@ -1,13 +1,13 @@
 # Glasspipe 任务看板 (`TASK_BOARD.md`)
 
-- **最后更新时间**：2026-12-30 20:52
-- **当前阶段**：**V1.6.1 TUI 顶栏 `1-2-3-4` 排序与 Lazygit 风格多面板 `[4 Git]` 已合入 `main` 并完成本机实装**
-- **仓库**：`https://github.com/DilzatAzat/glasspipe`（`main`，领先 `origin/main` 23 个提交，待按需推送）
+- **最后更新时间**：2026-12-30 20:55
+- **当前阶段**：**V1.6.1 TUI 顶栏 `1-2-3-4` 排序与 Lazygit 风格多面板 `[4 Git]` 已合入并推送 `origin/main`，本机已实装**
+- **仓库**：`https://github.com/DilzatAzat/glasspipe`（`main`，已与 `origin/main` 同步）
 - **新会话必读**：[docs/PRODUCT_VISION.md](docs/PRODUCT_VISION.md) · [docs/CONTRACT.md](docs/CONTRACT.md)
 
 ## 当前正在做 / 下一步待办（按优先级）
 1. **实机体验新版 TUI 与实时同步闭环**：在左下窗格重开 `glasspipe tui` 即可体验新版 `[1 工作白盒] [2 用户全流程] [3 系统架构] [4 Git]` 排序与 Lazygit 风格多面板 `[4 Git]` 工作台；重启 AI 客户端后可在已建图仓库实测 V1.6 双向实时同步钩子（Codex 首次启动时批准 `glasspipe` 钩子审查提示）。
-2. **按需推送 GitHub / 对外分发**：确认后执行 `git push origin main`（含 V1.5 + V1.6 + V1.6.1）；按需发布 npm 包、VS Code `.vsix` 与插件目录（对外发布前需人工确认）。
+2. **对外分发（按需，发布前需人工确认）**：按需发布 npm 包、VS Code `.vsix` 与插件目录。
 3. **后续迭代与低优技术债**：
    - 向原生 IDE / ADE 插件推演（`docs/ADAPTER_SPEC.md`）；
    - Windows named pipe 与真实 Chromium 114 实机验证；
