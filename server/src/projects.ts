@@ -64,6 +64,7 @@ export interface ProjectContext {
   publishedRev: number;
   /** Serializes freshness computation and publication for this project. */
   derive: Mutex;
+  boardRefresh?: Promise<FreshnessResult>;
   /** AI request queue of this project (read-only for the demo). */
   requests: RequestStore;
   /** Harness runs reported over REST / MCP (read-only seed runs for the demo). */
@@ -888,6 +889,14 @@ export class ProjectManager {
     }
   }
 
+  /** Only concurrent refresh=1 reads share work. A later read or explicit MCP check
+   * must still see edits even if the board revision has not changed. */
+  refreshBoards(ctx: ProjectContext): Promise<FreshnessResult> {
+    return ctx.boardRefresh ??= this.refresh(ctx, true).finally(() => {
+      ctx.boardRefresh = undefined;
+    });
+  }
+
   /**
    * Brings ctx.freshness up to the current store revision. `force` recomputes even when the
    * revision is unchanged (git state may have moved: watcher, rescan, check_drift).
@@ -895,6 +904,14 @@ export class ProjectManager {
   async refresh(ctx: ProjectContext, force = false): Promise<FreshnessResult> {
     return ctx.derive.run(async () => {
       if (force || ctx.freshRev !== ctx.store.revision) await this.computeLatest(ctx);
+      // A forced read can beat the watcher. Publish changed freshness with a new
+      // watermark, without marking a queued board mutation as already broadcast.
+      const published = ctx.published?.payload;
+      if (force && published && this.isCurrent(ctx) && !this.stopped &&
+          (published.head_commit !== ctx.freshness.head_commit ||
+           JSON.stringify(published.node_freshness) !== JSON.stringify(ctx.freshness.node_freshness))) {
+        this.events.onSnapshot(ctx);
+      }
       return ctx.freshness;
     });
   }
@@ -904,7 +921,7 @@ export class ProjectManager {
    * board_updated payload carries that same revision. When a later write already published
    * a newer revision, this one has nothing left to send.
    */
-  async commit(event: string, ctx: ProjectContext, result: MutationResult<unknown>): Promise<FreshnessResult> {
+  async commit(event: string, ctx: ProjectContext, result: Pick<MutationResult<unknown>, 'board_id' | 'revision'>): Promise<FreshnessResult> {
     return ctx.derive.run(async () => {
       if (ctx.publishedRev >= result.revision) {
         if (ctx.freshRev !== ctx.store.revision) await this.computeLatest(ctx);

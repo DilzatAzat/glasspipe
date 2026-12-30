@@ -10,7 +10,10 @@ const usage = `glasspipe [dir] [--no-open] [--json] [--port N]
 glasspipe status | stop [--json]
 glasspipe mcp [--port N]
 glasspipe tui [dir] [--port N] [--view work|journey|arch|git] [--once] [--width N] [--height N]
-glasspipe setup [--client codex,claude,cursor,agy] [--dry-run] [--yes] [--json] [--undo receipt]`;
+glasspipe hook <claude|codex|agy> <stop|prompt>
+glasspipe drift [dir] [--json] [--port N]
+glasspipe doctor [dir] [--json] [--port N]
+glasspipe setup [--no-hooks] [--client codex,claude,cursor,agy] [--dry-run] [--yes] [--json] [--undo receipt]`;
 function invalid(): never {
   throw new CliError(2, usage);
 }
@@ -22,18 +25,19 @@ const flags = {
   stop: { json: bool },
   mcp: { port: str },
   tui: { port: str, view: str, once: bool, width: str, height: str },
-  setup: { client: str, 'dry-run': bool, yes: bool, json: bool, undo: str },
+  drift: { json: bool, port: str },
+  doctor: { json: bool, port: str },
+  setup: { client: str, 'no-hooks': bool, 'dry-run': bool, yes: bool, json: bool, undo: str },
   daemon: { port: str, host: str, 'state-dir': str },
 };
 function parse(args: string[]) {
-  const command = ['status', 'stop', 'mcp', 'setup', 'daemon', 'tui'].includes(args[0])
-    ? (args.shift() as keyof typeof flags)
-    : 'open';
+  const command =
+    Object.hasOwn(flags, args[0]) && args[0] !== 'open' ? (args.shift() as keyof typeof flags) : 'open';
   try {
     const { values, positionals } = parseArgs({
       args,
       options: { ...flags.open, ...flags.setup, ...flags.daemon, ...flags.tui },
-      allowPositionals: command === 'open' || command === 'tui',
+      allowPositionals: ['open', 'tui', 'drift', 'doctor'].includes(command),
     });
     if (Object.keys(values).some((key) => !Object.hasOwn(flags[command], key))) invalid();
     if (positionals.length > 1 || Object.values(values).includes('')) invalid();
@@ -79,13 +83,39 @@ async function register(dir: string, port?: number) {
   };
 }
 async function main(args: string[]) {
+  if (args[0] === 'hook') {
+    // Never let CLI option errors or hook failures interrupt the caller.
+    let result = {};
+    try {
+      const { runHook } = await import('./hook.js');
+      result = await runHook(args.slice(1));
+    } catch {
+      /* fail open */
+    }
+    process.stdout.on('error', () => process.exit(0));
+    process.stdout.write(JSON.stringify(result) + '\n', () => process.exit(0));
+    return 0;
+  }
   if (args.length === 1 && ['--help', '-h', '--version'].includes(args[0])) {
     console.log(args[0] === '--version' ? version : usage);
     return 0;
   }
   const { command, values, dir, port } = parse(args);
   const output = (data: unknown, text: string) => console.log(values.json ? JSON.stringify(data) : text);
+  const setupOptions = () => ({
+    stateRoot,
+    launcherCommand: process.execPath,
+    launcherArgs: [launcher, 'mcp'],
+    skillSourcePath: resource('skills/glasspipe/SKILL.md', 'skills/glasspipe/SKILL.md'),
+  });
   switch (command) {
+    case 'drift':
+    case 'doctor': {
+      const { diagnose } = await import('./doctor.js');
+      const result = await diagnose(command, dir, port, setupOptions());
+      output(result.data, result.text);
+      return result.code;
+    }
     case 'tui': {
       const { view, once } = values;
       if (view !== undefined && view !== 'work' && view !== 'journey' && view !== 'arch' && view !== 'git')
@@ -156,10 +186,8 @@ async function main(args: string[]) {
         yes: !!values.yes,
         json: !!values.json,
         undo: values.undo ? resolve(String(values.undo)) : undefined,
-        stateRoot,
-        launcherCommand: process.execPath,
-        launcherArgs: [launcher, 'mcp'],
-        skillSourcePath: resource('skills/glasspipe/SKILL.md', 'skills/glasspipe/SKILL.md'),
+        ...setupOptions(),
+        noHooks: !!values['no-hooks'],
       });
       output(result, result.summary);
       return result.exitCode;

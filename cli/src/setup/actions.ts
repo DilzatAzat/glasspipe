@@ -37,6 +37,9 @@ export function workspaceGuard(home: string) {
     join(cwd, '.mcp.json'),
     join(cwd, '.cursor/mcp.json'),
     join(cwd, '.codex/config.toml'),
+    join(cwd, '.codex/hooks.json'),
+    join(cwd, '.claude/settings.json'),
+    join(cwd, '.gemini/config/hooks.json'),
     join(cwd, '.claude.json'),
     join(cwd, '.gemini/config/mcp_config.json'),
   ]);

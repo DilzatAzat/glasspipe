@@ -24,6 +24,8 @@ export type {
   Status,
 } from './types.js';
 
+export const codexHooksNote = '启动 Codex 后若出现 hooks 审查提示，请批准 glasspipe 的 Stop / UserPromptSubmit。';
+
 type Mode = SetupCommandResult['mode'];
 const order: Status[] = [
   'partial',
@@ -42,6 +44,7 @@ function result(
   list: ClientSetupResult[],
   receiptPath?: string,
   failure?: string,
+  warning?: string,
 ): SetupCommandResult {
   const lines: string[] = [];
   let problem = !!failure;
@@ -54,6 +57,10 @@ function result(
       );
     }
   }
+  if (warning) lines.push(warning);
+  const codex = list.find((c) => c.client === 'codex');
+  if (mode === 'apply' && codex?.actions.some((a) => a.kind === 'hooks' && a.status === 'applied'))
+    lines.push(codexHooksNote);
   if (failure) lines.push(failure);
   if (!lines.length) lines.push('未检测到可配置的客户端');
   if (receiptPath) lines.push(`回执：${receiptPath}`);
@@ -94,6 +101,7 @@ function valid(opts: SetupCommandOptions) {
 }
 
 export async function runSetupCommand(opts: SetupCommandOptions): Promise<SetupCommandResult> {
+  let warning: string | undefined;
   let mode: Mode = 'plan',
     list: ClientSetupResult[] = [];
   try {
@@ -101,9 +109,10 @@ export async function runSetupCommand(opts: SetupCommandOptions): Promise<SetupC
     const ctx = context(opts);
     const planOnly = opts.dryRun || (!opts.yes && (!(opts.isTTY ?? process.stdin.isTTY) || opts.json));
     if (opts.undo) {
+      warning = ctx.registryWarning;
       const preview = undoPlan(ctx);
       list = preview.clients;
-      const report = result('plan', list, preview.path);
+      const report = result('plan', list, preview.path, undefined, warning);
       if (planOnly) return { ...report, exitCode: 0 };
       if (!list.some((c) => c.actions.some((a) => a.status === 'undo'))) return { ...report, mode: 'undo' };
       if (!(await approve(opts, report.summary))) return report;
@@ -121,7 +130,7 @@ export async function runSetupCommand(opts: SetupCommandOptions): Promise<SetupC
         }
         list = undo.clients;
         undo.apply();
-        return result(mode, list, undo.path);
+        return result(mode, list, undo.path, undefined, warning);
       });
     }
     const source = new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(
@@ -140,6 +149,6 @@ export async function runSetupCommand(opts: SetupCommandOptions): Promise<SetupC
       return result(mode, outcome.clients, outcome.receiptPath, outcome.failure);
     });
   } catch (error) {
-    return result(mode, list, undefined, reason(error));
+    return result(mode, list, undefined, reason(error), warning);
   }
 }

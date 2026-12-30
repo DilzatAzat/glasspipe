@@ -2,11 +2,13 @@ import { accessSync, constants, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { absolute, inside, stat, uid, workspaceGuard } from './actions.js';
-import { clients, Conflict, type SetupClientId, type SetupCommandOptions } from './types.js';
+import { registeredProjects } from './registry.js';
+import { clients, Conflict, reason, type SetupClientId, type SetupCommandOptions } from './types.js';
 
 export interface Target {
   client: SetupClientId;
   config: string;
+  hooks?: string;
   skill: string;
   detected: boolean;
   binary?: string;
@@ -19,6 +21,7 @@ export interface Context {
   env: NodeJS.ProcessEnv;
   state: string;
   targets: Target[];
+  registryWarning?: string;
   checkDestination: (path: string) => void;
 }
 function trusted(path: string, directory = false) {
@@ -57,7 +60,20 @@ const skill = (base: string) => join(base, 'skills', 'glasspipe', 'SKILL.md');
 export function context(opts: SetupCommandOptions): Context {
   const home = absolute(opts.homeDir ?? homedir()),
     state = absolute(opts.stateRoot);
-  const checkDestination = workspaceGuard(home);
+  const guard = workspaceGuard(home);
+  let projects: ReturnType<typeof registeredProjects> = [];
+  let registryWarning: string | undefined;
+  try {
+    projects = registeredProjects(state);
+  } catch (error) {
+    if (!opts.undo) throw error;
+    registryWarning = `警告：${reason(error)}；仅按已验证的回执撤销。`;
+  }
+  const checkDestination = (path: string) => {
+    guard(path);
+    if (projects.some(({ project_dir }) => inside(project_dir, path)))
+      throw new Conflict('目标位于已登记的项目内');
+  };
   checkDestination(state);
   const isolated = home !== absolute(homedir());
   // Never inherit host config paths or run host binaries when targeting a fixture HOME.
@@ -95,18 +111,27 @@ export function context(opts: SetupCommandOptions): Context {
   };
   if (dirname(home) === home || dirname(state) === state || home === state)
     throw new Conflict('用户目录或状态目录无效');
+  const hookPaths = {
+    codex: join(codex, 'hooks.json'),
+    claude: join(home, '.claude', 'settings.json'),
+    agy: join(gemini, 'config', 'hooks.json'),
+    cursor: undefined,
+  };
   const targets = clients.map((client): Target => {
     const [config, skillPath, names, app, otherConfigs] = layouts[client];
+    const hooks = hookPaths[client];
     const found = binary(env, names);
     const exe = found && (!isolated || opts.execCommand || inside(home, found)) ? found : undefined;
     const appRoots = [join(home, 'Applications'), ...(!isolated ? ['/Applications'] : [])];
     const detected =
       !!exe ||
+      (!!hooks && !!stat(hooks)) ||
       [config, ...otherConfigs].some((p) => !!stat(p)) ||
       appRoots.some((dir) => !!trusted(join(dir, app + '.app'), true));
     return {
       client,
       config,
+      hooks,
       skill: skillPath,
       detected,
       binary: exe,
@@ -115,5 +140,5 @@ export function context(opts: SetupCommandOptions): Context {
         : {}),
     };
   });
-  return { opts, home, env, state, targets, checkDestination };
+  return { opts, home, env, state, targets, checkDestination, registryWarning };
 }

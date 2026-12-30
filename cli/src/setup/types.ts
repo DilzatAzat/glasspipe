@@ -4,6 +4,7 @@ export type SetupClientId = (typeof clients)[number];
 export interface SetupCommandOptions {
   clients?: SetupClientId[];
   dryRun?: boolean;
+  noHooks?: boolean;
   yes?: boolean;
   json?: boolean;
   undo?: string;
@@ -34,7 +35,7 @@ export type Status =
   | 'rolled_back'
   | 'partial';
 export interface SetupAction {
-  kind: 'mcp' | 'skill';
+  kind: 'mcp' | 'skill' | 'hooks';
   path: string;
   field: string;
   status: Status;

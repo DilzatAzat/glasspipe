@@ -97,7 +97,7 @@ export async function apply(ctx: Context, source: string, approved: Plan) {
       index = n;
       const item = records[n];
       validate(p.dependencies);
-      if (change.action.kind === 'mcp') checkBusy(item.path);
+      if (change.action.kind !== 'skill') checkBusy(item.path);
       if (change.native) await nativeAdd(ctx, change, item);
       else {
         atomic(item.path, change.before, change.after, change.before.mode, () => {
