@@ -24,6 +24,8 @@ export interface GitPreview {
   staged?: boolean;
   data?: GitDiff;
   error?: string;
+  /** The workbench round the read belongs to; a placeholder from another round is never reused. */
+  round?: number;
 }
 export interface GitState {
   tab: GitTab;

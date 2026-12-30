@@ -100,7 +100,21 @@ function wordLine(sign: string, parts: string[], base: string, word: string): Ri
  */
 export function headerPath(header: string, known: string[] = []) {
   const rest = header.slice('diff --git '.length);
-  for (const p of known) if (rest === `a/${p} b/${p}` || rest.endsWith(` b/${p}`)) return p;
+  // 1. A known path that fills both halves exactly.
+  const exact = known.find((p) => rest === `a/${p} b/${p}`);
+  if (exact !== undefined) return exact;
+  // 2. A rename between two known paths: `a/<old> b/<new>` with both sides known, and only
+  // one such pair. A path that merely ends the header (e.g. `bar.ts` inside
+  // `a/foo b/bar.ts b/foo b/bar.ts`) is not enough: it may be the tail of a longer name.
+  const pairs = [
+    ...new Set(
+      known.filter((p) => {
+        if (!rest.startsWith('a/') || !rest.endsWith(` b/${p}`)) return false;
+        return known.includes(rest.slice(2, rest.length - ` b/${p}`.length));
+      }),
+    ),
+  ];
+  if (pairs.length === 1) return pairs[0];
   // `a/P b/P` with the same P on both sides (no rename): "a/" + P + " b/" + P, so the
   // length fixes P and the halves must match exactly. Anything else stays as Git wrote it.
   if (rest.startsWith('a/') && (rest.length - 5) % 2 === 0) {
@@ -195,39 +209,106 @@ export function richDiff(text: string, known: string[] = []): Rich[] {
   }
   return out;
 }
-/** Wraps one long single-tone segment linearly: ASCII is sliced, other text by graphemes. */
+/**
+ * Wraps one long single-tone segment in one linear pass. Runs of printable ASCII are sliced
+ * (one cell per character); anything else is measured grapheme by grapheme, so a wide
+ * character is never split and one CJK character does not send the whole line to the slow
+ * path. Never loops: a width under 1 yields no rows.
+ */
 function wrapLong(text: string, tone: string | undefined, width: number): Seg[][] {
+  if (width < 1) return [];
   const rows: Seg[][] = [];
-  if (/^[ -~]*$/.test(text)) {
-    for (let i = 0; i < text.length; i += width) rows.push([{ text: text.slice(i, i + width), tone }]);
-    return rows.length ? rows : [[]];
+  let row = '',
+    used = 0;
+  const flush = () => {
+    rows.push([{ text: row, tone }]);
+    row = '';
+    used = 0;
+  };
+  const ascii = /[ -~]+/y;
+  let i = 0;
+  while (i < text.length) {
+    ascii.lastIndex = i;
+    const m = ascii.exec(text);
+    if (m) {
+      // Fill the current row, then whole rows straight from the run.
+      let run = m[0];
+      i += run.length;
+      while (run.length) {
+        const take = Math.min(width - used, run.length);
+        row += run.slice(0, take);
+        used += take;
+        run = run.slice(take);
+        if (used === width) flush();
+      }
+      continue;
+    }
+    // One grapheme starting here (the segmenter only sees a short window).
+    const g = clusters(text.slice(i, i + 16))[0];
+    i += g.length;
+    let n = displayWidth(g);
+    let piece = g;
+    if (n > width) {
+      piece = '…';
+      n = 1;
+    }
+    if (used && used + n > width) flush();
+    row += piece;
+    used += n;
+    if (used === width) flush();
   }
-  return wrapSegs([{ text, tone }], width);
+  if (used || !rows.length) flush();
+  return rows;
 }
 /** Rich rows wrapped to `width`; a tinted line keeps its tint on every wrapped row. */
 function wrapRich(rows: Rich[], width: number): Rich[] {
-  return rows.flatMap((r) => {
+  if (width < 1) return [];
+  const out: Rich[] = [];
+  for (const r of rows) {
     if (r.rule) {
       // A file header: the path, then a rule to the edge.
       const segs = fitSegs(r.segs, width);
-      return [{ segs: [...segs, seg('─'.repeat(Math.max(0, width - segsWidth(segs))), r.rule)] }];
-    }
-    if (r.segs.length === 1 && r.segs[0].text.length > LONG_LINE)
-      return wrapLong(r.segs[0].text, r.segs[0].tone, width).map((segs) => ({ segs, fill: r.fill }));
-    return wrapSegs(r.segs, width).map((segs) => ({ segs, fill: r.fill }));
-  });
+      out.push({ segs: [...segs, seg('─'.repeat(Math.max(0, width - segsWidth(segs))), r.rule)] });
+    } else if (r.segs.length === 1 && r.segs[0].text.length > LONG_LINE) {
+      for (const segs of wrapLong(r.segs[0].text, r.segs[0].tone, width)) out.push({ segs, fill: r.fill });
+    } else for (const segs of wrapSegs(r.segs, width)) out.push({ segs, fill: r.fill });
+  }
+  return out;
 }
-/** Parsed and wrapped diffs, keyed by preview, width and the text itself. */
+/**
+ * Parsed and wrapped diffs, keyed by preview, width and known paths: a least-recently-used
+ * cache of at most DIFF_CACHE entries and DIFF_CACHE_ROWS wrapped rows in total.
+ */
+const DIFF_CACHE = 16,
+  DIFF_CACHE_ROWS = 200_000;
 const diffCache = new Map<string, { text: string; rows: Rich[] }>();
+let diffCacheRows = 0;
 export function diffRows(key: string, text: string, width: number, known: string[] = []): Rich[] {
+  if (width < 1) return [];
   const id = `${key}\n${width}\n${known.join('\n')}`;
   const hit = diffCache.get(id);
-  if (hit && hit.text === text) return hit.rows;
+  if (hit && hit.text === text) {
+    // A hit becomes the most recently used entry.
+    diffCache.delete(id);
+    diffCache.set(id, hit);
+    return hit.rows;
+  }
+  if (hit) {
+    diffCache.delete(id);
+    diffCacheRows -= hit.rows.length;
+  }
   const rows = wrapRich(richDiff(text, known), width);
-  if (diffCache.size > 16) diffCache.delete(diffCache.keys().next().value!);
+  while (diffCache.size && (diffCache.size >= DIFF_CACHE || diffCacheRows + rows.length > DIFF_CACHE_ROWS)) {
+    const [oldest, entry] = diffCache.entries().next().value!;
+    diffCache.delete(oldest);
+    diffCacheRows -= entry.rows.length;
+  }
   diffCache.set(id, { text, rows });
+  diffCacheRows += rows.length;
   return rows;
 }
+/** Entries and rows held by the diff cache (for tests). */
+export const diffCacheSize = () => ({ entries: diffCache.size, rows: diffCacheRows });
 const fromLines = (lines: Line[]): Rich[] => lines.map((l) => rich(l.text, l.tone));
 
 // ---- 1st row below the tabs ----
@@ -310,10 +391,14 @@ function listing(s: State, tab: GitTab): Listing {
             const room = withStats ? width - displayWidth(stats) - 1 : width;
             const shown = fitSegs(left, Math.max(1, room));
             const gap = Math.max(withStats ? 1 : 0, width - segsWidth(shown) - (withStats ? displayWidth(stats) : 0));
+            // The path as drawn: after `[ ] M ` (6 cells), cut to fit. It must show at least one
+            // real character, not only `…`, before `[ ]` may write.
+            const drawn = segsText(shown).slice(`${fileMark(f)} ${fileCode(f)} `.length);
+            const readable = /[^\s…]/u.test(drawn);
             return {
               segs: [...shown, ...(withStats ? [seg(' '.repeat(gap)), seg(`+${f.additions ?? 0}`, green), seg(` -${f.deletions ?? 0}`, red)] : [])],
               // Only a fully drawn `[ ]` next to an identifiable file is a button.
-              check: width >= CHECK_MIN,
+              check: width >= CHECK_MIN && readable,
             };
           },
         };
@@ -408,7 +493,9 @@ function cleanOverview(s: State): Rich[] {
 
 function pane(s: State, width: number): Pane {
   const g = s.git;
-  const p = g.preview;
+  // Only a preview of what is selected now: an older file's or commit's diff is never shown
+  // under the current title.
+  const p = g.preview && g.preview.key === s.previewKey() ? g.preview : undefined;
   if (g.tab === 'changes') {
     const st = g.status;
     if (!st) return { title: '未暂存改动', body: [rich(g.errors.changes ?? '正在读取 Git 状态…', dim)] };
@@ -435,7 +522,7 @@ function pane(s: State, width: number): Pane {
     if (!p?.data) body.push(rich(p?.error ?? '正在读取差异…', p?.error ? gold : dim));
     else {
       body.push({ segs: [seg(`+${p.data.stats.additions}`, green), seg(`  −${p.data.stats.deletions}`, red)] });
-      body.push(...diffRows(p.key, p.data.diff, width, [f.path, ...(f.orig_path ? [f.orig_path] : [])]));
+      for (const r of diffRows(p.key, p.data.diff, width, [f.path, ...(f.orig_path ? [f.orig_path] : [])])) body.push(r);
       if (p.data.truncated) body.push(rich('差异已截短', gold));
     }
     return {
@@ -492,7 +579,7 @@ function pane(s: State, width: number): Pane {
   body.push(rich(''));
   if (!p?.data) body.push(rich(p?.error ?? '正在读取差异…', p?.error ? gold : dim));
   else {
-    body.push(...diffRows(p.key, p.data.diff, width, (p.data.files_changed ?? []).map((x) => x.path)));
+    for (const r of diffRows(p.key, p.data.diff, width, (p.data.files_changed ?? []).map((x) => x.path))) body.push(r);
     if (p.data.truncated) body.push(rich('差异已截短', gold));
   }
   return { title: '提交详情', head: [{ segs: [seg(c.short_hash, hashTone), seg(` ${c.subject}`, cyan)] }], body };
@@ -608,7 +695,9 @@ function drawPane(s: State, out: string[][], box: Box, color: boolean) {
   const g = s.git;
   const tone = box.focus ? focusBorder : restBorder;
   const inner = Math.max(0, box.w - 2);
-  const p = pane(s, inner);
+  // No room inside the frame: never build (or wrap) the preview body at all.
+  const p: Pane = inner > 0 ? pane(s, inner) : { title: '', body: [] };
+  if (inner <= 0) g.diffScroll = 0;
   const head = p.head ?? [];
   const view = Math.max(0, box.h - 2 - head.length);
   const body = p.body;

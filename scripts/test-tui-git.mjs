@@ -1493,19 +1493,29 @@ function gate(api, name) {
   await click(s, rowA.check.x + 1, rowA.check.y);
   assert.equal(api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length, before, 'focused stale checkbox: 0 writes');
   // A file row whose index is now a group header: refused, never a whole-group write.
-  render(s, 120, 18);
-  const fileRow = s.git.rows.find((r) => r.tab === 'changes' && s.gitChanges[r.index]?.kind === 'file' && r.index > 0);
-  api.external({ files: (fs) => fs.map((f) => (f.path === 'src/api.ts' ? { ...f, modules: [mod('scan', '代码感知')] } : f)) });
+  // One module with a/b/c (rows: group, a, b, c); the drawn row is index 2 (b). Then b and c
+  // move to another module, so index 2 becomes that module's group header.
+  const abc = (m) => ['a', 'b', 'c'].map((n) => file(`src/${n}.ts`, { working: 'M', unstaged: true, modules: [mod(m[n], m[n] === 'api' ? '接口层' : '代码感知')] }));
+  api.external({ files: () => abc({ a: 'api', b: 'api', c: 'api' }) });
   await s.refreshGit();
-  if (s.gitChanges[fileRow.index]?.kind === 'group') {
-    await click(s, fileRow.check.x + 1, fileRow.check.y);
-    assert.equal(api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length, before, 'file→group: 0 writes');
-  }
+  render(s, 120, 18);
+  const fileRow = s.git.rows.find((r) => r.tab === 'changes' && r.index === 2);
+  assert.equal(s.gitChanges[2].kind, 'file');
+  assert.equal(s.gitChanges[2].file.path, 'src/b.ts');
+  assert(fileRow?.check, 'index 2 drawn with a checkbox');
+  api.external({ files: () => abc({ a: 'api', b: 'scan', c: 'scan' }) });
+  await s.refreshGit();
+  assert.equal(s.gitChanges[2].kind, 'group', 'index 2 is now a group header');
+  const groupWrites = api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length;
+  await click(s, fileRow.check.x + 1, fileRow.check.y);
+  assert.equal(api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length, groupWrites, 'file→group: 0 writes');
+  assert.match(s.notice, /列表已更新/);
   // After a redraw the same click works.
   render(s, 120, 18);
   const fresh = s.git.rows.find((r) => r.tab === 'changes' && r.check && s.gitChanges[r.index].file.unstaged);
+  const stagesBefore = api.calls.filter((c) => c[0] === 'stage').length;
   await click(s, fresh.check.x + 1, fresh.check.y);
-  assert.equal(api.calls.filter((c) => c[0] === 'stage').length, 1, 'fresh click writes once');
+  assert.equal(api.calls.filter((c) => c[0] === 'stage').length, stagesBefore + 1, 'fresh click writes once');
   // Branches: a row drawn as main@abc is refused once its HEAD moved; Enter needs the same target.
   await press(s, 'b');
   render(s, 120, 18);
@@ -1797,6 +1807,277 @@ function gate(api, name) {
   await wheel(s, box.x + 3, box.y + 1);
   assert.equal(s.git.index.branches, sel, 'wheel over the status box moves nothing');
   pass('P2-2/P2-3 connection state never cut at 1..160 cols (live, reconnecting, snapshot, demo); status box ignores the wheel');
+}
+
+// ---- T-1230-09 regressions -------------------------------------------------------------------
+// Q0. 1–3 columns × long lines (4096 and 120,000 chars, ASCII and mixed) × file and commit
+// previews: no endless wrap, no stack overflow, every row within the width. Child process, 20 s.
+{
+  const { spawnSync } = await import('node:child_process');
+  const probe = `
+    const base = ${JSON.stringify(join(root, 'cli/dist/cli/tui/'))};
+    const { State } = await import(base + 'state.js');
+    const { render } = await import(base + 'render.js');
+    const { displayWidth, stripAnsi } = await import(base + 'width.js');
+    const snap = { project_id: 'p', project_name: 'p', is_demo: false, runs: [], requests: [], node_freshness: {}, boards: {} };
+    const files = [{ path: 'a.ts', index: ' ', working: 'M', staged: false, unstaged: true, untracked: false, modules: [] }];
+    const api = (diff) => ({
+      gitStatus: async () => ({ is_git: true, branch: 'main', head: 'h', detached: false, ahead: 0, behind: 0, staged_count: 0, unstaged_count: 1, untracked_count: 0, files }),
+      gitDiff: async (t) => ({ path: t.path ?? '', commit: t.commit, truncated: false, has_changes: true, stats: { additions: 1, deletions: 0 }, files_changed: t.commit ? [{ path: 'a.ts', status: 'M', additions: 1, deletions: 0 }] : undefined, diff }),
+      gitBranches: async () => ({ is_git: true, current: 'main', branches: [], worktrees: [] }),
+      gitLog: async () => ({ is_git: true, commits: [{ hash: 'c1', short_hash: 'c1', subject: 's', author: 'a', relative_time: 'now', files: ['a.ts'], modules: [] }] }),
+      file: async () => ({}),
+    });
+    let frames = 0;
+    for (const body of ['x'.repeat(4096), 'x'.repeat(120000), '甲' + 'x'.repeat(120000)])
+      for (const kind of ['file', 'commit']) {
+        const s = new State(snap, api('@@ -0,0 +1 @@\\n+' + body), 'arch');
+        await s.handle({ text: '4' });
+        if (kind === 'commit') await s.handle({ text: 'l' });
+        for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+        for (const w of [1, 2, 3])
+          for (const color of [false, true]) {
+            const rows = render(s, w, 18, color);
+            for (const r of rows) if (displayWidth(stripAnsi(r)) > w) throw new Error('over ' + w + ': ' + stripAnsi(r));
+            frames++;
+          }
+      }
+    console.log(frames);`;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { timeout: 20000, encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(Number(run.stdout.trim()), 3 * 2 * 3 * 2);
+  pass('Q0 1–3 cols × 4096 / 120,000-char ASCII and mixed lines × file and commit previews: no hang, no stack overflow, within bounds (child, 20 s)');
+}
+
+// Q1. A preview whose read was dropped by a round change is read again; a write that failed
+// while the first lists were loading restarts them. Never a permanent loading text.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'l');
+  const gd = gate(api, 'gitDiff');
+  // j waits on the gated diff: do not await it before releasing.
+  const moving = s.handle('j');
+  await settle();
+  await press(s, '2');
+  while (gd.waiting.length) await gd.release();
+  gd.restore();
+  await moving;
+  const reads = api.calls.filter((c) => c[0] === 'diff' && c[1].commit).length;
+  await press(s, '4');
+  await settle();
+  assert(api.calls.filter((c) => c[0] === 'diff' && c[1].commit).length > reads, 'the dropped preview is read again');
+  assert.doesNotMatch(plain(s, 140, 28).join('\n'), /正在读取差异/);
+  assert.match(plain(s, 140, 28).join('\n'), /\+提交后/);
+  // First branches/log still pending, a write fails with 409: the lists are read again.
+  const api2 = fakeGit();
+  const s2 = new State(snapshot(), api2, 'arch');
+  const gb = gate(api2, 'gitBranches'), gl = gate(api2, 'gitLog');
+  api2.gitStage = async () => {
+    throw new ApiError(409, 'CONFLICT', '冲突');
+  };
+  const enter = s2.handle({ text: '4' });
+  await settle();
+  s2.git.index.changes = s2.gitChanges.findIndex((r) => r.kind === 'file' && r.file.path === 'src/watch.ts');
+  // The write fails at once; its recovery reads must not wait on the gated first round.
+  await s2.handle({ text: 's' });
+  await settle();
+  assert.match(s2.notice, /冲突/);
+  gb.restore();
+  gl.restore();
+  // The original reads land late and are dropped; the restarted ones fill the lists.
+  while (gb.waiting.length) await gb.release();
+  while (gl.waiting.length) await gl.release();
+  await enter;
+  await settle();
+  const text = plain(s2, 140, 28).join('\n');
+  assert.doesNotMatch(text, /正在读取分支|正在读取提交历史/, text);
+  assert.match(text, /\* main ✓/);
+  assert.match(text, /c0ffee0 改进代码感知/);
+  pass('Q1 a preview dropped by leaving / re-entering is read again; a 409 during the first list reads restarts them; no permanent loading text');
+}
+
+// Q2. After the log changes under the selection, the preview follows the selected commit:
+// never the new commit's title over the old commit's files or diff.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'l');
+  assert.equal(s.git.preview.key, 'c:c0ffee0000');
+  // Another branch whose history has none of the old commits.
+  api.gitLog = async (limit) => (api.calls.push(['log', limit]), { project_id: 'proj', is_git: true, commits: [{ hash: 'abcdef123456', short_hash: 'abcdef1', subject: '另一条分支的提交', author: 'Dev', relative_time: '刚刚', files: ['x.ts'], modules: [] }] });
+  const commitDiff = api.gitDiff;
+  api.gitDiff = async (t) => (t.commit === 'abcdef123456' ? { ...(await commitDiff(t)), diff: '@@ -1 +1 @@\n-新分支前\n+新分支后', files_changed: [{ path: 'x.ts', status: 'M', additions: 1, deletions: 1 }] } : commitDiff(t));
+  api.external({ branch: 'feat/tree', head: 'def5678' });
+  await s.refreshGit();
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(s.git.log.commits[s.git.index.log].hash, 'abcdef123456');
+  assert.equal(s.git.preview?.key, 'c:abcdef123456', 'preview re-read for the new selection');
+  const text = plain(s, 140, 28).join('\n');
+  assert.match(text, /abcdef1 另一条分支的提交/);
+  assert.match(text, /\+新分支后/);
+  assert.doesNotMatch(text, /\+提交后|src\/scan\.ts {2}\+1 -1/, 'old commit diff never shown');
+  // Render-time guard: a mismatched preview is never drawn.
+  s.git.preview = { key: 'c:c0ffee0000', data: { diff: '@@ -1 +1 @@\n-旧\n+旧提交的差异', files_changed: [{ path: 'old.ts', status: 'M', additions: 1, deletions: 1 }], truncated: false } };
+  const guarded = plain(s, 140, 28).join('\n');
+  assert.doesNotMatch(guarded, /旧提交的差异|old\.ts/);
+  pass('Q2 log changed under the selection: the preview is cleared and re-read for the new commit; a mismatched preview is never rendered');
+}
+
+// Q3. Enter in the commit box checks the status first: stale → no commit, message kept.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'c');
+  await s.handle({ text: 'N' });
+  api.gitStatus = async () => {
+    throw new ApiError(503, 'OFFLINE', 'offline');
+  };
+  await s.refreshGit();
+  assert.equal(s.gitStale, true);
+  await press(s, 'enter');
+  assert.equal(last(api, 'commit'), undefined, 'no commit on a stale status');
+  assert.equal(s.panel?.kind, 'commit', 'commit box stays open');
+  assert.equal(s.panel.text, 'N', 'message kept');
+  assert.match(s.notice, /已过期，未提交/);
+  // Status recovers: the same Enter commits once.
+  api.gitStatus = async () => (api.calls.push(['status']), statusOf(initialFiles()));
+  await s.refreshGit();
+  await press(s, 'enter');
+  assert.deepEqual(last(api, 'commit'), ['commit', 'N']);
+  pass('Q3 commit Enter on a stale status: no gitCommit, the box and message stay, a refresh is started; after recovery Enter commits once');
+}
+
+// Q4. 10 columns, CJK names cut to "…": no checkbox, a click only selects.
+{
+  const api = fakeGit();
+  api.external({ files: () => [file('中文文件.ts', { working: 'M', unstaged: true }), file('中文文档.ts', { working: 'M', unstaged: true })] });
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  const rows = plain(s, 10, 18);
+  const fileRows = s.git.rows.filter((r) => r.tab === 'changes' && s.gitChanges[r.index]?.kind === 'file');
+  assert(fileRows.length >= 1);
+  for (const r of fileRows) {
+    assert.match(rows[r.y], /│\[ \] M …\s*│/, rows[r.y]);
+    assert.equal(r.check, undefined, '10 cols: no checkbox hit area');
+  }
+  const writes = () => api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length;
+  const before = writes();
+  await click(s, 2, fileRows[0].y);
+  assert.equal(writes(), before, '10 cols: click on [ ] writes nothing');
+  // 11 columns shows the first character: then the box is a button again.
+  render(s, 11, 18);
+  assert(s.git.rows.some((r) => r.tab === 'changes' && r.check), '11 cols: checkbox back');
+  pass('Q4 10 cols with CJK names cut to …: no checkbox hit area and 0 writes; 11 cols shows 中… and the box works');
+}
+
+// Q5. Mixed long lines are wrapped in linear time; the cache is a true LRU of 16 entries.
+{
+  const { diffRows, diffCacheSize } = await import('../cli/dist/cli/tui/gitView.js');
+  const mixed = `@@ -0,0 +1 @@\n+甲${'x'.repeat(120000)}`;
+  let t = performance.now();
+  const rows = diffRows('q5', mixed, 72);
+  const cold = performance.now() - t;
+  t = performance.now();
+  diffRows('q5', mixed, 50);
+  const resize = performance.now() - t;
+  assert(cold < 300 && resize < 300, `mixed line: cold ${cold.toFixed(0)} ms, resize ${resize.toFixed(0)} ms`);
+  // Rows are whole: the CJK character is kept in one piece and no row exceeds the width.
+  assert.equal(rows[1].segs.map((x) => x.text).join('').slice(0, 2), '+甲');
+  for (const r of rows) assert(displayWidth(r.segs.map((x) => x.text).join('')) <= 72);
+  // LRU: fill 16, touch the first, add one more: the first stays, the second is evicted.
+  for (let i = 0; i < 20; i++) diffRows(`lru-${i}`, `@@ -1 +1 @@\n-${i}\n+${i}`, 40);
+  assert(diffCacheSize().entries <= 16, `entries ${diffCacheSize().entries}`);
+  for (let i = 0; i < 16; i++) diffRows(`k-${i}`, '@@ -1 +1 @@\n-a\n+b', 40);
+  const firstRows = diffRows('k-0', '@@ -1 +1 @@\n-a\n+b', 40);
+  diffRows('k-new', '@@ -1 +1 @@\n-a\n+b', 40);
+  assert.equal(diffRows('k-0', '@@ -1 +1 @@\n-a\n+b', 40), firstRows, 'recently used entry kept');
+  assert.equal(diffCacheSize().entries, 16);
+  console.log(`  perf: mixed 120 KiB line cold ${cold.toFixed(1)} ms, resize ${resize.toFixed(1)} ms`);
+  pass('Q5 mixed (+甲 + 120k x) line wraps in linear time cold and after resize; diff cache is a true LRU of 16');
+}
+
+// Q6. Header paths: an exact two-sided match first, then one unambiguous rename pair.
+{
+  const { headerPath } = await import('../cli/dist/cli/tui/gitView.js');
+  const h = 'diff --git a/foo b/bar.ts b/foo b/bar.ts';
+  assert.equal(headerPath(h, ['bar.ts', 'foo b/bar.ts']), 'foo b/bar.ts');
+  assert.equal(headerPath(h, ['foo b/bar.ts', 'bar.ts']), 'foo b/bar.ts');
+  assert.equal(headerPath(h, ['bar.ts']), 'foo b/bar.ts', 'a suffix alone is not trusted; equal halves are');
+  assert.equal(headerPath('diff --git a/old.ts b/new.ts', ['new.ts', 'old.ts']), 'new.ts');
+  assert.equal(headerPath('diff --git a/x b/y', ['y']), 'a/x b/y', 'unknown pair kept as written');
+  pass('Q6 headerPath: exact two-sided match, then a unique known rename pair, else the header as written');
+}
+
+// Q7. One checkout reads branches and the log once each; a stale status on checkout Enter
+// re-reads the status so the user can recover.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'b');
+  await press(s, 'j');
+  const count = (k) => api.calls.filter((c) => c[0] === k).length;
+  const [b0, l0] = [count('branches'), count('log')];
+  await press(s, 'enter');
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(s.git.status.branch, 'feat/tree');
+  assert.equal(count('branches') - b0, 1, 'branches read once after checkout');
+  assert.equal(count('log') - l0, 1, 'log read once after checkout');
+  // Stale status: Enter refreshes the status (not only branches); after recovery checkout works.
+  const real = api.gitStatus;
+  api.gitStatus = async () => {
+    throw new ApiError(503, 'OFFLINE', 'offline');
+  };
+  await s.refreshGit();
+  assert.equal(s.gitStale, true);
+  api.gitStatus = real;
+  s.git.index.branches = s.git.branches.branches.findIndex((x) => x.name === 'main');
+  await press(s, 'enter');
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(s.gitStale, false, 'Enter re-read the status');
+  assert.equal(last(api, 'checkout')[1], 'feat/tree', 'no checkout while stale');
+  await press(s, 'enter');
+  assert.deepEqual(last(api, 'checkout'), ['checkout', 'main']);
+  pass('Q7 checkout refreshes branches and log once each; Enter on a stale status re-reads it, and the next Enter checks out');
+}
+
+// Q8. --once --view git: one 5 s budget for entering the workbench and the first preview. A
+// slower diff is drawn as loading, with a notice; a normal one is drawn in full.
+{
+  const { spawnSync } = await import('node:child_process');
+  const script = (ms) => `
+    const base = ${JSON.stringify(join(root, 'cli/dist/cli/tui/'))};
+    const client = await import(base + 'client.js');
+    const later = (v, t) => new Promise((r) => setTimeout(() => r(v), t));
+    const files = [{ path: 'a.ts', index: ' ', working: 'M', staged: false, unstaged: true, untracked: false, modules: [] }];
+    Object.assign(client.Client.prototype, {
+      boards: async () => ({ project_id: 'p', project_name: 'p', is_demo: false, runs: [], requests: [], node_freshness: {}, boards: {} }),
+      gitStatus: async () => ({ is_git: true, branch: 'main', head: 'h', detached: false, ahead: 0, behind: 0, staged_count: 0, unstaged_count: 1, untracked_count: 0, files }),
+      gitDiff: (t) => later({ path: t.path, truncated: false, stats: { additions: 1, deletions: 1 }, diff: '@@ -1 +1 @@\\n-a\\n+b' }, ${ms}),
+      gitBranches: async () => ({ is_git: true, current: 'main', branches: [], worktrees: [] }),
+      gitLog: async () => ({ is_git: true, commits: [] }),
+    });
+    const { runTui } = await import(base + 'index.js');
+    const t = Date.now();
+    await runTui(1, 'p', { once: true, view: 'git', width: 80, height: 14 });
+    process.stderr.write('ELAPSED ' + (Date.now() - t));
+    process.exit(0);`;
+  const run = (ms) => spawnSync(process.execPath, ['--input-type=module', '-e', script(ms)], { timeout: 15000, encoding: 'utf8' });
+  const slow = run(5300);
+  assert.ifError(slow.error);
+  const elapsed = Number(/ELAPSED (\d+)/.exec(slow.stderr)[1]);
+  assert(elapsed >= 4900 && elapsed < 5400, `slow diff: ${elapsed} ms`);
+  assert.match(slow.stdout, /5 秒内未全部读到/);
+  assert.doesNotMatch(slow.stdout, /\x1b/);
+  const fast = run(100);
+  assert.match(fast.stdout, /\+b/);
+  assert.doesNotMatch(fast.stdout, /5 秒内未全部读到|正在读取差异/);
+  pass(`Q8 --once --view git: one 5 s budget (slow diff returned after ${elapsed} ms with a notice), a normal diff is drawn in full`);
 }
 
 // 12. 7 banned terms: 0 in TUI sources, the built TUI and the CLI entry.

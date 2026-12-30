@@ -151,6 +151,10 @@ export class State {
   private listToken: Record<'branches' | 'log', number> = { branches: 0, log: 0 };
   /** Lists being read now: a second read in the same round waits for the first. */
   private listLoad: Partial<Record<'branches' | 'log', Promise<void>>> = {};
+  /** The branches + log refresh running now, with the round and write count it started in. */
+  private listRefresh?: { id: string; load: Promise<unknown> };
+  /** Successful and failed writes so far: a refresh started before a write is not shared after it. */
+  private writes = 0;
   /** Entering or leaving the workbench, or disposing, ends a round: its late replies are dropped. */
   private gitRound = 0;
   /** The preview read in flight, so a one-frame render can wait for it. */
@@ -331,7 +335,10 @@ export class State {
   private switchTo(view: View): Promise<void> | undefined {
     this.resetCamera();
     // Leaving the workbench ends its round: late list and preview replies are dropped.
-    if (this.view === 'git' && view !== 'git') this.gitRound++;
+    if (this.view === 'git' && view !== 'git') {
+      this.gitRound++;
+      if (this.git.preview && this.git.preview.data === undefined && !this.git.preview.error) this.git.preview = undefined;
+    }
     this.view = view;
     this.stack = [];
     this.reviewId = this.activeRun = undefined;
@@ -938,7 +945,12 @@ export class State {
    * Waits for the preview being read (for `--once`): the selected diff or commit is in the
    * frame instead of its loading text. Gives up after `timeout` ms; never throws.
    */
+  /** A preview read is still running (for the one-frame notice). */
+  get previewPending() {
+    return !!this.previewLoad;
+  }
   async settlePreview(timeout = 5000) {
+    if (timeout <= 0) return;
     for (let i = 0; i < 3 && this.previewLoad; i++) {
       const load = this.previewLoad;
       let timer: NodeJS.Timeout | undefined;
@@ -1028,6 +1040,8 @@ export class State {
     const g = this.git;
     g.diffScroll = 0;
     const round = ++this.gitRound;
+    // A placeholder from an earlier round has no read behind it any more.
+    if (g.preview && g.preview.data === undefined && !g.preview.error) g.preview = undefined;
     if (!this.gitApi.gitStatus) g.errors.changes = unsupported;
     // Every left panel is on screen at once: start status, branches and log together, and
     // redraw as each one lands (a click must never act on a list the screen does not show).
@@ -1035,9 +1049,19 @@ export class State {
     await Promise.all([status, this.refreshLists()]);
     if (round === this.gitRound && this.view === 'git') await this.loadPreview();
   }
-  /** Re-reads branches and the log of the current round, concurrently. */
-  private refreshLists() {
-    return Promise.all([this.loadTab('branches', true), this.loadTab('log', true)]);
+  /**
+   * Re-reads branches and the log, concurrently. Callers of the same round and token share one
+   * refresh (a write's own refresh and a moved-HEAD refresh never read twice).
+   */
+  private refreshLists(): Promise<unknown> {
+    // Only a refresh still running, started in this round with no write since, is shared.
+    const id = `${this.gitRound}:${this.writes}`;
+    if (this.listRefresh?.id === id) return this.listRefresh.load;
+    const load: Promise<unknown> = Promise.all([this.loadTab('branches', true), this.loadTab('log', true)]).finally(() => {
+      if (this.listRefresh?.load === load) this.listRefresh = undefined;
+    });
+    this.listRefresh = { id, load };
+    return load;
   }
   /**
    * Reads one list. Requests of the same round are shared; only the latest reply of the
@@ -1080,6 +1104,12 @@ export class State {
         g.log = data;
         const kept = hash === undefined ? -1 : data.commits.findIndex((c) => c.hash === hash);
         g.index.log = kept >= 0 ? kept : Math.min(g.index.log, Math.max(0, data.commits.length - 1));
+        // Another commit is selected now: its title must never sit over the old commit's diff.
+        const now = data.commits[g.index.log]?.hash;
+        if (now !== hash && this.view === 'git' && g.tab === 'log') {
+          g.preview = undefined;
+          void this.loadPreview();
+        }
       }
       g.epoch++;
       delete g.errors[tab];
@@ -1111,8 +1141,10 @@ export class State {
   private loadPreview(): Promise<void> {
     if (this.view !== 'git') return Promise.resolve();
     const g = this.git;
-    // A read of the same preview is already running: share it (a one-frame render waits on it).
-    if (this.previewLoad && g.preview && !g.preview.data && !g.preview.error && g.preview.key === this.previewKey())
+    // A read of the same preview is already running in this round: share it (a one-frame
+    // render waits on it).
+    const p = g.preview;
+    if (this.previewLoad && p && p.round === this.gitRound && p.data === undefined && !p.error && p.key === this.previewKey())
       return this.previewLoad;
     const load = this.readPreview().finally(() => {
       if (this.previewLoad === load) this.previewLoad = undefined;
@@ -1121,7 +1153,7 @@ export class State {
     return load;
   }
   /** The key the selected item's preview would be read under, if it has one. */
-  private previewKey() {
+  previewKey() {
     const g = this.git;
     if (g.tab === 'changes') {
       const row = this.selectedChange();
@@ -1159,10 +1191,12 @@ export class State {
       g.preview = undefined;
       return;
     }
-    // A loaded preview is reused; a failed one is retried. Commits are keyed by full hash.
-    if (g.preview?.key === key && !g.preview.error) return;
+    // Reuse only a preview that has its data. A failed one is retried; a placeholder whose read
+    // was dropped (another round) is read again. Commits are keyed by full hash.
+    if (g.preview?.key === key && g.preview.data !== undefined && !g.preview.error) return;
+    if (g.preview?.key === key && g.preview.round === round && this.previewLoad && g.preview.data === undefined && !g.preview.error) return;
     g.diffScroll = 0;
-    const preview: NonNullable<typeof g.preview> = { key, staged };
+    const preview: NonNullable<typeof g.preview> = { key, staged, round };
     g.preview = preview;
     if (!load) {
       preview.error = '项目服务暂不支持查看提交差异';
@@ -1301,13 +1335,15 @@ export class State {
         // An out-of-date list may name a branch that moved, or think another one is current.
         if (g.stale.branches || this.gitStale) {
           this.notice = '分支列表可能已过期，正在刷新，请刷新后再切换';
-          void this.loadTab('branches', true).then(() => this.changed?.());
+          // Status first (a failed one blocks every write), then the lists.
+          void (this.gitStale ? this.refreshGit() : Promise.resolve())
+            .then(() => (g.stale.branches ? this.loadTab('branches', true) : undefined))
+            .then(() => this.changed?.());
         } else if (b.current) this.notice = `已在分支 ${b.name} 上`;
         else
           await this.gitWrite(
             (api) => api.gitCheckout?.call(this.api, b.name),
             `已切换到分支 ${b.name}`,
-            () => this.loadTab('branches'),
           );
         return true;
       }
@@ -1468,7 +1504,7 @@ export class State {
     return this.gitWrite(
       (api) => api.gitPush?.call(this.api, { expected_branch: p.branch, expected_head: p.head }),
       `已推送 ${p.branch}`,
-      () => this.loadTab('branches'),
+      undefined,
       true,
     );
   }
@@ -1492,6 +1528,7 @@ export class State {
     }
     const panel = this.panel;
     this.writing = true;
+    this.writes++;
     // Writes start a new round of list reads: replies to older ones are dropped.
     this.listToken.branches++;
     this.listToken.log++;
@@ -1524,9 +1561,19 @@ export class State {
       if (panel?.kind === 'confirm' && panel === this.panel) this.show();
       await this.refreshGit();
       this.notice = notice;
+      // The write invalidated list reads still in flight. A list that never arrived would stay
+      // "loading" forever: read it again.
+      this.restartMissingLists();
     } finally {
       this.writing = false;
     }
+  }
+  /** Re-reads branches or the log when neither data nor an error is on screen for them. */
+  private restartMissingLists() {
+    if (this.view !== 'git') return;
+    const g = this.git;
+    const missing = (['branches', 'log'] as const).filter((t) => !(t === 'branches' ? g.branches : g.log) && !g.errors[t]);
+    if (missing.length) void Promise.all(missing.map((t) => this.loadTab(t, true))).then(() => this.changed?.());
   }
   /** Background reads after a write. A failure here is a read failure, never a failed write. */
   private async afterWrite(after?: () => Promise<unknown>) {
@@ -1566,6 +1613,13 @@ export class State {
       const message = p.text.trim();
       if (!message) {
         this.notice = '请输入提交说明';
+        return;
+      }
+      // The status may have gone out of date while the box was open: keep the message, refresh,
+      // and let the user press Enter again once the status is current. Never committed blind.
+      if (this.gitStale || !this.git.status) {
+        this.notice = 'Git 状态已过期，未提交；正在刷新，说明已保留，请稍后再按 Enter';
+        void this.refreshGit().then(() => this.changed?.());
         return;
       }
       return this.gitWrite((api) => api.gitCommit?.call(this.api, message), '已提交');

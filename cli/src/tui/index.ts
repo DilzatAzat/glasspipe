@@ -22,9 +22,15 @@ export async function runTui(port: number, id: string, options: Options) {
     if (options.once) {
       // One frame: read the Git status (badge, card marks, workbench) before drawing.
       if (state.view === 'git') {
-        await state.handle({ text: '4' }).catch(() => {});
-        // The frame shows the selected diff, not its loading text (bounded wait).
-        await state.settlePreview(5000);
+        // Entering the workbench and its first preview share one 5 s budget; whatever has not
+        // arrived by then is drawn as loading and the frame says so.
+        const started = Date.now();
+        let timer: NodeJS.Timeout | undefined;
+        const late = new Promise<'late'>((r) => (timer = setTimeout(() => r('late'), 5000)));
+        const entered = await Promise.race([state.handle({ text: '4' }).then(() => 'ok' as const, () => 'ok' as const), late]);
+        if (entered === 'ok') await state.settlePreview(Math.max(0, 5000 - (Date.now() - started)));
+        clearTimeout(timer);
+        if (entered === 'late' || state.previewPending) state.notice = 'Git 数据 5 秒内未全部读到，部分内容仍在读取';
       } else await state.refreshGit();
       stdout.write(render(state, ...size()).join('\n') + '\n');
       state.dispose();
