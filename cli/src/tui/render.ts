@@ -1,4 +1,5 @@
-import { badges, labels, marks, status, track, views } from './model.js';
+import { badges, drift, driftLabels, driftSummary, driftText, labels, marks, nodeKey, status, syncPrompt, track, views } from './model.js';
+import { gitTabLabels, gitTabs } from './git.js';
 import type { State } from './state.js';
 import { displayWidth, stripAnsi } from './width.js';
 import { clamp, cyan, dim, fit, gold, green, line, paint, pad, red, selected, wrap, type Line } from './paint.js';
@@ -26,7 +27,14 @@ function detail(s: State, width: number): Line[] {
     const add = (value?: string, tone?: string) => {
       if (value) result.push(...wrap(value, width, tone));
     };
-    add(badges(data, board, node), gold);
+    // Drift goes first: the rest of the card may describe code that is no longer there.
+    const d = drift(data, board, node);
+    if (d) {
+      const reason = data.node_freshness[nodeKey(board, node)]?.reason;
+      add(`${d === 'missing' ? '!' : '△'} ${driftLabels[d]}${reason ? ' · ' + reason : ''}`, d === 'missing' ? red : gold);
+      add(`同步：在 AI 对话里说「${syncPrompt}」`, dim);
+    }
+    add(badges(data, board, node, false), gold);
     const task = s.review ?? marks(data, board, node)[0];
     if (task) {
       add(`${task.id} · ${task.state === 'review' ? '待确认' : '待办'}  ${task.instruction}`, gold);
@@ -222,9 +230,31 @@ function header(s: State, width: number, color: boolean) {
   return text;
 }
 
+/**
+ * Live drift for the context strip, longest form that fits: `⚠ 1 源码缺失 · 2 源码已变`, then
+ * `⚠ 缺1 变2`, then `⚠3`. `reserve(i)` is the room candidate i must leave to the left side.
+ */
+function driftWarn(s: State, room: number, reserve: (i: number) => number) {
+  const d = driftSummary(s.data);
+  const full = driftText(d);
+  if (!full) return { text: '', tone: undefined as string | undefined };
+  const short = `⚠${d.missing ? ` 缺${d.missing}` : ''}${d.stale ? ` 变${d.stale}` : ''}`;
+  const tiny = `⚠${d.missing + d.stale}`;
+  const text = [full, short, tiny].find((t, i) => displayWidth(t) + 1 + reserve(i) <= room) ?? '';
+  return { text: text && ' ' + text, tone: d.missing ? red : gold };
+}
+
 function context(s: State, width: number, arrows: string, color: boolean) {
   s.backButton = undefined;
-  if (s.view === 'git') return gitContext(s, width, color);
+  if (s.view === 'git') {
+    // Git keeps its sub-tabs (actions) first; the drift summary takes the room after them
+    // and the per-tab counts give way.
+    const tabs = displayWidth(gitTabs.map((t) => `[${gitTabLabels[t]}]`).join(' '));
+    // Only the tiny `⚠N` may take room from the last sub-tab (still reachable with Tab).
+    const warn = driftWarn(s, width, (i) => (i < 2 ? tabs : 0));
+    const strip = gitContext(s, width - displayWidth(warn.text), color);
+    return strip + paint(warn.text, warn.tone, color);
+  }
   let text: string;
   if (s.stack.length > 1) {
     s.backButton = { x: 0, y: 1, width: 2, height: 1 };
@@ -245,7 +275,19 @@ function context(s: State, width: number, arrows: string, color: boolean) {
   }
   // In an 18-row strip a dim arrow is easy to miss: label the overflow and highlight it.
   const right = fit(arrows && width >= 72 ? `[滚动 ${arrows}]` : arrows, width);
-  return paint(pad(text, width - displayWidth(right)), dim, color) + paint(right, arrows ? gold : dim, color);
+  // Live drift sits just left of the scroll hint. It comes before the descriptive text: the
+  // text is cut first, then the summary turns compact. The back button (`← `) always stays.
+  const room = width - displayWidth(right);
+  const gap = right ? 2 : 0;
+  const textW = displayWidth(text);
+  const keep = s.backButton ? 2 : 0;
+  const warn = driftWarn(s, room - gap, (i) => Math.max(keep, Math.min([12, 4, 0][i], textW)));
+  const warnText = warn.text && warn.text + ' '.repeat(gap);
+  return (
+    paint(pad(text, room - displayWidth(warnText)), dim, color) +
+    paint(warnText, warn.tone, color) +
+    paint(right, arrows ? gold : dim, color)
+  );
 }
 
 function keyHints(s: State, width: number) {

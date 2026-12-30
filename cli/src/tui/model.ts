@@ -97,10 +97,17 @@ export interface Snapshot {
   runs: Run[];
   requests: Mark[];
   index_state?: string;
-  node_freshness: Record<string, { state: string; baseline_commit?: string; resolved_anchors: Source[] }>;
+  node_freshness: Record<string, Freshness>;
   live_activity?: {
     node_matches: Record<string, { is_actively_touched?: boolean; dirty_files: string[] }>;
   } | null;
+}
+export interface Freshness {
+  state: string;
+  /** Why the server classified the node this way, e.g. 源码路径不存在：src/a.ts. */
+  reason?: string;
+  baseline_commit?: string;
+  resolved_anchors: Source[];
 }
 export interface Hit {
   board_id?: string;
@@ -200,12 +207,52 @@ export function marks(s: Snapshot, board: Board, node: Step) {
 export function planned(s: Snapshot, b: Board, n: Step) {
   return n.planned || s.node_freshness[nodeKey(b, n)]?.state === 'planned';
 }
-export function badges(s: Snapshot, b: Board, n: Step) {
+/** Drift as the live-sync hook sees it: planned and unverified nodes never count. */
+export type Drift = 'missing' | 'stale';
+export function drift(s: Snapshot, b: Board, n: Step): Drift | undefined {
+  if (s.is_demo || n.planned) return undefined;
+  const state = s.node_freshness?.[nodeKey(b, n)]?.state;
+  return state === 'missing' || state === 'stale' ? state : undefined;
+}
+export const driftLabels: Record<Drift, string> = { missing: '源码缺失', stale: '源码已变' };
+export const syncPrompt = '用 Glasspipe check_drift 并把看板同步到最新源码';
+export interface DriftSummary {
+  missing: number;
+  stale: number;
+  ok: number;
+  /** First drifted node in board order, missing before stale. */
+  first?: { board: Board; node: Step };
+}
+export function driftSummary(s: Snapshot): DriftSummary {
+  const out: DriftSummary = { missing: 0, stale: 0, ok: 0 };
+  if (s.is_demo) return out;
+  let firstStale: DriftSummary['first'];
+  for (const board of Object.values(s.boards))
+    for (const node of board.nodes) {
+      const d = drift(s, board, node);
+      if (d === 'missing') {
+        out.missing += 1;
+        out.first ??= { board, node };
+      } else if (d === 'stale') {
+        out.stale += 1;
+        firstStale ??= { board, node };
+      } else if (!node.planned && s.node_freshness?.[nodeKey(board, node)]?.state === 'ok') out.ok += 1;
+    }
+  out.first ??= firstStale;
+  return out;
+}
+/** `⚠ 12 源码缺失 · 46 源码已变`, or '' when nothing drifted. */
+export function driftText(d: DriftSummary) {
+  const parts = [d.missing && `${d.missing} 源码缺失`, d.stale && `${d.stale} 源码已变`].filter(Boolean);
+  return parts.length ? `⚠ ${parts.join(' · ')}` : '';
+}
+export function badges(s: Snapshot, b: Board, n: Step, withDrift = true) {
   const key = nodeKey(b, n);
   const live = s.live_activity?.node_matches[key];
   const tasks = marks(s, b, n);
   return [
     planned(s, b, n) ? '规划中' : '',
+    ((d) => (d && withDrift ? driftLabels[d] : ''))(drift(s, b, n)),
     n.state_effect === 'return'
       ? `↺ 回到${n.return_target || '上一步'}`
       : n.state_effect === 'inline'

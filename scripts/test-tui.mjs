@@ -657,6 +657,83 @@ async function liveFocus(snapshot, api) {
   );
 }
 
+// V1.6 (docs/CONTRACT.md §11.5): drift summary in the context strip, exact reason in the detail.
+async function driftViews(snapshot, api) {
+  const data = structuredClone(snapshot);
+  data.node_freshness = {
+    'live:a': { state: 'missing', reason: '源码路径不存在：web/src/Entry.tsx', resolved_anchors: [] },
+    'live:b': { state: 'stale', reason: '基线 abc1234 之后源码已改动', resolved_anchors: [] },
+    'journey:login': { state: 'stale', reason: '工作区未提交改动', resolved_anchors: [] },
+    'journey:home': { state: 'planned', reason: '规划中 · 尚未绑定源码', resolved_anchors: [] },
+    'form:save': { state: 'unverified', reason: '未关联源码', resolved_anchors: [] },
+  };
+  const s = new State(data, api, 'arch');
+  s.connected = true;
+  const strip = (w) => stripAnsi(render(s, w, 20)[1]);
+  assert.match(strip(140), /⚠ 1 源码缺失 · 2 源码已变/, strip(140));
+  assert.match(strip(56), /⚠ 1 源码缺失 · 2 源码已变/, strip(56));
+  // The summary outranks the descriptive text: at 40 the full form still fits, at 30 the compact one.
+  assert.match(strip(40), /⚠ 1 源码缺失 · 2 源码已变/, strip(40));
+  assert.match(strip(30), /⚠ 缺1 变2/, strip(30));
+  for (const w of [140, 56, 48, 40]) assert.match(strip(w), / ⚠/, `summary keeps a space before it at ${w}`);
+  for (const w of [140, 100, 80, 56, 48, 30]) bounds(render(s, w, 20, true), w, 20);
+  // The summary is red while anything is missing.
+  assert(render(s, 140, 20, true)[1].includes('\x1b[31m ⚠ 1 源码缺失'));
+  // Detail of the missing card: the exact reason and how to sync, before everything else.
+  await press(s, 'd');
+  let text = render(s, 120, 30).map(stripAnsi).join('\n');
+  assert.match(text, /! 源码缺失 · 源码路径不存在：web\/src\/Entry\.tsx/, text);
+  assert.match(text, /用 Glasspipe check_drift 并把看板同步到最新源码/);
+  // The drift line comes right after the title (wrapped title lines included).
+  const body = text.split('\n').slice(text.split('\n').findIndex((l) => l.includes('╭─ 详情')) + 1);
+  assert.match(body[0], /│ 入口 /, text);
+  assert.match(body[1], /│ ! 源码缺失 · /, text);
+  assert.match(body[2], /│ 同步：/, text);
+  await press(s, 'esc');
+  await press(s, 'right');
+  assert.equal(s.row?.node?.id, 'b');
+  await press(s, 'd');
+  text = render(s, 120, 30).map(stripAnsi).join('\n');
+  assert.match(text, /△ 源码已变 · 基线 abc1234 之后源码已改动/, text);
+  frames(s, /源码已变/);
+  await press(s, 'esc');
+  // Footer summary names the drift of the selected card too.
+  assert.match(stripAnsi(render(s, 140, 20).at(-1)), /源码已变/);
+  // All four views carry the summary, longest form that fits, compact before it disappears.
+  // The descriptive text is cut first; displayWidth stays within cols at every width.
+  for (const v of ['work', 'journey', 'arch', 'git']) {
+    const vs = new State(structuredClone(data), api, v);
+    vs.connected = true;
+    const line = (w) => stripAnsi(render(vs, w, 20)[1]);
+    assert.match(line(140), /⚠ 1 源码缺失 · 2 源码已变/, `${v} @140: ${line(140)}`);
+    if (v !== 'git') {
+      for (const w of [56, 40, 30, 28, 26, 24, 20, 16, 12, 10])
+        assert.match(line(w), /⚠( 1 源码缺失 · 2 源码已变| 缺1 变2|3)/, `${v} @${w}: ${JSON.stringify(line(w))}`);
+      assert.match(line(28), /⚠ 缺1 变2/, `${v} @28 keeps the compact counts: ${line(28)}`);
+    } else {
+      // Git keeps its sub-tabs ([变更] [分支] [日志], 20 cells); the summary follows them.
+      for (const w of [80, 56, 40, 30, 26, 24, 16, 10]) assert.match(line(w), /⚠( 1 源码缺失 · 2 源码已变| 缺1 变2|3)/, `git @${w}: ${JSON.stringify(line(w))}`);
+      assert.match(line(56), /^\[变更\] \[分支\] \[日志\].*⚠ 1 源码缺失 · 2 源码已变$/, `git @56: ${line(56)}`);
+      assert.match(line(30), /^\[变更\] \[分支\] \[日志\].*⚠ 缺1 变2$/, `git @30: ${line(30)}`);
+      assert.match(line(24), /^\[变更\] \[分支\] \[日志\].*⚠3$/, `git @24 falls back to the total: ${line(24)}`);
+    }
+    for (let w = 1; w <= 160; w++) {
+      for (const color of [false, true]) {
+        const out = render(vs, w, 20, color);
+        for (const row of out) assert(displayWidth(stripAnsi(row)) <= w, `${v} @${w} color=${color}: ${JSON.stringify(stripAnsi(row))}`);
+      }
+    }
+  }
+  // Clean projects and the demo show nothing.
+  const clean = new State({ ...structuredClone(snapshot), node_freshness: {} }, api, 'arch');
+  assert.doesNotMatch(stripAnsi(render(clean, 140, 20)[1]), /⚠/);
+  const demo = new State({ ...data, is_demo: true }, api, 'arch');
+  assert.doesNotMatch(render(demo, 140, 20).map(stripAnsi).join('\n'), /⚠|源码缺失|源码已变|!缺失|△变动/);
+  await press(demo, 'd');
+  assert.doesNotMatch(render(demo, 120, 30).map(stripAnsi).join('\n'), /源码缺失|check_drift/);
+  pass('drift: context summary, red tone, exact reason and sync hint in detail, nothing on clean or demo');
+}
+
 async function panelsAndTree(snapshot, api) {
   const data = structuredClone(snapshot);
   data.boards.live.nodes[0].child_board_id = 'form';
@@ -1135,6 +1212,7 @@ async function units() {
   await interactions(snapshot, api);
   await liveFocus(snapshot, api);
   await panelsAndTree(snapshot, api);
+  await driftViews(snapshot, api);
   await originalText(snapshot, api);
   await shellPolish(snapshot, api);
   await clientLimits(snapshot);

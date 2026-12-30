@@ -61,7 +61,8 @@
   --tone: var(--green);
   --tint: #e7f7f0;
 }
-[data-tone='retry'] {
+[data-tone='retry'],
+[data-tone='stale'] {
   --tone: #945c0c;
   --tint: #fff5da;
 }

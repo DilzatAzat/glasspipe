@@ -18,6 +18,7 @@
 [![License](https://img.shields.io/badge/License-MIT-475569?style=flat-square)](https://github.com/DilzatAzat/glasspipe)
 
 <p align="center">
+  <a href="#クイックスタート">クイックスタート</a> ·
   <a href="#スクリーンショット">スクリーンショット</a> ·
   <a href="#動作環境と表示先">表示先</a> ·
   <a href="#インストール">インストール</a> ·
@@ -34,6 +35,31 @@
 Glasspipe は、実際のソースコード行に紐づいたリポジトリのインタラクティブマップを維持するツールです。ユーザーの操作フローとエラー分岐、モジュール間の構成、そして AI コーディングエージェントが今変更している箇所を一画面で確認できます。
 
 Glasspipe は普段使っている開発環境へそのまま組み込める**拡張機能・プラグイン・ターミナルクライアント**です。VS Code / Cursor のサイドバー拡張、Claude / Codex / Antigravity 向け MCP & MCP Apps プラグイン、そしてターミナル用 `glasspipe tui` として動作します。専用ブラウザや追加の LLM API キーは不要で、対象リポジトリには読み取り専用でアクセスし、状態はすべて `~/.glasspipe/` に分けて保存するためリポジトリ内にファイルを生成しません。
+
+---
+
+<h2 id="クイックスタート">クイックスタート：3 ステップでリアルタイム同期まで</h2>
+
+```bash
+# 1. CLI をインストール（Node.js 20.19+ と Git が必要）
+git clone https://github.com/DilzatAzat/glasspipe.git && cd glasspipe
+npm run install:all && npm run build:release
+TGZ=$(npm pack ./cli --pack-destination /tmp | tail -n 1) && npm install -g "/tmp/$TGZ" && rm -f "/tmp/$TGZ"
+
+# 2. AI クライアントに MCP + Skill + 同期フックを追加し、クライアントを再起動
+glasspipe setup
+
+# 3. プロジェクトで接続を確認し、マップを開く
+cd /path/to/your/project
+glasspipe doctor
+glasspipe tui
+```
+
+この 3 ステップで、マップとコードが双方向につながります（フック対応：Codex CLI・Claude Code・Antigravity。Cursor は MCP + Skill のみ）。
+- **コードが変わる → マップが更新される。** AI のターン終了時に新しいずれが初めて見つかると、`Stop` フックが同じ AI に `check_drift` を実行させ、該当カードを直してからターンを終えます。確認するのはコードとマップの更新だけで、アプリのコードは変えません。
+- **マップで依頼する → AI に見える。** カードに登録した修正依頼（`REQ-01`）は参考として次のメッセージに添付されます。AI はあなたの指示どおりに動き、明確に頼んだとき（例：「处理 REQ-01」）だけ依頼を引き受けます。
+
+`glasspipe doctor` が確認するのは設定です。同期にはサービスの起動、プロジェクトのマップ、クライアントの接続も必要で、Codex は初回起動時に新しいフックの承認を求めます。ずれたカードはすべての表示先で示され（`源码缺失` / `源码已变`）、`glasspipe drift` で一覧できます。旧バージョンからの更新はまず `glasspipe setup --dry-run` を実行してください。詳細は **[Live Sync ガイド](../guides/live-sync.md)**（[中文](../guides/zh/live-sync.md)）。
 
 ---
 
@@ -109,6 +135,7 @@ Ghostty や tmux のペイン内に 2D の構成図・フロー図・実行状�
 | **ブラウザ** *（任意）* | 全画面での確認や複数リポジトリの並列比較 | タブごとに `/?project=<id>` で分離、`⌘K` 検索、実行リプレイ | `glasspipe` |
 
 ### 詳細ガイド（English / 简体中文）
+- **[Live Sync：3 ステップ導入](../guides/live-sync.md)**（[中文](../guides/zh/live-sync.md)）
 - **[ターミナル 2D TUI & tmux 4 ペイン](../guides/terminal-tui.md)**（[中文](../guides/zh/terminal-tui.md)）
 - **[VS Code / Cursor サイドバー（.vsix）](../guides/ide-sidebar.md)**（[中文](../guides/zh/ide-sidebar.md)）
 - **[MCP Apps インラインチャット（`ui://`）](../guides/mcp-apps.md)**（[中文](../guides/zh/mcp-apps.md)）
@@ -143,6 +170,8 @@ cd /path/to/your/project
 glasspipe tui           # 現在のターミナルで 2D TUI を開く
 glasspipe tui --once    # 1 フレーム出力して終了（スクリプトや非 TTY 向け）
 glasspipe               # 任意：ブラウザで開く
+glasspipe doctor        # サービス・各クライアント・このプロジェクトのマップを確認
+glasspipe drift         # コードとずれたカードを一覧
 glasspipe status        # 実行状態を確認
 glasspipe stop          # 共有エンジンを停止
 ```
@@ -153,23 +182,27 @@ tmux で複数の CLI エージェントを使う場合は、左上にメイン�
 
 <h2 id="ai-クライアントとの連携">AI クライアントとの連携</h2>
 
-### 方法 1：`glasspipe setup`
-インストール済みのクライアントを検出し、**ユーザー設定ファイルのみ**を更新します。JSONC / TOML のコメントや書式を保ち、既存設定と一致する場合はスキップ、競合がある場合は上書きせず停止し、`--undo` 用のレシートを出力します。
+### 方法 1：`glasspipe setup`（推奨）
+`glasspipe setup` はインストール済みクライアントを検出し、MCP サーバー・Skill・同期フックを**ユーザー設定ファイル**にだけ追加します。JSONC / TOML の書式と既存のフックを保ち、同一内容は書き直さず、競合する設定は上書きせずに停止し、`--undo` 用のレシートパスを出力します。追加後はクライアントを再起動し、`glasspipe doctor` を実行してください。
 
 ```bash
 glasspipe setup --dry-run                       # 変更予定を確認（書き込みなし）
-glasspipe setup                                 # 確認後にユーザー設定へ MCP と Skill を登録
-glasspipe setup --client codex,claude,cursor,agy
+# どちらか一方：
+glasspipe setup                                 #   MCP + Skill + 同期フック（既定）
+glasspipe setup --no-hooks                      #   MCP と Skill のみ（導入済みのフックは削除しない）
+# 任意：
+glasspipe setup --client codex,claude,cursor,agy  # 一部のクライアントだけ
 glasspipe setup --undo /path/to/receipt.json    # 未変更の項目を安全にロールバック
+glasspipe doctor                                # サービス・各クライアント・このプロジェクトのマップを確認
 ```
 
-| クライアント | MCP 設定ファイル | Skill ディレクトリ |
-|---|---|---|
-| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` |
-| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` |
-| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` |
-| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` |
-| **Claude Desktop など** | stdio コマンド `glasspipe`、引数 `["mcp"]` | `show_glasspipe` と `ui://glasspipe/viewer` に対応 |
+| クライアント | MCP 設定ファイル | Skill ディレクトリ | 同期フック |
+|---|---|---|---|
+| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` | `${CODEX_HOME:-~/.codex}/hooks.json` |
+| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` | `~/.claude/settings.json` |
+| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` | — |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` | `~/.gemini/config/hooks.json` |
+| **Claude Desktop など** | stdio コマンド `glasspipe`、引数 `["mcp"]` | `show_glasspipe` と `ui://glasspipe/viewer` に対応 | — |
 
 ### 方法 2：プラグインマーケットプレイス
 *（重複登録を防ぐため、同一クライアントでは `glasspipe setup` かプラグインのどちらか一方のみを使用してください。）*
@@ -250,6 +283,7 @@ curl -fsS -X POST "$BASE/api/runs/$RUN/finish?project_id=$PROJECT" -H 'Content-T
 | Tool | `get_cold_start_context` | パッケージ構成、エントリーポイント、エラー文字列、未カバーの高頻度ファイルを返却 |
 | Tool | `sync_pipeline` / `upsert_nodes` | ボードやノード・エッジ・内部トレースの一括/差分更新 |
 | Tool | `check_drift` / `get_pipeline_context` | ソースコードとの差分検証、またはノード詳細の取得 |
+| Tool | `delete_board` | 不要になったボードを削除し、そこへのリンクを解除 |
 | Tool | `list_requests` / `claim_request` / `complete_request` | 修正依頼の一覧・排他取得・完了報告 |
 | Tool | `start_run` / `record_span` / `finish_run` / `list_runs` | 構造化された実行履歴の記録と取得 |
 | Tool（App 専用） | `glasspipe_app_read` / `glasspipe_app_mutate` | サンドボックス内のビューアから呼ばれるホワイトリスト制の読み書きツール（`visibility: ["app"]`） |
@@ -284,11 +318,12 @@ npm run install:all
 ./start.sh /path/to/your/project   # ローカル開発モード
 npm run build:release              # server / web / cli / 単一ファイル MCP App をビルド
 npm run test:mcp-app               # MCP Apps サーバー・stdio (7) + ゲストブリッジ (31)
-npm run test:tui-canvas            # 2D TUI レイアウト・キャンバスエンジン (11)
-npm run test:tui                   # TUI・PTY・SGR マウス・ライブサーバー統合テスト (30)
+npm run test:tui-canvas            # 2D TUI レイアウト・キャンバスエンジン (13)
+npm run test:tui                   # TUI・PTY・SGR マウス・ライブサーバー統合テスト (31)
 npm run test:vscode                # VS Code / Cursor 拡張ブリッジ・VSIX テスト (83)
 npm run test:plugins               # Codex / Claude Code / Antigravity プラグイン検証
 npm run test:v13                   # サーバー分離・CLI・setup テストスイート (284)
+npm run test:live-sync             # 同期フック・setup・drift・doctor テスト (63)
 ```
 
 ```text
@@ -306,4 +341,5 @@ glasspipe/
 - [プロダクト方針](../../docs/PRODUCT_VISION.md)
 - [インターフェース仕様](../../docs/CONTRACT.md)
 - [Agent Skill](../../skills/glasspipe/SKILL.md)
+- [Live Sync ガイド](../guides/live-sync.md)
 - ライセンス：MIT

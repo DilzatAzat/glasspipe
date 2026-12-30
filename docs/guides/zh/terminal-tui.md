@@ -17,13 +17,19 @@
 ```bash
 cd /path/to/your/project
 glasspipe tui                          # 进入交互式 2D 画布（自动选默认视图）
-glasspipe tui --view arch              # 指定打开系统架构（可选 work | journey | arch）
+glasspipe tui --view arch              # 指定打开系统架构（可选 work | journey | arch | git）
 glasspipe tui --port 3101              # 连接指定端口的后台服务
 glasspipe tui /path/to/repo --once     # 输出一帧静态画面后退出（适合脚本或非 TTY）
 glasspipe tui --once --width 140 --height 18
 ```
 
-不传 `--view` 时，如果项目有运行记录会默认打开「工作白盒」，否则打开「用户全流程」（只有架构图时打开「系统架构」）。
+不传 `--view` 时，如果项目有运行记录会默认打开「工作白盒」，否则打开「用户全流程」（只有架构图时打开「系统架构」）。`--view git`（标签 `4`）打开 Git 工作台，包含变更、分支和日志。
+
+### 实时漂移
+
+在真实项目上，和源码对不上的卡片会被标出来：源码不见了显示红色 `!缺失`（未选中时边框也是红色），源码改过显示琥珀色 `△变动`。只要有这样的卡片，四个视图（含 Git）的上下文条都会显示合计，例如 `⚠ 2 源码缺失 · 3 源码已变`；终端较窄时依次缩成 `⚠ 缺2 变3`、`⚠5`。详情面板（`d`）里给出具体原因和同步方法。规划中的卡片和没有关联代码的卡片不会被标记；只读示例项目不显示任何漂移。
+
+装了 `glasspipe setup` 的钩子后，钩子第一次见到新的漂移签名（HEAD、未提交改动的路径和漂移卡片）时，AI 会在这一轮结束前核对源码并更新对不上的卡片。同一签名只提示一次；改动未提交时，卡片可能继续显示 `△变动`。也可以直接对 AI 说：「用 Glasspipe check_drift 并把看板同步到最新源码」。命令行里用 `glasspipe drift` 列出同样的卡片。详见 **[实时同步教程](live-sync.md)**。
 
 ---
 
@@ -95,3 +101,4 @@ glasspipe tui --once --width 140 --height 18
 - **提示 `Not a TTY`**：当前不是交互式终端（例如管道或脚本调用），改用 `glasspipe tui --once`。
 - **端口冲突（退出码 `4`）**：`3100` 端口已被其他程序占用，可换一个空闲端口，例如 `glasspipe tui --port 3101`。
 - **画布是空的**：当前仓库还没建过地图，在任意接入 Glasspipe 的 AI 对话里让它执行画图即可（见[四种日常工作流](workflows.md)）。
+- **卡片一直显示 `!缺失` / `△变动`**：运行 `glasspipe doctor`。该客户端的 hooks 是 `missing` 时，运行 `glasspipe setup` 并重启客户端（Codex 提示审查时请批准 glasspipe 钩子）；否则让 AI 同步看板。改动未提交时 `△变动` 可能保留，`glasspipe drift` 会列出每张卡片的原因。

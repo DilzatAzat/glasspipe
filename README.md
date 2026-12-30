@@ -18,6 +18,7 @@
 [![License](https://img.shields.io/badge/License-MIT-475569?style=flat-square)](https://github.com/DilzatAzat/glasspipe)
 
 <p align="center">
+  <a href="#quick-start">Quick Start</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#where-it-runs">Where It Runs</a> ·
   <a href="#install">Install</a> ·
@@ -34,6 +35,31 @@
 Glasspipe keeps an interactive map of a repository tied to real source lines. It shows how a user moves through the software (every branch and error message), how services and storage connect, and what your AI coding agent is currently modifying.
 
 Glasspipe plugs straight into the tools you already use—as a **VS Code / Cursor extension**, an **MCP & MCP Apps plugin** for Claude / Codex / Antigravity, and a **terminal client** (`glasspipe tui`). It needs no separate browser window and no extra LLM API key, reads your repository read-only, and keeps its own data in `~/.glasspipe/` without adding any files to your project.
+
+---
+
+<h2 id="quick-start">Quick Start: 3 Steps, Live Sync Included</h2>
+
+```bash
+# 1. Install the CLI (Node.js 20.19+ and Git)
+git clone https://github.com/DilzatAzat/glasspipe.git && cd glasspipe
+npm run install:all && npm run build:release
+TGZ=$(npm pack ./cli --pack-destination /tmp | tail -n 1) && npm install -g "/tmp/$TGZ" && rm -f "/tmp/$TGZ"
+
+# 2. Add MCP + Skill + live-sync hooks to your AI clients, then restart them
+glasspipe setup
+
+# 3. In your project: check everything is connected, then open the map
+cd /path/to/your/project
+glasspipe doctor
+glasspipe tui
+```
+
+After these three steps the map and the code are connected in both directions (hooks: Codex CLI, Claude Code and Antigravity; Cursor: MCP + Skill only):
+- **Code changes → map updates.** The first time a finished AI turn leaves new drift, the `Stop` hook has the same AI run `check_drift` and fix those cards before it hands back control. It only checks the code and updates the map, never application code.
+- **Mark the map → the AI sees it.** A change you queue on a card (`REQ-01`) is attached to your next message as reference. The AI still does what you ask; it claims a request only when you ask for it, e.g. *"处理 REQ-01"*.
+
+`glasspipe doctor` checks the config. Live sync also needs the service running, a map for the project and a connected client; Codex asks you to approve the new hooks on its first start. Out-of-date cards are marked on every surface (`源码缺失` / `源码已变`) and `glasspipe drift` lists them. Upgrading from an older Glasspipe: start with `glasspipe setup --dry-run`. Full guide: **[Live Sync](docs/guides/live-sync.md)**.
 
 ---
 
@@ -109,6 +135,7 @@ Renders the full 2D architecture, flow trees, and agent runs inside a terminal p
 | **Browser** *(optional)* | Full-screen inspection or comparing two repos side by side | One project per tab (`/?project=<id>`), `⌘K` search, run replay | `glasspipe` |
 
 ### Step-by-Step Guides
+- **[Live Sync: 3-Step Setup](docs/guides/live-sync.md)** — `glasspipe setup` → `glasspipe doctor`, automatic map updates after code changes, map requests delivered to the AI, and troubleshooting (`--no-hooks`, `--undo`, `glasspipe drift`).
 - **[Terminal 2D TUI & tmux 4-Pane Guide](docs/guides/terminal-tui.md)** — launch options, mouse & keyboard shortcuts, `Ctrl-b z` zoom, and troubleshooting.
 - **[VS Code & Cursor Sidebar Guide](docs/guides/ide-sidebar.md)** — `.vsix` install, multi-root workspace switching, jump-to-line, and in-sidebar diff review.
 - **[MCP Apps Inline Chat Guide (`ui://`)](docs/guides/mcp-apps.md)** — calling `show_glasspipe`, dark/light theme sync, "Send to Chat", and sandbox guarantees.
@@ -143,6 +170,8 @@ cd /path/to/your/project
 glasspipe tui           # Interactive 2D TUI in the current terminal
 glasspipe tui --once    # Render one frame to stdout and exit
 glasspipe               # Optional: open in browser
+glasspipe doctor        # Check service, AI clients and this project's map
+glasspipe drift         # List cards that no longer match the code
 glasspipe status        # Check running status
 glasspipe stop          # Stop the shared Glasspipe engine cleanly
 ```
@@ -153,23 +182,27 @@ If you work in tmux with CLI agents, a 4-pane split works well: keep your main a
 
 <h2 id="connect-an-ai-client">Connect an AI Client</h2>
 
-### Option 1: `glasspipe setup`
-`glasspipe setup` detects installed clients and edits only **user-level** config files. It preserves JSONC/TOML formatting, skips identical entries, refuses to overwrite conflicting configs, and prints a receipt path for `--undo`.
+### Option 1: `glasspipe setup` (recommended)
+`glasspipe setup` detects installed clients and adds the MCP server, the Skill and the live-sync hooks, editing only **user-level** config files. It preserves JSONC/TOML formatting and existing hooks, skips identical entries, refuses to overwrite conflicting configs, and prints a receipt path for `--undo`. Restart the clients afterwards and run `glasspipe doctor`.
 
 ```bash
 glasspipe setup --dry-run                       # Preview changes without writing
-glasspipe setup                                 # Write user-level MCP config and Skill
-glasspipe setup --client codex,claude,cursor,agy
+# Pick one:
+glasspipe setup                                 #   MCP + Skill + live-sync hooks (default)
+glasspipe setup --no-hooks                      #   MCP + Skill only (does not remove installed hooks)
+# Optional:
+glasspipe setup --client codex,claude,cursor,agy  # limit to some clients
 glasspipe setup --undo /path/to/receipt.json    # Revert untouched entries
+glasspipe doctor                                # Check service, clients and this project's map
 ```
 
-| Client | MCP config | Skill directory |
-|---|---|---|
-| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` |
-| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` |
-| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` |
-| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` |
-| **Claude Desktop / others** | Stdio command `glasspipe`, args `["mcp"]` | Supports `show_glasspipe` + `ui://glasspipe/viewer` |
+| Client | MCP config | Skill directory | Live-sync hooks |
+|---|---|---|---|
+| **Codex CLI** | `${CODEX_HOME:-~/.codex}/config.toml` | `~/.agents/skills/glasspipe/` | `${CODEX_HOME:-~/.codex}/hooks.json` |
+| **Claude Code** | `~/.claude.json` | `~/.claude/skills/glasspipe/` | `~/.claude/settings.json` |
+| **Cursor** | `~/.cursor/mcp.json` | `~/.cursor/skills/glasspipe/` | — |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/glasspipe/` | `~/.gemini/config/hooks.json` |
+| **Claude Desktop / others** | Stdio command `glasspipe`, args `["mcp"]` | Supports `show_glasspipe` + `ui://glasspipe/viewer` | — |
 
 ### Option 2: Plugin Marketplaces
 *(Pick either `glasspipe setup` or a plugin package per client so `glasspipe` is not registered twice.)*
@@ -250,6 +283,7 @@ curl -fsS -X POST "$BASE/api/runs/$RUN/finish?project_id=$PROJECT" -H 'Content-T
 | Tool | `get_cold_start_context` | Return packages, entry points, error literals, and unmapped hot files |
 | Tool | `sync_pipeline` / `upsert_nodes` | Replace or incrementally update boards, nodes, edges, and behind-the-scenes traces |
 | Tool | `check_drift` / `get_pipeline_context` | Check cards against current source files, or read full node context |
+| Tool | `delete_board` | Delete a board that is no longer needed and clear links to it |
 | Tool | `list_requests` / `claim_request` / `complete_request` | Read, atomically claim, and report back on queued change requests |
 | Tool | `start_run` / `record_span` / `finish_run` / `list_runs` | Record or list structured harness runs |
 | Tool (app-only) | `glasspipe_app_read` / `glasspipe_app_mutate` | Whitelisted read/write bridge tools (`visibility: ["app"]`) used by the sandboxed viewer |
@@ -284,11 +318,12 @@ npm run install:all
 ./start.sh /path/to/your/project   # Local dev mode
 npm run build:release              # Build server, web, cli, and single-file MCP App viewer
 npm run test:mcp-app               # MCP Apps server/stdio (7) + guest bridge (31)
-npm run test:tui-canvas            # 2D TUI layout and canvas engine (11)
-npm run test:tui                   # TUI, PTY, SGR mouse, and live daemon tests (30)
+npm run test:tui-canvas            # 2D TUI layout and canvas engine (13)
+npm run test:tui                   # TUI, PTY, SGR mouse, and live daemon tests (31)
 npm run test:vscode                # VS Code / Cursor extension bridge and VSIX (83)
 npm run test:plugins               # Codex, Claude Code, and Antigravity plugin checks
 npm run test:v13                   # Daemon isolation, CLI, and setup suite (284)
+npm run test:live-sync             # Live-sync hooks, setup, drift and doctor (63)
 ```
 
 ```text
@@ -306,4 +341,5 @@ glasspipe/
 - [Product Vision](docs/PRODUCT_VISION.md)
 - [Interface Contract](docs/CONTRACT.md)
 - [Agent Skill](skills/glasspipe/SKILL.md)
+- [Live Sync Guide](docs/guides/live-sync.md)
 - License: MIT

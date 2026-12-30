@@ -1160,4 +1160,102 @@ const view = (scene, W, H, color = false, sx, sy) => {
   pass('ARCH: interleaved fan-outs keep distinct source trunks and clean branch labels');
 }
 
+// ---- V1.6: live drift on cards (docs/CONTRACT.md §11.5) ------------------------------------------
+{
+  const fresh = {
+    'live:projects': { state: 'missing', reason: '源码路径不存在：server/src/projects.ts', resolved_anchors: [] },
+    'live:storage': { state: 'stale', reason: '工作区未提交改动', resolved_anchors: [] },
+    'live:repo': { state: 'unverified', reason: '未关联源码', resolved_anchors: [] },
+    'live:tui': { state: 'missing', reason: '源码路径不存在：cli/src/tui', resolved_anchors: [] },
+    'journey:search': { state: 'missing', reason: '源码路径不存在：web/src/GlobalSearch.tsx', resolved_anchors: [] },
+    'journey:done': { state: 'stale', reason: '基线 abc1234 之后源码已改动', resolved_anchors: [] },
+  };
+  const drifted = { ...snapshot, requests: [], live_activity: null, node_freshness: fresh };
+  const cols = (l, from, to) => {
+    let x = 0, out = '';
+    for (const { segment } of new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(l)) {
+      if (x >= from && x < to) out += segment;
+      x += displayWidth(segment);
+    }
+    return out;
+  };
+  const cardRows = (lines, card) => lines.slice(card.y, card.y + card.height).map((l) => cols(l, card.x, card.x + card.width));
+  const W = 160, H = 22;
+  const scene = archScene(W, H, 'canvas', arch, drifted);
+  const out = view(scene, W, H, false, 0, 0);
+  bounded(out, W, H, 'drift arch');
+  const lines = plain(out);
+  const card = (id) => cardRows(lines, scene.cards.find((c) => c.id === id)).join('\n');
+  assert.match(card('projects'), /!缺失/, `missing badge:\n${card('projects')}`);
+  assert.match(card('storage'), /△变动/, `stale badge:\n${card('storage')}`);
+  for (const id of ['repo', 'tui', 'canvas', 'http-api'])
+    assert.doesNotMatch(card(id), /!缺失|△变动/, `${id}: planned / unverified / ok carry no drift badge`);
+  // Missing cards get the error tone on their border while unselected; the selection keeps its own.
+  const colored = view(scene, W, H, true, 0, 0).lines;
+  const pc = scene.cards.find((c) => c.id === 'projects');
+  assert.ok(colored[pc.y].includes('\x1b[1;31m╭'), `missing border is red: ${JSON.stringify(colored[pc.y])}`);
+  assert.ok(colored.join('').includes('\x1b[1;31m!缺失'), 'missing badge is red');
+  assert.ok(colored.join('').includes('\x1b[33m△变动'), 'stale badge is amber');
+  const sel = view(archScene(W, H, 'projects', arch, drifted), W, H, true, 0, 0).lines;
+  assert.ok(!/\x1b\[1;31m[╭┏]/.test(sel[pc.y]) && sel[pc.y].includes('\x1b[1;96m'), `selected missing card keeps the selection border: ${JSON.stringify(sel[pc.y])}`);
+  // Journey cards carry the same badges.
+  const js = buildJourneyScene({ snapshot: drifted, board: journey, collapsedIds: new Set(), viewportWidth: W, viewportHeight: 30 });
+  const jout = view(js, js.worldWidth, js.worldHeight, false, 0, 0);
+  const jl = plain(jout);
+  const jcard = (id) => cardRows(jl, js.cards.find((c) => c.id === id)).join('\n');
+  assert.match(jcard('search'), /!缺失/, jcard('search'));
+  assert.match(jcard('done'), /△变动/, jcard('done'));
+  // A demo project never shows drift, whatever the freshness says.
+  const demo = view(archScene(W, H, 'canvas', arch, { ...drifted, is_demo: true }), W, H, false, 0, 0);
+  assert.ok(!plain(demo).join('').match(/!缺失|△变动/), 'demo has no drift badges');
+  for (const word of BANNED) assert.ok(!lines.join('').includes(word) && !jl.join('').includes(word), `banned word ${word}`);
+  pass('DRIFT: missing / stale badges, red border for missing, none for planned, unverified or demo');
+
+  // Short, narrow canvases (3-row cards, little width): drift badges have a hard budget, the
+  // title and the other badges give way, and drifted cards stay >= 14 wide (the canvas scrolls).
+  // Render the whole world so viewport clipping cannot hide a lost badge.
+  const topLeft = (rows, card) => cols(rows[card.y], card.x, card.x + 1);
+  for (const [w, h] of [[72, 12], [64, 12], [56, 14], [40, 10]]) {
+    for (const selId of ['canvas', 'projects', 'storage']) {
+      const sc = archScene(w, h, selId, arch, drifted);
+      const full = (color) => sc.render({ width: sc.worldWidth, height: sc.worldHeight, scrollX: 0, scrollY: 0, color });
+      const rows = plain(full(false));
+      const colored = full(true).lines;
+      const at = (id) => sc.cards.find((c) => c.id === id);
+      const text = (id) => cardRows(rows, at(id)).join('\n');
+      const tag = `${w}x${h} sel=${selId}`;
+      assert.ok(at('projects').width >= 14 && at('storage').width >= 14, `${tag}: drifted cards keep >= 14 cells`);
+      assert.match(text('projects'), /!缺失/, `${tag} missing badge:\n${text('projects')}`);
+      assert.match(text('storage'), /△变动/, `${tag} stale badge:\n${text('storage')}`);
+      for (const id of ['repo', 'tui', 'canvas', 'http-api'])
+        assert.doesNotMatch(text(id), /!缺失|△变动/, `${tag}: ${id} has no drift badge`);
+      // Per-card border: selected card bold cyan, unselected missing card red, others plain.
+      for (const card of sc.cards) {
+        const row = colored[card.y];
+        const corner = topLeft(rows, card);
+        const isSel = card.id === selId;
+        const cell = (() => {
+          // The ANSI sequence that paints this card's top-left corner.
+          let x = 0;
+          let tone = '';
+          for (const part of row.split(/(\x1b\[[0-9;]*m)/)) {
+            if (part.startsWith('\x1b[')) { tone = part; continue; }
+            for (const { segment } of new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(part)) {
+              if (x === card.x) return tone;
+              x += displayWidth(segment);
+            }
+          }
+          return '';
+        })();
+        assert.match(corner, /^[╭┏┌]$/, `${tag}: ${card.id} corner drawn: ${JSON.stringify(rows[card.y])}`);
+        if (isSel) assert.equal(cell, '\x1b[1;96m', `${tag}: selected ${card.id} keeps the selection border`);
+        else if (card.id === 'projects') assert.equal(cell, '\x1b[1;31m', `${tag}: unselected missing card is red`);
+        else assert.notEqual(cell, '\x1b[1;31m', `${tag}: ${card.id} is not red`);
+      }
+      bounded(view(sc, w, h, true), w, h, `drift ${tag}`);
+    }
+  }
+  pass('DRIFT: 72x12 / 64x12 / 56x14 / 40x10 keep !缺失 and △变动, per-card borders for selected / unselected');
+}
+
 console.log(`\n${passed} groups passed`);

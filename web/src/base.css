@@ -583,3 +583,93 @@ main.projects {
     opacity: 0;
   }
 }
+/* Live drift summary under the view switch (docs/CONTRACT.md §11.5). */
+.drift-bar {
+  --drift-tint: #fff5da;
+  --drift-ink: #8a5408;
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 2px 4px 2px 10px;
+  border-radius: 8px;
+  background: var(--drift-tint);
+  color: var(--drift-ink);
+  font-size: 13px;
+}
+.drift-bar[data-missing='true'] {
+  --drift-tint: #fff0f1;
+  --drift-ink: var(--red);
+}
+.drift-jump {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 0;
+  color: inherit;
+  font-weight: 600;
+  text-align: left;
+}
+.drift-jump span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.drift-jump:not(:disabled):hover span {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.drift-jump svg {
+  flex: none;
+}
+.drift-bar .drift-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  color: inherit;
+  white-space: nowrap;
+}
+.drift-bar .drift-sync:disabled {
+  opacity: 0.7;
+  cursor: progress;
+}
+/* Shown when the host refused the message or the clipboard is blocked: the prompt as
+   selectable text and an explicit manual copy. Never clipped, whatever the width. */
+.drift-fallback {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #e3a4ad;
+  border-radius: 8px;
+  background: #fff0f1;
+  color: var(--ink);
+  font-size: 13px;
+}
+.drift-fallback p {
+  margin: 0;
+  color: var(--red);
+  font-weight: 600;
+}
+.drift-fallback textarea {
+  width: 100%;
+  min-height: 60px;
+  resize: vertical;
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  user-select: text;
+}
+.drift-fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

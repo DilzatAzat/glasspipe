@@ -17,13 +17,19 @@ Run inside any repository (or pass a directory path):
 ```bash
 cd /path/to/your/project
 glasspipe tui                          # Interactive 2D canvas (auto-picks default view)
-glasspipe tui --view arch              # Open directly on System Architecture (work | journey | arch)
+glasspipe tui --view arch              # Open directly on System Architecture (work | journey | arch | git)
 glasspipe tui --port 3101              # Connect to a daemon running on a specific port
 glasspipe tui /path/to/repo --once     # Render one static frame to stdout and exit (good for scripts/non-TTY)
 glasspipe tui --once --width 140 --height 18
 ```
 
-When `--view` is omitted, `glasspipe tui` opens **Work** if the project has recent runs, otherwise **User Flows** (or **Architecture** if only an architecture board exists).
+When `--view` is omitted, `glasspipe tui` opens **Work** if the project has recent runs, otherwise **User Flows** (or **Architecture** if only an architecture board exists). `--view git` (tab `4`) opens the Git workbench with its changes, branches and log.
+
+### Live drift
+
+On a real project, cards that no longer match the code are marked: `!缺失` (red border) when the linked source is gone, `△变动` when it changed. The context bar shows the totals in all four views (Git included) whenever there is any drift, for example `⚠ 2 源码缺失 · 3 源码已变`; in narrow terminals it shortens to `⚠ 缺2 变3`, then `⚠5`. The detail panel (`d`) shows the exact reason plus how to sync. Planned cards and cards without linked code are never marked. The read-only demo shows none of this.
+
+With the hooks from `glasspipe setup`, the AI checks the code and updates drifted cards before its turn ends, the first time it sees a new drift signature (HEAD, uncommitted paths and drifted cards). The same signature is reported once, and a card can stay `△变动` while its change is uncommitted. You can also ask the AI directly: *「用 Glasspipe check_drift 并把看板同步到最新源码」*. `glasspipe drift` lists the same cards from the shell. Details: **[Live Sync](live-sync.md)**.
 
 ---
 
@@ -95,3 +101,4 @@ Useful tmux tips:
 - **`Not a TTY` error**: Run `glasspipe tui --once` in piped or non-interactive environments.
 - **Port already in use (exit code `4`)**: Another process owns port `3100`. Start or attach on a free port with `glasspipe tui --port 3101`.
 - **Board looks empty**: The repo has not been mapped yet. Ask your connected AI client to run `map_project` (see [Daily Workflows](workflows.md)).
+- **Cards stay marked `!缺失` / `△变动`**: Run `glasspipe doctor`. If the client's hooks are `missing`, run `glasspipe setup` and restart it (in Codex, approve the glasspipe hooks when asked). Otherwise ask the AI to sync the map. `△变动` can remain while the change is uncommitted; `glasspipe drift` shows each reason.

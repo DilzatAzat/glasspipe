@@ -127,6 +127,13 @@
   }
 }
 @container (max-width:540px) {
+  .drift-bar {
+    padding-left: 8px;
+    font-size: 12px;
+  }
+  .drift-bar .drift-sync {
+    padding: 0 8px;
+  }
   .map-nav {
     height: 76px;
     align-items: flex-start;
@@ -259,5 +266,17 @@
 @media (min-width: 961px) and (max-width: 1070px) {
   .drawer {
     width: 346px;
+  }
+}
+
+/* 310px IDE sidebar: keep the counts, shorten the action to its icon. A failure keeps its
+   label visible (the icon changes too), so the state never hides in a 1x1 clip. */
+@container (max-width:360px) {
+  .drift-bar:not([data-sync$='-failed']) .drift-sync span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
 }
