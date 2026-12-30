@@ -7,6 +7,8 @@ import {
   changeRows,
   fullyStaged,
   gitState,
+  fileKey,
+  gitSize,
   gitTabs,
   hasWorkingChange,
   moduleChanges,
@@ -97,8 +99,10 @@ type Panel =
       code: string;
       branch: string | null;
       head: string | null;
+      /** Set while y re-reads the status: a repeated y is ignored. */
+      checking?: boolean;
     }
-  | { kind: 'confirm'; action: 'push'; branch: string; head: string | null };
+  | { kind: 'confirm'; action: 'push'; branch: string; head: string | null; checking?: boolean };
 const lostWrite = '未收到确认，请核对最新状态；未自动重试';
 const gitCodes: Record<string, string> = {
   NOT_A_GIT_REPO: '当前项目不是 Git 仓库',
@@ -143,6 +147,23 @@ export class State {
   /** Bumped by every status read and every write: an older read never lands afterwards. */
   private gitToken = 0;
   private previewToken = 0;
+  /** Latest request per list: an older reply never overwrites a newer one. */
+  private listToken: Record<'branches' | 'log', number> = { branches: 0, log: 0 };
+  /** Lists being read now: a second read in the same round waits for the first. */
+  private listLoad: Partial<Record<'branches' | 'log', Promise<void>>> = {};
+  /** The branches + log refresh running now, with the round and write count it started in. */
+  private listRefresh?: { id: string; load: Promise<unknown> };
+  /** Successful and failed writes so far: a refresh started before a write is not shared after it. */
+  private writes = 0;
+  /**
+   * Bumped when the status shows the branch, HEAD or tracking moved: list reads started
+   * before that describe another repository state and are void (never shared, never applied).
+   */
+  private listVersion = 0;
+  /** Entering or leaving the workbench, or disposing, ends a round: its late replies are dropped. */
+  private gitRound = 0;
+  /** The preview read in flight, so a one-frame render can wait for it. */
+  private previewLoad?: Promise<void>;
   /** Bumped by every fresh status: file diff previews read before it are out of date. */
   private statusEpoch = 0;
   /** The last status read failed: what is on screen may be out of date. */
@@ -318,6 +339,11 @@ export class State {
   /** Entering the Git workbench resolves once its first status and list are read. */
   private switchTo(view: View): Promise<void> | undefined {
     this.resetCamera();
+    // Leaving the workbench ends its round: late list and preview replies are dropped.
+    if (this.view === 'git' && view !== 'git') {
+      this.gitRound++;
+      if (this.git.preview && this.git.preview.data === undefined && !this.git.preview.error) this.git.preview = undefined;
+    }
     this.view = view;
     this.stack = [];
     this.reviewId = this.activeRun = undefined;
@@ -542,9 +568,20 @@ export class State {
       }
       if (!p && this.view === 'git') {
         if (horizontal) return;
-        const pane = this.git.pane;
-        if (pane && contains(pane, col, row)) this.git.diffScroll = Math.max(0, Math.min(this.git.diffScroll + delta, this.git.diffMax));
-        else return this.gitMove(Math.sign(delta));
+        const g = this.git;
+        const pane = g.pane;
+        if (pane && contains(pane, col, row)) {
+          g.diffScroll = Math.max(0, Math.min(g.diffScroll + delta, g.diffMax));
+          return;
+        }
+        const panel = g.panels.find((p) => contains(p, col, row));
+        // Only a list moves: the status box and space outside the boxes ignore the wheel.
+        if (!panel) return;
+        if (panel.tab === g.tab) return this.gitMove(Math.sign(delta));
+        // Another panel scrolls its own list without taking focus or moving the selection.
+        const size = gitSize(g, this.gitChanges.length)[panel.tab];
+        const view = Math.max(1, panel.height - 2);
+        g.listScroll[panel.tab] = Math.max(0, Math.min(g.listScroll[panel.tab] + Math.sign(delta), Math.max(0, size - view)));
         return;
       }
       if (p?.kind === 'search' && p.hits) p.index = Math.max(0, Math.min(p.index + delta, p.hits.length - 1));
@@ -907,6 +944,26 @@ export class State {
   dispose() {
     clearTimeout(this.gitTimer);
     this.gitTimer = undefined;
+    this.gitRound++;
+  }
+  /**
+   * Waits for the preview being read (for `--once`): the selected diff or commit is in the
+   * frame instead of its loading text. Gives up after `timeout` ms; never throws.
+   */
+  /** A preview read is still running (for the one-frame notice). */
+  get previewPending() {
+    return !!this.previewLoad;
+  }
+  async settlePreview(timeout = 5000) {
+    if (timeout <= 0) return;
+    for (let i = 0; i < 3 && this.previewLoad; i++) {
+      const load = this.previewLoad;
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<void>((r) => (timer = setTimeout(r, timeout)));
+      await Promise.race([load.catch(() => {}), late]);
+      clearTimeout(timer);
+      if (this.previewLoad === load) break;
+    }
   }
   /** Debounced, non-blocking status refresh after live updates. */
   scheduleGit(delay = 300) {
@@ -945,7 +1002,24 @@ export class State {
   private setStatus(status: GitStatus) {
     const g = this.git;
     const before = this.gitChanges[g.index.changes]?.key;
+    const old = g.status;
     g.status = status;
+    g.epoch++;
+    // The branch, HEAD or tracking moved under the lists: they describe another state now.
+    const moved =
+      !!old && (old.branch !== status.branch || old.head !== status.head || old.ahead !== status.ahead || old.behind !== status.behind || old.detached !== status.detached);
+    if (moved) {
+      if (g.branches) g.stale.branches = true;
+      if (g.log) g.stale.log = true;
+      // Reads already in flight saw the old state: drop them, so their late replies cannot
+      // overwrite the new lists or clear the stale marks.
+      this.listVersion++;
+      this.listToken.branches++;
+      this.listToken.log++;
+      delete this.listLoad.branches;
+      delete this.listLoad.log;
+      if (this.view === 'git') void this.refreshLists().then(() => this.changed?.());
+    }
     this.gitStale = false;
     this.statusEpoch++;
     delete g.errors.changes;
@@ -957,7 +1031,7 @@ export class State {
     g.index.changes = at >= 0 ? at : before === undefined ? first : Math.min(g.index.changes, Math.max(0, rows.length - 1));
     // The map cards carry change badges: redraw them with the new counts.
     if (this.view !== 'git') this.scene = undefined;
-    else void this.loadPreview();
+    else void this.loadPreview().then(() => this.changed?.());
   }
   /** An open discard or push confirmation is void once its branch, HEAD or file changed. */
   private recheckConfirm(status: GitStatus) {
@@ -977,43 +1051,97 @@ export class State {
   private async enterGit() {
     const g = this.git;
     g.diffScroll = 0;
+    const round = ++this.gitRound;
+    // A placeholder from an earlier round has no read behind it any more.
+    if (g.preview && g.preview.data === undefined && !g.preview.error) g.preview = undefined;
     if (!this.gitApi.gitStatus) g.errors.changes = unsupported;
-    await Promise.all([this.refreshGit(), this.loadTab(g.tab)]);
-    await this.loadPreview();
+    // Every left panel is on screen at once: start status, branches and log together, and
+    // redraw as each one lands (a click must never act on a list the screen does not show).
+    const status = this.refreshGit().then(() => round === this.gitRound && this.changed?.());
+    await Promise.all([status, this.refreshLists()]);
+    if (round === this.gitRound && this.view === 'git') await this.loadPreview();
   }
-  private async loadTab(tab: GitTab) {
-    if (tab === 'changes') return;
+  /**
+   * Re-reads branches and the log, concurrently. Callers of the same round and token share one
+   * refresh (a write's own refresh and a moved-HEAD refresh never read twice).
+   */
+  private refreshLists(): Promise<unknown> {
+    // Only a refresh still running, started in this round with no write and no moved HEAD
+    // since, is shared.
+    const id = `${this.gitRound}:${this.writes}:${this.listVersion}`;
+    if (this.listRefresh?.id === id) return this.listRefresh.load;
+    const load: Promise<unknown> = Promise.all([this.loadTab('branches', true), this.loadTab('log', true)]).finally(() => {
+      if (this.listRefresh?.load === load) this.listRefresh = undefined;
+    });
+    this.listRefresh = { id, load };
+    return load;
+  }
+  /**
+   * Reads one list. Requests of the same round are shared; only the latest reply of the
+   * current round may change the list, its selection or its error. A failed refresh keeps the
+   * old list on screen, marked out of date.
+   */
+  private loadTab(tab: GitTab, fresh = false): Promise<void> {
+    if (tab === 'changes') return Promise.resolve();
+    const running = this.listLoad[tab];
+    if (running && !fresh) return running;
+    const load = this.readList(tab).finally(() => {
+      if (this.listLoad[tab] === load) delete this.listLoad[tab];
+    });
+    this.listLoad[tab] = load;
+    return load;
+  }
+  private async readList(tab: 'branches' | 'log') {
     const g = this.git;
     const api = this.gitApi;
     if (!(tab === 'branches' ? api.gitBranches : api.gitLog)) {
       g.errors[tab] = unsupported;
       return;
     }
+    const token = ++this.listToken[tab];
+    const round = this.gitRound;
+    const version = this.listVersion;
+    const mine = () => token === this.listToken[tab] && round === this.gitRound && version === this.listVersion;
     try {
       if (tab === 'branches') {
         const data = await api.gitBranches!.call(this.api);
+        if (!mine()) return;
+        // First read: start on the current branch. Later reads keep the selection by name.
+        const name = g.branches ? g.branches.branches[g.index.branches]?.name : undefined;
         g.branches = data;
-        const current = data.branches.findIndex((b) => b.current);
-        if (g.index.branches >= data.branches.length || (g.index.branches === 0 && current > 0))
-          g.index.branches = Math.max(0, current);
+        const kept = name === undefined ? -1 : data.branches.findIndex((b) => b.name === name);
+        g.index.branches = kept >= 0 ? kept : Math.max(0, data.branches.findIndex((b) => b.current));
       } else {
-        const data = await api.gitLog!.call(this.api, 25);
+        const data = await api.gitLog!.call(this.api, 30);
+        if (!mine()) return;
+        const hash = g.log?.commits[g.index.log]?.hash;
         g.log = data;
-        g.index.log = Math.min(g.index.log, Math.max(0, data.commits.length - 1));
+        const kept = hash === undefined ? -1 : data.commits.findIndex((c) => c.hash === hash);
+        g.index.log = kept >= 0 ? kept : Math.min(g.index.log, Math.max(0, data.commits.length - 1));
+        // Another commit is selected now: its title must never sit over the old commit's diff.
+        const now = data.commits[g.index.log]?.hash;
+        if (now !== hash && this.view === 'git' && g.tab === 'log') {
+          g.preview = undefined;
+          void this.loadPreview();
+        }
       }
+      g.epoch++;
       delete g.errors[tab];
+      delete g.stale[tab];
     } catch (e) {
+      if (!mine()) return;
       g.errors[tab] = gitError(e);
+      if (tab === 'branches' ? g.branches : g.log) g.stale[tab] = true;
     }
   }
   private async switchGitTab(tab: GitTab) {
     const g = this.git;
     g.tab = tab;
     g.diffScroll = 0;
-    g.listScroll = 0;
     g.preview = undefined;
-    await this.loadTab(tab);
-    await this.loadPreview();
+    // Panels keep their own scroll and selection; a panel never loaded or out of date is read now.
+    if (tab !== 'changes' && (!(tab === 'branches' ? g.branches : g.log) || g.stale[tab])) await this.loadTab(tab);
+    if (this.view === 'git' && g.tab === tab) await this.loadPreview();
   }
   private selectedChange() {
     return this.gitChanges[this.git.index.changes];
@@ -1024,8 +1152,37 @@ export class State {
     if (side?.path === f.path && (side.staged ? f.staged : hasWorkingChange(f))) return side.staged;
     return !hasWorkingChange(f);
   }
-  private async loadPreview() {
+  private loadPreview(): Promise<void> {
+    if (this.view !== 'git') return Promise.resolve();
     const g = this.git;
+    // A read of the same preview is already running in this round: share it (a one-frame
+    // render waits on it).
+    const p = g.preview;
+    if (this.previewLoad && p && p.round === this.gitRound && p.data === undefined && !p.error && p.key === this.previewKey())
+      return this.previewLoad;
+    const load = this.readPreview().finally(() => {
+      if (this.previewLoad === load) this.previewLoad = undefined;
+    });
+    this.previewLoad = load;
+    return load;
+  }
+  /** The key the selected item's preview would be read under, if it has one. */
+  previewKey() {
+    const g = this.git;
+    if (g.tab === 'changes') {
+      const row = this.selectedChange();
+      if (row?.kind !== 'file') return;
+      const staged = this.sideOf(row.file);
+      return `f:${row.file.path}:${staged}:${row.file.index}${row.file.working}:${this.statusEpoch}`;
+    }
+    if (g.tab === 'log') {
+      const c = g.log?.commits[g.index.log];
+      return c && `c:${c.hash}`;
+    }
+  }
+  private async readPreview() {
+    const g = this.git;
+    const round = this.gitRound;
     let key: string | undefined, load: (() => Promise<unknown>) | undefined, staged: boolean | undefined;
     const api = this.gitApi;
     if (g.tab === 'changes') {
@@ -1034,13 +1191,13 @@ export class State {
         staged = this.sideOf(row.file);
         const path = row.file.path;
         // A file keeps its XY while its content changes: each fresh status starts a new read.
-        key = `f:${path}:${staged}:${row.file.index}${row.file.working}:${this.statusEpoch}`;
+        key = this.previewKey();
         load = api.gitDiff ? () => api.gitDiff!.call(this.api, { path, staged }) : () => this.api.diff(path);
       }
     } else if (g.tab === 'log') {
       const c = g.log?.commits[g.index.log];
       if (c) {
-        key = `c:${c.hash}`;
+        key = this.previewKey();
         load = api.gitDiff ? () => api.gitDiff!.call(this.api, { commit: c.hash }) : undefined;
       }
     }
@@ -1048,10 +1205,12 @@ export class State {
       g.preview = undefined;
       return;
     }
-    // A loaded preview is reused; a failed one is retried. Commits are keyed by full hash.
-    if (g.preview?.key === key && !g.preview.error) return;
+    // Reuse only a preview that has its data. A failed one is retried; a placeholder whose read
+    // was dropped (another round) is read again. Commits are keyed by full hash.
+    if (g.preview?.key === key && g.preview.data !== undefined && !g.preview.error) return;
+    if (g.preview?.key === key && g.preview.round === round && this.previewLoad && g.preview.data === undefined && !g.preview.error) return;
     g.diffScroll = 0;
-    const preview: NonNullable<typeof g.preview> = { key, staged };
+    const preview: NonNullable<typeof g.preview> = { key, staged, round };
     g.preview = preview;
     if (!load) {
       preview.error = '项目服务暂不支持查看提交差异';
@@ -1060,11 +1219,11 @@ export class State {
     const token = ++this.previewToken;
     try {
       const data = (await load()) as NonNullable<typeof preview.data>;
-      if (token === this.previewToken && g.preview === preview) preview.data = data;
+      if (token === this.previewToken && g.preview === preview && round === this.gitRound) preview.data = data;
     } catch (e) {
-      if (token === this.previewToken && g.preview === preview) preview.error = gitError(e);
+      if (token === this.previewToken && g.preview === preview && round === this.gitRound) preview.error = gitError(e);
     }
-    this.changed?.();
+    if (round === this.gitRound) this.changed?.();
   }
   private gitMove(delta: number) {
     const g = this.git;
@@ -1077,28 +1236,83 @@ export class State {
     g.side = undefined;
     return this.loadPreview();
   }
+  /** The key the current data gives a list row: what the screen must still show to act on it. */
+  private rowKey(tab: GitTab, index: number): string | undefined {
+    const g = this.git;
+    if (tab === 'changes') {
+      const r = this.gitChanges[index];
+      if (!r) return;
+      return r.kind === 'group' ? `${r.key}|${r.files.map((x) => fileKey(x.path, x)).join(',')}` : fileKey(r.key, r.file);
+    }
+    if (tab === 'branches') {
+      const b = g.branches?.branches[index];
+      return b && `b:${b.name}@${b.head}`;
+    }
+    const c = g.log?.commits[index];
+    return c && `c:${c.hash}`;
+  }
+  /**
+   * Clicks act on what was drawn, never on whatever now sits at that index. A row whose key or
+   * data epoch no longer matches is refused: nothing is written, the screen is redrawn and the
+   * user is asked to click again.
+   */
   private async gitClick(col: number, row: number) {
     const g = this.git;
     const tab = g.tabs.find((t) => contains(t, col, row));
     if (tab) return tab.tab === g.tab ? undefined : this.switchGitTab(tab.tab);
     const item = g.rows.find((r) => contains(r, col, row));
-    if (!item) return;
-    if (item.check && contains(item.check, col, row)) {
-      // Decide what to write from the row that was clicked, before anything can move the
-      // selection. The preview loads alongside and never delays or retargets the write.
-      const target = this.gitChanges[item.index];
-      const plan = target && this.stagePlan(target);
-      g.index[g.tab] = item.index;
-      g.side = undefined;
-      void this.loadPreview().then(() => this.changed?.());
-      if (plan) return this.runStage(plan);
+    if (!item) {
+      // A list panel's frame, title or empty space focuses it.
+      const panel = g.panels.find((p) => contains(p, col, row));
+      if (panel && panel.tab !== g.tab) return this.switchGitTab(panel.tab);
       return;
     }
+    if (item.epoch !== g.epoch || this.rowKey(item.tab, item.index) !== item.key) {
+      g.rows = [];
+      this.notice = '列表已更新，请重新点击';
+      this.changed?.();
+      return;
+    }
+    const onCheck = !!item.check && contains(item.check, col, row);
+    // A checkbox writes: decide the plan from the verified row, before any await.
+    const plan = onCheck ? this.checkPlan(item.index) : undefined;
+    if (onCheck && !plan) return;
+    if (item.tab !== g.tab) {
+      // Another panel: focus it and select the row in one click.
+      g.tab = item.tab;
+      g.diffScroll = 0;
+      g.preview = undefined;
+      g.index[item.tab] = item.index;
+      g.side = undefined;
+      if (plan) {
+        void this.loadPreview();
+        return this.runStage(plan);
+      }
+      return this.loadPreview();
+    }
+    if (plan) {
+      g.index[g.tab] = item.index;
+      g.side = undefined;
+      void this.loadPreview();
+      return this.runStage(plan);
+    }
+    // The selected row again acts like Enter: it is the same row because its key matched.
     const again = g.index[g.tab] === item.index;
     g.index[g.tab] = item.index;
     g.side = undefined;
     if (again) return void (await this.gitKey('enter'));
     return this.loadPreview();
+  }
+  /** What a checkbox click would write, or why it must not (stale status, a group header). */
+  private checkPlan(index: number) {
+    const target = this.gitChanges[index];
+    if (!target || target.kind !== 'file') return;
+    if (this.gitStale || !this.git.status) {
+      this.notice = '无法确认 Git 状态，未暂存，请稍后重试';
+      void this.refreshGit().then(() => this.changed?.());
+      return;
+    }
+    return this.stagePlan(target);
   }
   /** Keys of the workbench. Returns false for keys that keep their global meaning. */
   private async gitKey(k: string): Promise<boolean> {
@@ -1132,12 +1346,18 @@ export class State {
     if (g.tab === 'branches') {
       const b = g.branches?.branches[g.index.branches];
       if (k === 'enter' && b) {
-        if (b.current) this.notice = `已在分支 ${b.name} 上`;
+        // An out-of-date list may name a branch that moved, or think another one is current.
+        if (g.stale.branches || this.gitStale) {
+          this.notice = '分支列表可能已过期，正在刷新，请刷新后再切换';
+          // Status first (a failed one blocks every write), then the lists.
+          void (this.gitStale ? this.refreshGit() : Promise.resolve())
+            .then(() => (g.stale.branches ? this.loadTab('branches', true) : undefined))
+            .then(() => this.changed?.());
+        } else if (b.current) this.notice = `已在分支 ${b.name} 上`;
         else
           await this.gitWrite(
             (api) => api.gitCheckout?.call(this.api, b.name),
             `已切换到分支 ${b.name}`,
-            () => this.loadTab('branches'),
           );
         return true;
       }
@@ -1154,6 +1374,12 @@ export class State {
       return ['enter', 's', 'S', 'c', 'u', 'v', 'r', 't'].includes(k);
     }
     const row = this.selectedChange();
+    // Every write from this panel needs a status the screen can trust.
+    if ((k === 's' || k === ' ' || k === 'S' || k === 'c') && (this.gitStale || !g.status)) {
+      this.notice = '无法确认 Git 状态，未执行，正在刷新，请稍后重试';
+      void this.refreshGit().then(() => this.changed?.());
+      return true;
+    }
     if (k === 's' || k === ' ') {
       const plan = row && this.stagePlan(row);
       if (plan) await this.runStage(plan);
@@ -1261,21 +1487,28 @@ export class State {
       this.notice = unsupported;
       return;
     }
+    // One check per confirmation: a second y while it runs is ignored.
+    if (p.checking) return;
+    p.checking = true;
     const token = ++this.gitToken;
     let status: GitStatus;
+    const cancel = (why: string) => {
+      if (this.panel === p) this.show();
+      this.notice = why;
+    };
     try {
       const fresh = await read.call(this.api);
       if (!validStatus(fresh)) throw new Error('Git 状态格式不正确');
       status = fresh;
     } catch (e) {
-      if (token === this.gitToken && this.panel === p) {
-        this.show();
-        this.notice = `无法确认 Git 状态（${gitError(e)}），已取消，请重新确认`;
-      }
+      if (this.panel === p) cancel(`无法确认 Git 状态（${gitError(e)}），已取消，请重新确认`);
       return;
     }
     if (this.panel !== p) return;
-    if (token === this.gitToken) this.setStatus(status);
+    // Another status read started meanwhile: this reply is no longer the latest word on the
+    // repository, so it cannot authorise an irreversible write. Cancel and ask again.
+    if (token !== this.gitToken) return cancel('Git 状态在确认期间已刷新，已取消，请重新确认');
+    this.setStatus(status);
     if (this.panel !== p) return; // closed by recheckConfirm: the target changed
     if (p.action === 'discard')
       return this.gitWrite(
@@ -1285,7 +1518,7 @@ export class State {
     return this.gitWrite(
       (api) => api.gitPush?.call(this.api, { expected_branch: p.branch, expected_head: p.head }),
       `已推送 ${p.branch}`,
-      () => this.loadTab('branches'),
+      undefined,
       true,
     );
   }
@@ -1299,13 +1532,20 @@ export class State {
     after?: () => Promise<unknown>,
     slow = false,
   ) {
-    if (this.writing) return;
+    if (this.writing) {
+      this.notice = '上一个 Git 操作还在进行，请稍候';
+      return;
+    }
     if (this.data.is_demo) {
       this.notice = readOnly;
       return;
     }
     const panel = this.panel;
     this.writing = true;
+    this.writes++;
+    // Writes start a new round of list reads: replies to older ones are dropped.
+    this.listToken.branches++;
+    this.listToken.log++;
     // Any status read already in flight describes the repository before this write.
     ++this.gitToken;
     this.notice = slow ? '正在推送…' : '正在执行…';
@@ -1318,17 +1558,12 @@ export class State {
       }
       // Commit and confirm overlays are done; the file tree stays open after staging from it.
       if (panel && panel === this.panel && panel.kind !== 'tree') this.show();
-      // The fresh status invalidates file previews (statusEpoch); reload them in the
-      // background so a slow diff never holds the write lock or delays the result.
+      // The fresh status invalidates file previews (statusEpoch). The lock only covers the write
+      // and this status: branches, the log and the preview refresh in the background.
       if (validStatus(result.status)) this.setStatus(result.status);
       else await this.refreshGit();
-      if (this.git.log) delete this.git.log;
-      await after?.();
-      if (this.view === 'git') {
-        if (this.git.tab === 'log') await this.loadTab('log');
-        void this.loadPreview().then(() => this.changed?.());
-      }
       this.notice = result.hash ? `已提交 ${result.hash.slice(0, 7)} ${result.subject ?? ''}`.trim() : success;
+      void this.afterWrite(after);
     } catch (e) {
       const notice =
         e instanceof ApiError
@@ -1340,9 +1575,35 @@ export class State {
       if (panel?.kind === 'confirm' && panel === this.panel) this.show();
       await this.refreshGit();
       this.notice = notice;
+      // The write invalidated list reads still in flight. A list that never arrived would stay
+      // "loading" forever: read it again.
+      this.restartMissingLists();
     } finally {
       this.writing = false;
     }
+  }
+  /** Re-reads branches or the log when neither data nor an error is on screen for them. */
+  private restartMissingLists() {
+    if (this.view !== 'git') return;
+    const g = this.git;
+    const missing = (['branches', 'log'] as const).filter((t) => !(t === 'branches' ? g.branches : g.log) && !g.errors[t]);
+    if (missing.length) void Promise.all(missing.map((t) => this.loadTab(t, true))).then(() => this.changed?.());
+  }
+  /** Background reads after a write. A failure here is a read failure, never a failed write. */
+  private async afterWrite(after?: () => Promise<unknown>) {
+    const g = this.git;
+    const done = this.notice;
+    if (g.branches) g.stale.branches = true;
+    if (g.log) g.stale.log = true;
+    try {
+      await Promise.all([after?.(), this.view === 'git' ? this.refreshLists() : undefined]);
+    } catch {
+      /* loadTab records its own error */
+    }
+    if (this.view === 'git') void this.loadPreview();
+    // Say so only while the write's own message is still showing; a later key owns the footer.
+    if ((g.errors.branches || g.errors.log) && this.notice === done) this.notice = `${done}（分支或提交历史读取失败，显示的可能是旧数据）`;
+    this.changed?.();
   }
   private async gitEdit(p: Extract<Panel, { kind: 'commit' } | { kind: 'tree' }>, key: Key) {
     if (typeof key === 'object' && 'kind' in key) return;
@@ -1366,6 +1627,13 @@ export class State {
       const message = p.text.trim();
       if (!message) {
         this.notice = '请输入提交说明';
+        return;
+      }
+      // The status may have gone out of date while the box was open: keep the message, refresh,
+      // and let the user press Enter again once the status is current. Never committed blind.
+      if (this.gitStale || !this.git.status) {
+        this.notice = 'Git 状态已过期，未提交；正在刷新，说明已保留，请稍后再按 Enter';
+        void this.refreshGit().then(() => this.changed?.());
         return;
       }
       return this.gitWrite((api) => api.gitCommit?.call(this.api, message), '已提交');

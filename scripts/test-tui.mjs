@@ -1511,7 +1511,7 @@ function tty(env, bin, repo) {
     return;
   }
   const program = String.raw`
-import os, pty, termios, subprocess, select, time, sys, signal, fcntl, struct
+import os, pty, termios, subprocess, select, time, sys, signal, fcntl, struct, re, unicodedata
 for action in ['q','ctrl-c','SIGTERM','SIGINT','SIGHUP','exit']:
     master, slave = pty.openpty()
     def size(cols):
@@ -1544,8 +1544,20 @@ for action in ['q','ctrl-c','SIGTERM','SIGINT','SIGHUP','exit']:
         child.send_signal(signal.SIGWINCH)
         wait_for('选卡片'.encode())
         if action=='q':
+            # Find [3 系统架构] in the newest drawn top row of this 128-column frame and click it
+            # (frames start with \x1b[1;1H\x1b[2K); then clear the buffer for the next frame.
+            row = ''
+            for part in reversed(bytes(buf).split(b'\x1b[1;1H')):
+                text = re.sub(rb'\x1b\[[0-9;?]*[A-Za-z]', b'', part.split(b'\x1b[2;1H')[0]).decode('utf8', 'replace')
+                if '[3' in text:
+                    row = text
+                    break
+            assert row, bytes(buf[-400:])
+            col = 0
+            for ch in row[:row.index('[3')]:
+                col += 2 if unicodedata.east_asian_width(ch) in 'WF' else 1
             buf.clear()
-            os.write(master,b'\x1b[<0;125;1M\x1b[<0;125;1m')
+            os.write(master,f'\x1b[<0;{col+3};1M\x1b[<0;{col+3};1m'.encode())
             wait_for('▸[3 系统架构]'.encode())
         if action=='exit': child.send_signal(signal.SIGUSR2)
         elif action.startswith('SIG'): child.send_signal(getattr(signal,action))
@@ -1607,7 +1619,8 @@ async function integration() {
   try {
     mkdirSync(home);
     mkdirSync(repo);
-    git('init', '-q');
+    // A fixed branch name: the top bar (and the PTY click below) never depends on git defaults.
+    git('init', '-q', '-b', 'main');
     const path = '入口 文件.ts';
     writeFileSync(join(repo, path), '// 文件\nexport const login = "旧版本锚点";\n');
     git('add', '--', path);
@@ -1780,6 +1793,17 @@ async function integration() {
     assert.doesNotMatch(out, banned);
     bounds(out.slice(0, -1).split('\n'), 80, 28);
     assert.match(cli(['tui', '--once', '--view', 'arch'], 0, repo), /▸\[3 系统架构/);
+    // One Git frame waits for the selected file's diff: real changed lines, never the loading text.
+    for (let i = 0; i < 3; i++) {
+      const git = cli(['tui', '--once', '--view', 'git', '--width', '120', '--height', '18'], 0, repo);
+      assert.doesNotMatch(git, /正在读取差异/, git);
+      assert.match(git, /入口 文件\.ts/, git);
+      // Inside the preview box (the left column may be at a box border on that row).
+      assert.match(git, /│-export const login = /, git);
+      assert.match(git, /│\+export const login = /, git);
+      assert.doesNotMatch(git, /\x1b/);
+      bounds(git.slice(0, -1).split('\n'), 120, 18);
+    }
     tty(env, bin, repo);
     const { run } = await tool('start_run', { harness: 'TUI', title: '回归登录流程' });
     await tool('record_span', {

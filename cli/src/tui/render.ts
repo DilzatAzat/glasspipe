@@ -95,11 +95,14 @@ const help = [
   'n 切换待确认项    a 确认通过    x 还要再改',
   '/ 全局搜索    Enter 查找或跳转    退格编辑',
   'f 文件树：Tab 按模块 / 按目录    / 过滤    m 跳到模块',
-  '4 Git：Tab 或 b / l 切换 变更 · 分支 · 日志',
+  '4 Git：左侧 文件 · 变更 / [b] 本地分支 / [l] 提交历史 同屏',
+  'Git 里 Tab 只在这三个列表间循环；1–4 仍切换顶栏视图',
+  '单击列表、标题或行即聚焦并选中；j / k 选行；状态和右侧预览只读',
   's / 空格 暂存或取消（分组头 = 整个模块）    S 全部',
   'c 提交    u 丢弃改动    P 推送（都会先确认）',
   'Enter 跳到模块或切换分支    t 切换已暂存 / 未暂存差异',
-  'J / K 或滚轮 滚动右侧差异    底栏提示可点击',
+  'J / K、PgUp / PgDn 滚动右侧差异    底栏提示可点击',
+  '滚轮：列表上滚动该列表，右侧滚动差异；状态框不响应',
   'R 重新扫描    ? 帮助    q / Ctrl-C 退出',
 ];
 function modalLines(s: State, width: number, height: number) {
@@ -194,37 +197,55 @@ function modalLines(s: State, width: number, height: number) {
 function header(s: State, width: number, color: boolean) {
   const statusText = s.data.is_demo ? '示例只读' : !color ? '快照' : s.connected ? '● 实时' : '○ 重连中';
   const short: Record<string, string> = { work: '工作', journey: '流程', arch: '架构' };
-  // The three map tabs keep their right-aligned places; the Git tab sits just left of them
-  // and carries the branch badge, taking room only from the project name.
-  const tabs = views.map((view, i) => {
-    const name = width < 40 ? '' : width < 64 && view !== s.view ? short[view] : labels[view];
-    return `${view === s.view ? '▸' : ' '}[${i + 1}${name ? ' ' + name : ''}]`;
-  });
-  const space = Math.max(0, width - displayWidth(tabs.join('')));
-  const brand = space >= 18 ? 'Glasspipe │ ' : space >= 10 ? 'GP │ ' : '';
-  const marker = s.view === 'git' ? '▸' : ' ';
   // A failed refresh keeps the last status visible but says it may be out of date.
   const badge = gitBadge(s.git.status) + (s.git.status?.is_git && s.gitStale ? ' (过期)' : '');
-  const fixed = displayWidth(brand + statusText) + 1;
-  const git = [`Git${badge ? ' ' + badge : ''}`, 'Git', '']
-    .map((label) => `${marker}[4${label ? ' ' + label : ''}]`)
-    .find((tab, i, all) => i === all.length - 1 || space - fixed - displayWidth(tab) >= 8);
-  const gitText = git && space - fixed - displayWidth(git) >= 0 ? git : '';
-  const gitWidth = displayWidth(gitText);
-  const room = space - fixed - gitWidth;
-  const prefix = pad(brand + (room > 0 ? fit(s.data.project_name, room) + ' ' : '') + statusText, space - gitWidth);
+  // Tabs always read [1] [2] [3] [4] from left to right, flush right. When room runs out the
+  // Git badge goes first (Git ⎇ … → Git → bare [4]), then the map tabs shorten.
+  const mark = (view: string) => (view === s.view ? '▸' : ' ');
+  const mapTabs = (level: number) =>
+    views.map((view, i) => {
+      const name = level === 0 || (level === 1 && view === s.view) ? labels[view] : level <= 2 ? short[view] : '';
+      return `${mark(view)}[${i + 1}${name ? ' ' + name : ''}]`;
+    });
+  const gitTabs = [`Git${badge ? ' ' + badge : ''}`, 'Git', ''].map((label) => `${mark('git')}[4${label ? ' ' + label : ''}]`);
+  const brandFor = (space: number) => (space >= 18 ? 'Glasspipe │ ' : space >= 10 ? 'GP │ ' : '');
+  // Prefer the longest tabs that leave a little room for the project and status on the left.
+  const want = displayWidth(statusText) + 1;
+  // Steps from widest to narrowest: full names with each Git form, then shorter map names
+  // with the bare [4]. Each step is narrower than the one before, so nothing comes back.
+  const steps = [
+    ...gitTabs.map((git) => ({ maps: mapTabs(0), git })),
+    ...[1, 2, 3].map((level) => ({ maps: mapTabs(level), git: gitTabs[2] })),
+  ];
+  const chosen =
+    steps.find(({ maps, git }) => {
+      const used = displayWidth([...maps, git].join(''));
+      // The badge needs 8 extra cells of slack, the plain tabs only the status text.
+      return used + (git === gitTabs[0] && badge ? want + 8 : want) <= width;
+    }) ?? steps.at(-1)!;
+  const tabs = [...chosen.maps, chosen.git];
+  const tabViews = [...views, 'git' as const];
+  const tabsWidth = displayWidth(tabs.join(''));
+  const space = Math.max(0, width - tabsWidth);
+  // The connection state is reserved first and never cut; brand and project share what is left.
+  const status = displayWidth(statusText) < space ? statusText : '';
+  // Room left of the status, keeping one space before it.
+  const left = space - (status ? displayWidth(status) + 1 : 0);
+  // The brand needs its own width plus a few cells for the project name.
+  const brand = brandFor(left);
+  const room = left - displayWidth(brand);
+  const prefix = pad(brand + (room > 1 ? fit(s.data.project_name, room - 1) + ' ' : '') + status, space);
   let text = paint(prefix, cyan, color);
   s.tabs = [];
-  if (gitText) {
-    s.tabs.push({ x: space - gitWidth, y: 0, width: gitWidth, height: 1, view: 'git' });
-    text += paint(gitText, s.view === 'git' ? selected : badge ? gold : dim, color);
-  }
   let x = space;
   for (const [i, tab] of tabs.entries()) {
     const visible = fit(tab, width - x);
     const size = displayWidth(visible);
-    s.tabs.push({ x, y: 0, width: size, height: 1, view: views[i] });
-    text += paint(visible, views[i] === s.view ? selected : dim, color);
+    if (!size) break;
+    const view = tabViews[i];
+    s.tabs.push({ x, y: 0, width: size, height: 1, view });
+    const tone = view === s.view ? selected : view === 'git' && badge ? gold : dim;
+    text += paint(visible, tone, color);
     x += size;
   }
   return text;

@@ -252,19 +252,39 @@ async function workbench(api = fakeGit(), view = 'arch') {
 }
 const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
 
-// 1. Top-bar badge and card change marks; the 1/2/3 tabs keep their places.
+// 1. Top-bar badge and card change marks; tabs read 1 2 3 4 from left to right.
 {
   const { s } = await workbench();
   const rows = plain(s, 140, 18);
-  assert.match(rows[0], /\[4 Git ⎇ main ↑1 ✎3 ●2\] \[1 工作白盒\] \[2 用户全流程\]▸\[3 系统架构\]$/);
+  assert.match(rows[0], /\[1 工作白盒\] \[2 用户全流程\]▸\[3 系统架构\] \[4 Git ⎇ main ↑1 ✎3 ●2\]$/);
   // Cards: 代码感知 has one staged and one working-tree file; 接口层 has one of each.
   assert.match(rows.join('\n'), /代码感知.*✎1 ●1/);
   assert.match(rows.join('\n'), /接口层.*✎1 ●1/);
-  // Narrow: the badge yields first, the map tabs stay.
+  // Narrow: the badge yields first (Git ⎇ … → Git → [4]), then the map names; 1 2 3 4 always.
+  const order = (top) => [...top.matchAll(/\[(\d)/g)].map((m) => m[1]).join('');
+  let stage = 0;
+  for (let w = 160; w >= 1; w--) {
+    const top = plain(s, w, 14)[0];
+    assert(displayWidth(top) <= w, `${w}: ${top}`);
+    const seen = order(top);
+    assert('1234'.startsWith(seen), `${w}: tabs out of order: ${top}`);
+    if (w >= 24) assert.equal(seen, '1234', `${w}: all four tabs: ${top}`);
+    // The badge goes before any map tab shortens.
+    const now = /\[4 Git ⎇/.test(top) ? 0 : /\[4 Git\]/.test(top) ? 1 : 2;
+    assert(now >= stage, `${w}: badge came back: ${top}`);
+    stage = now;
+    if (/\[4 Git ⎇/.test(top)) assert.match(top, /\[1 工作白盒\] \[2 用户全流程\]▸\[3 系统架构\]/, `${w}: map names before the badge`);
+    // Click areas sit exactly on the painted tabs.
+    for (const t of s.tabs) {
+      const cell = [...top].reduce((acc, ch) => { if (acc.x < t.x) acc.x += displayWidth(ch), acc.i++; return acc; }, { x: 0, i: 0 });
+      const label = [...top].slice(cell.i).join('');
+      // A tab cut by the edge (`[…`) still sends its own view.
+      assert.match(label, new RegExp(`^[▸ ]?(\\[${['work', 'journey', 'arch', 'git'].indexOf(t.view) + 1}|\\[?…)`), `${w}: ${t.view} hit at ${t.x}: ${top}`);
+    }
+  }
   for (const w of [80, 56, 48]) {
     const top = plain(s, w, 14)[0];
-    assert.match(top, /\[3( 系统架构| 架构)?\]$/, top);
-    assert(displayWidth(top) <= w);
+    assert.match(top, /\[1[^\]]*\] \[2[^\]]*\]▸\[3[^\]]*\] \[4[^\]]*\]$/, top);
   }
   // Not a repository, or a service without Git: no badge and no card marks.
   const none = new State(snapshot(), { ...fakeGit(), gitStatus: async () => statusOf([], { is_git: false, branch: null }) }, 'arch');
@@ -272,9 +292,9 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   assert.doesNotMatch(plain(none, 140, 18).join('\n'), /⎇|✎|●\d/);
   const legacy = new State(snapshot(), { file: async () => ({}) }, 'arch');
   await legacy.refreshGit();
-  assert.match(plain(legacy, 140, 18)[0], /\[4 Git\] \[1 工作白盒\]/);
+  assert.match(plain(legacy, 140, 18)[0], /\[3 系统架构\] \[4 Git\]$/);
   frames(s, /代码感知/);
-  pass('top-bar Git badge (⎇ main ↑1 ✎3 ●2), card marks ✎N/●N, map tabs unchanged, legacy service degrades');
+  pass('top bar reads [1] [2] [3] [4 Git ⎇ main ↑1 ✎3 ●2]; badge yields before map names; 1..160 cols bounded with exact hit areas; card marks; legacy degrades');
 }
 
 // 2. [4 Git] by key and by mouse; [变更][分支][日志] by Tab, b/l and mouse.
@@ -291,7 +311,7 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   assert.equal(s.git.tab, 'branches');
   await click(s, find(rows, '[日志]').col + 1, 1);
   assert.equal(s.git.tab, 'log');
-  assert.deepEqual(last(api, 'log'), ['log', 25]);
+  assert.deepEqual(last(api, 'log'), ['log', 30]);
   await press(s, 'tab');
   assert.equal(s.git.tab, 'changes');
   await press(s, 'b');
@@ -318,7 +338,7 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   await press(s, '4');
   const rows = plain(s, 140, 24);
   const body = rows.join('\n');
-  for (const group of ['◆ 接口层 (1)', '◆ 代码感知 (2)', '◆ 其他文件 (1)']) assert(body.includes(group), group);
+  for (const group of ['── ◆ 接口层 (1)', '── ◆ 代码感知 (2)', '── ◆ 其他文件 (1)']) assert(body.includes(group), group);
   assert.match(body, /\[◐\] M src\/api\.ts +\+2 -2/);
   assert.match(body, /\[●\] M src\/scan\.ts +\+12 -3/);
   assert.match(body, /\[ \] M src\/watch\.ts +\+4 -1/);
@@ -327,7 +347,8 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   for (const f of initialFiles()) assert(body.includes(f.path), f.path);
   // Wide: two columns. The first file is selected; its working-tree diff is on the right.
   assert.equal(s.gitChanges[s.git.index.changes].file.path, 'src/api.ts');
-  assert.match(rows[2], /│M src\/api\.ts · 未暂存的改动  t 切换/);
+  assert.match(rows[2], /╮╭─未暂存改动 · J\/K 滚动─/);
+  assert.match(rows[3], /││M src\/api\.ts · 未暂存的改动  t 切换 +│$/);
   assert.match(body, /-工作区旧/);
   assert.deepEqual(last(api, 'diff'), ['diff', { path: 'src/api.ts', staged: false }]);
   // t shows the staged side of a partly staged file.
@@ -344,12 +365,13 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   await wheel(s, pane.x + 2, pane.y + 3);
   assert.equal(s.git.diffScroll, 3);
   assert.equal(s.git.index.changes, index);
-  // The wheel over the list moves the selection.
-  await wheel(s, 2, 4);
+  // The wheel over the focused list moves the selection.
+  await wheel(s, 2, s.git.rows.find((r) => r.tab === 'changes').y);
   assert.notEqual(s.git.index.changes, index);
   // Narrow: list on top, detail below.
   const narrow = plain(s, 60, 20).join('\n');
-  assert.match(narrow, /─ 详情 ─/);
+  assert.match(narrow, /╭─文件 · 变更─/);
+  assert.match(narrow, /╯\n╭─[^\[]/);
   frames(s, /\[变更\]/);
   pass('变更 grouped by module (◆ 接口层 / ◆ 代码感知 / ◆ 其他文件), all files, right-pane diff, t side, J/K and wheel scroll');
 }
@@ -1088,6 +1110,1096 @@ const pickFile = (s, path) => {
     for (const row of rows) assert(displayWidth(row) <= w, `${w}: ${stripAnsi(row)}`);
   }
   pass('404 for a real commit keeps its message (only Not found: <route> means unsupported); checkout reads status.branch; sub-tabs fit 1..40 cols');
+}
+
+// L1. Lazygit layout, tall (140×32): status + files + branches + commits on the left, one preview on the right.
+{
+  const { s, api } = await workbench(fakeGit(), 'arch');
+  await press(s, '4');
+  // Entering loads status, branches and the log together.
+  // Counted from this entry only (workbench() already read status once).
+  for (const kind of ['status', 'branches', 'log'])
+    assert.equal(api.calls.filter((c) => c[0] === kind).length - (kind === 'status' ? 1 : 0), 1, `${kind} read once on entry`);
+  const rows = plain(s, 140, 32);
+  const text = rows.join('\n');
+  bounds(render(s, 140, 32, true), 140, 32);
+  // Panel titles never reuse the top bar's 1–4: real keys (b, l) or none.
+  for (const title of ['╭─状态─', '╭─文件 · 变更─', '╭─[b]─本地分支─', '╭─[l]─提交历史─', '╭─未暂存改动 · J/K 滚动─'])
+    assert(text.includes(title), `${title}\n${text}`);
+  assert.match(text, /│● 演示项目 → main ↑1 ✎3 ●2/);
+  assert.match(text, /│\* main ✓/);
+  assert.match(text, /│○ c0ffee0 改进代码感知 \[代码感知\] +2 小时前│/);
+  // Each list ends in a `N of M` counter; the files counter follows the selection.
+  assert.match(text, /─2 of 7─╯/);
+  assert.match(text, /─1 of 2─╯/);
+  // The left column is about 38% wide, within 30..54; both columns are rounded boxes.
+  const files = s.git.panels.find((p) => p.tab === 'changes');
+  assert(files.width >= 30 && files.width <= 54, `left width ${files.width}`);
+  assert.equal(s.git.pane.x, files.width);
+  // Body = rows minus the top bar, the context strip and the footer.
+  assert.equal(s.git.pane.height, 32 - 3);
+  // Focus: bright green border on the focused panel, grey on the others.
+  const colored = render(s, 140, 32, true);
+  const at = (p) => colored[p.y];
+  assert(at(files).startsWith('\x1b[1;32m╭'), JSON.stringify(at(files).slice(0, 20)));
+  const branches = s.git.panels.find((p) => p.tab === 'branches');
+  assert(at(branches).startsWith('\x1b[90m╭'), JSON.stringify(at(branches).slice(0, 20)));
+  // The selected row is a bright bar; other panels mark their current row in reverse.
+  assert(colored.some((r) => r.includes('\x1b[1;97;44m[◐] M src/api.ts')), 'focused selection bar');
+  assert(colored.some((r) => r.includes('\x1b[7m* main ✓')), 'unfocused current row in reverse');
+  // Tab moves the focus; the border colors follow.
+  await press(s, 'tab');
+  const after = render(s, 140, 32, true);
+  assert(after[s.git.panels.find((p) => p.tab === 'branches').y].startsWith('\x1b[1;32m╭'));
+  assert.match(stripAnsi(after.join('\n')), /╭─分支与工作树─/);
+  await press(s, 'tab');
+  assert.match(plain(s, 140, 32).join('\n'), /╭─提交详情─/);
+  pass('L1 140×32: 状态 / 文件 · 变更 / [b] 本地分支 / [l] 提交历史 + read-only preview, rounded boxes, N of M counters, focus colors, one read each on entry');
+}
+
+// L2. Short screen (120×18, tmux bottom pane): no status box; the focused panel gets the room,
+// the other two keep 3 rows (top, current row, counter) and stay clickable.
+{
+  const { s } = await workbench(fakeGit(), 'arch');
+  await press(s, '4');
+  const rows = plain(s, 120, 18);
+  const text = rows.join('\n');
+  bounds(render(s, 120, 18, true), 120, 18);
+  assert(!text.includes('╭─状态─'), 'no status box under 20 rows');
+  const p = Object.fromEntries(s.git.panels.map((x) => [x.tab, x]));
+  assert.equal(p.branches.height, 3);
+  assert.equal(p.log.height, 3);
+  // 18 rows leave a 15-row body: 9 for the focused panel, 3 + 3 for the others.
+  assert.equal(p.changes.height, 15 - 6);
+  assert.equal(p.changes.y + p.changes.height + p.branches.height + p.log.height, 2 + 15);
+  assert.match(rows[p.branches.y + 1], /│\* main ✓/);
+  assert.match(rows[p.log.y + 1], /│○ c0ffee0 /);
+  // Focusing the log gives it the room instead.
+  await click(s, p.log.x + 3, p.log.y);
+  assert.equal(s.git.tab, 'log');
+  render(s, 120, 18);
+  const q = Object.fromEntries(s.git.panels.map((x) => [x.tab, x]));
+  assert.equal(q.log.height, 9);
+  assert.equal(q.changes.height, 3);
+  // Between 11 and 19 rows the layout keeps both columns; under 11 it stacks.
+  // Body heights: 14 rows → 11 (two columns), 13 rows → 10 (single column).
+  for (const h of [14, 17, 22]) {
+    render(s, 120, h);
+    assert.equal(s.git.panels.length, 3, `${h}: three panels`);
+    bounds(render(s, 120, h, true), 120, h);
+  }
+  render(s, 120, 13);
+  assert.equal(s.git.panels.length, 1, '10-row body: single column');
+  pass('L2 120×18 accordion: no status box, focused panel 9 rows, others 3 rows each, click on a frame refocuses');
+}
+
+// L3. A clean working tree still shows branches and commits; the preview has an overview.
+{
+  const api = fakeGit();
+  api.external({ files: () => [] });
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  for (const [w, h] of [[140, 32], [140, 28], [120, 18]]) {
+    const text = plain(s, w, h).join('\n');
+    assert.match(text, /│✓ 工作区干净/, `${w}x${h}`);
+    assert.match(text, /\* main ✓/, `${w}x${h} branches`);
+    assert.match(text, /c0ffee0 改进代码感知/, `${w}x${h} commits`);
+    assert.match(text, /╭─提交详情─/, `${w}x${h}`);
+    assert.match(text, /工作区干净，没有未提交的改动/, `${w}x${h}`);
+    assert.match(text, /最新提交 c0ffee0 改进代码感知/, `${w}x${h}`);
+  }
+  // Moving to a branch or commit shows its own details at once.
+  await press(s, 'b');
+  assert.match(plain(s, 140, 28).join('\n'), /╭─分支与工作树─[\s\S]*工作树 \(2\)/);
+  await press(s, 'l');
+  assert.match(plain(s, 140, 28).join('\n'), /\+提交后/);
+  pass('L3 clean tree: ✓ 工作区干净 in the files box, branches and commits stay visible, overview then branch / commit details');
+}
+
+// L4. Mouse: clicks focus across panels and select the row; the wheel scrolls the panel under it.
+{
+  const api = fakeGit();
+  const many = Array.from({ length: 30 }, (_, i) => ({ hash: `h${i}`.padEnd(10, '0'), short_hash: `h${String(i).padStart(6, '0')}`, subject: `提交 ${i}`, author: 'Dev', relative_time: `${i} 天前`, files: [], modules: [] }));
+  api.gitLog = async (limit) => (api.calls.push(['log', limit]), { project_id: 'proj', is_git: true, commits: many });
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  let rows = plain(s, 140, 32);
+  // Click a branch row while files are focused: focus moves and that row is selected.
+  const branchRow = s.git.rows.find((r) => r.tab === 'branches' && r.index === 1);
+  await click(s, branchRow.x + 4, branchRow.y);
+  assert.equal(s.git.tab, 'branches');
+  assert.equal(s.git.index.branches, 1);
+  assert.match(plain(s, 140, 32).join('\n'), /feat\/tree/);
+  // Clicking the selected row again acts like Enter (checkout). Focus resized the panel: re-read its rows.
+  render(s, 140, 32);
+  const again = s.git.rows.find((r) => r.tab === 'branches' && r.index === 1);
+  await click(s, again.x + 4, again.y);
+  assert.deepEqual(last(api, 'checkout'), ['checkout', 'feat/tree']);
+  // Click a commit row: focus and selection in one step, its diff on the right.
+  rows = plain(s, 140, 32);
+  const commit = s.git.rows.find((r) => r.tab === 'log' && r.index === 2);
+  await click(s, commit.x + 3, commit.y);
+  assert.equal(s.git.tab, 'log');
+  assert.equal(s.git.index.log, 2);
+  assert.deepEqual(last(api, 'diff'), ['diff', { commit: many[2].hash }]);
+  // Click a file box frame: focus goes back to files.
+  render(s, 140, 32);
+  const filesBox = s.git.panels.find((p) => p.tab === 'changes');
+  await click(s, filesBox.x + 1, filesBox.y);
+  assert.equal(s.git.tab, 'changes');
+  // A checkbox in an unfocused panel still stages that file directly.
+  await press(s, 'b');
+  render(s, 140, 32);
+  // The unfocused files box is shorter: take any visible file row with working-tree changes.
+  const visible = s.git.rows.find((r) => r.tab === 'changes' && r.check && (s.gitChanges[r.index]?.file?.unstaged || s.gitChanges[r.index]?.file?.untracked));
+  assert(visible, 'a stageable file row is visible in the unfocused files box');
+  const path = s.gitChanges[visible.index].file.path;
+  await click(s, visible.check.x + 1, visible.check.y);
+  assert.deepEqual(last(api, 'stage'), ['stage', { paths: [path] }]);
+  assert.equal(s.git.tab, 'changes');
+  // Wheel over the unfocused commits panel scrolls that panel only.
+  render(s, 140, 32);
+  const log = s.git.panels.find((p) => p.tab === 'log');
+  const focusBefore = s.git.tab, selBefore = s.git.index.log, filesSel = s.git.index.changes;
+  await wheel(s, log.x + 3, log.y + 2);
+  await wheel(s, log.x + 3, log.y + 2);
+  render(s, 140, 32);
+  assert.equal(s.git.listScroll.log, 2, 'commits panel scrolled by itself');
+  assert.equal(s.git.tab, focusBefore);
+  assert.equal(s.git.index.log, selBefore);
+  assert.equal(s.git.index.changes, filesSel);
+  assert.match(plain(s, 140, 32)[log.y + 1], /h000002/);
+  // Wheel over the preview scrolls the diff; over the focused panel it moves the selection.
+  const pane = s.git.pane;
+  const diffBefore = s.git.diffScroll;
+  await wheel(s, pane.x + 5, pane.y + 5);
+  assert.equal(s.git.diffScroll, diffBefore + 3);
+  const files = s.git.panels.find((p) => p.tab === 'changes');
+  await wheel(s, files.x + 3, files.y + 2);
+  assert.notEqual(s.git.index.changes, filesSel);
+  // Keyboard is unchanged: Tab cycles, b / l jump, j / k select, J / K scroll the diff.
+  await press(s, 'tab');
+  assert.equal(s.git.tab, 'branches');
+  await press(s, 'l');
+  assert.equal(s.git.tab, 'log');
+  await press(s, 'j');
+  assert.equal(s.git.index.log, selBefore + 1);
+  render(s, 140, 32);
+  // A commit diff long enough to scroll: J moves it by exactly 3.
+  assert(s.git.diffMax > 3 || (api.gitDiff = async (t) => ({ project_id: 'proj', commit: t.commit, path: '', truncated: false, has_changes: true, stats: { additions: 40, deletions: 0 }, diff: '@@ -0,0 +1,40 @@\n' + Array.from({ length: 40 }, (_, i) => `+l${i}`).join('\n') })));
+  if (s.git.diffMax <= 3) {
+    s.git.preview = undefined;
+    await press(s, 'k');
+    await press(s, 'j');
+    render(s, 140, 32);
+  }
+  assert(s.git.diffMax > 3, `diffMax ${s.git.diffMax}`);
+  const d = s.git.diffScroll;
+  await press(s, 'J');
+  assert.equal(s.git.diffScroll, d + 3);
+  pass('L4 mouse: row click focuses its panel and selects it, again = Enter, frame click focuses, checkbox stages, wheel scrolls the panel / preview under it');
+}
+
+// L5. Rich diff: gold file header with a rule, cyan @@, tinted -/+ lines and word highlights.
+{
+  const api = fakeGit();
+  const diff = [
+    'diff --git a/src/api.ts b/src/api.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/api.ts',
+    '+++ b/src/api.ts',
+    '@@ -1,4 +1,5 @@ func main',
+    ' func main() {',
+    '-  http.HandleFunc("/", handleIndex)',
+    '+  http.HandleFunc("/", logged(handleIndex))',
+    '   log.Fatal(listen())',
+    '+// 中文注释：记录每一次请求的方法和路径，以便排查问题',
+    '-old\x1b[31mred\x1b[0m',
+    ' }',
+  ].join('\n');
+  api.gitDiff = async (t) => ({ project_id: 'proj', path: t.path, staged: t.staged, has_changes: true, truncated: false, diff, stats: { additions: 2, deletions: 2 } });
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  const colored = render(s, 140, 32, true);
+  const all = colored.join('\n');
+  assert(all.includes('\x1b[1;33msrc/api.ts'), 'gold file header');
+  assert(/\x1b\[1;33msrc\/api\.ts\x1b\[0m \x1b\[33m─{10,}/.test(all), 'gold rule after the file header');
+  assert(all.includes('\x1b[36m@@ -1,4 +1,5 @@ func main'), 'cyan hunk header');
+  assert(!stripAnsi(all).includes('index 1111111'), 'git bookkeeping lines hidden');
+  // Paired -/+ lines: whole line tinted, the changed part brighter.
+  assert(all.includes('\x1b[37;48;5;52m-  http.HandleFunc("/", '), 'removed line base');
+  assert(all.includes('\x1b[37;48;5;22m+  http.HandleFunc("/", \x1b[0m\x1b[1;97;48;5;28mlogged(handleIndex)\x1b[0m\x1b[37;48;5;22m)'), 'word highlight on +');
+  // The tint fills the rest of the row too.
+  assert(/\x1b\[37;48;5;22m +\x1b\[0m\x1b\[90m│/.test(all), 'added line background to the edge');
+  // Project escape codes are text, never terminal control.
+  assert(!all.includes('\x1b[31mred'), 'no injected SGR');
+  assert(stripAnsi(all).includes('-oldred'), 'escape sequence stripped by clean()');
+  // CJK lines wrap inside the box and keep their tint; borders never move.
+  const plainRows = colored.map(stripAnsi);
+  for (const [i, row] of plainRows.entries()) {
+    assert(displayWidth(row) <= 140, `row ${i}`);
+    if (i >= 2 && i < 31) assert.match(row, /│$|╮$|╯$/, `right border on row ${i}: ${row}`);
+  }
+  assert(plainRows.some((r) => r.includes('+// 中文注释')), 'CJK diff line shown');
+  // Narrow box: a long CJK line wraps to several rows, all tinted, all inside the frame.
+  const narrow = render(s, 76, 30, true);
+  // The long CJK line wraps; every row it covers keeps the added-line tint to the border.
+  const cjk = narrow.filter((r) => /中文注释|记录每一次|方法和路径|排查问题/.test(stripAnsi(r)));
+  assert(cjk.length >= 2, `wrapped CJK rows: ${cjk.length}`);
+  // The last cell inside the preview border carries the added-line tone on every wrapped row.
+  for (const r of cjk) {
+    const parts = r.split(/(\x1b\[[0-9;]*m)/);
+    let tone = '', lastTone = '';
+    // Walk to the final │ (the preview's right border) and remember the tone of the cell before it.
+    const end = r.lastIndexOf('│');
+    let pos = 0;
+    for (const p of parts) {
+      if (p.startsWith('\x1b[')) {
+        tone = p;
+        pos += p.length;
+        continue;
+      }
+      for (const ch of p) {
+        if (pos >= end) break;
+        if (ch !== '│') lastTone = tone;
+        pos += ch.length;
+      }
+    }
+    assert.equal(lastTone, '\x1b[37;48;5;22m', `tint reaches the border: ${JSON.stringify(r.slice(-80))}`);
+  }
+  for (const r of narrow) assert(displayWidth(stripAnsi(r)) <= 76);
+  // Without color: plain text only.
+  const mono = render(s, 140, 32, false).join('\n');
+  assert(!/\x1b/.test(mono), 'no ANSI without color');
+  assert.match(mono, /src\/api\.ts ─+│/);
+  pass('L5 rich diff: gold header + rule, cyan @@, dark red / green lines, bright word highlights, injected escapes as text, CJK in frame, no ANSI without color');
+}
+
+// L6. Every width 1..160 at several heights: within bounds, plain and colored, all four tabs.
+{
+  const { s } = await workbench(fakeGit(), 'arch');
+  await press(s, '4');
+  // A CJK project name and paths with wide characters.
+  s.data.project_name = '演示项目名称很长的中文工程';
+  for (const tab of ['changes', 'branches', 'log']) {
+    if (s.git.tab !== tab) await press(s, tab === 'branches' ? 'b' : tab === 'log' ? 'l' : 'tab');
+    for (const h of [6, 10, 11, 18, 20, 32])
+      for (let w = 1; w <= 160; w++)
+        for (const color of [false, true]) {
+          const rows = render(s, w, h, color);
+          assert.equal(rows.length, h);
+          for (const row of rows) {
+            assert(displayWidth(row) <= w, `${tab} ${w}x${h} color=${color}: ${stripAnsi(row)}`);
+            assert.doesNotMatch(stripAnsi(row), banned);
+          }
+        }
+  }
+  pass('L6 1..160 cols × 6 heights × 3 panels, plain and colored: every row within the width, CJK names never break the frames');
+}
+
+// ---- T-1230-07 regressions -------------------------------------------------------------------
+/** Replaces api[name] with a gate: every call parks until the test releases it. */
+function gate(api, name) {
+  const real = api[name];
+  const waiting = [];
+  api[name] = (...args) => {
+    const d = deferred();
+    waiting.push({ args, d, run: () => real(...args).then(d.resolve, d.reject) });
+    return d.promise;
+  };
+  return {
+    waiting,
+    release: async (i = 0) => (waiting.splice(i, 1)[0].run(), settle()),
+    fail: async (i = 0, e = new ApiError(503, 'OFFLINE', 'offline')) => (waiting.splice(i, 1)[0].d.reject(e), settle()),
+    restore: () => (api[name] = real),
+  };
+}
+
+// P0-1. richDiff walks hunks with a state machine: no body line is ever taken for a header,
+// and every iteration makes progress. Run in a child process so a hang fails within seconds.
+{
+  const { spawnSync } = await import('node:child_process');
+  const probe = `
+    const { richDiff } = await import(${JSON.stringify(join(root, 'cli/dist/cli/tui/gitView.js'))});
+    const cases = {
+      dashLine: 'diff --git a/x.md b/x.md\\nindex 1..2 100644\\n--- a/x.md\\n+++ b/x.md\\n@@ -1,2 +1 @@\\n----\\n Title',
+      bare: ['@@ -1 +0,0 @@\\n---', '@@ -1 +0,0 @@\\n----', '@@ -1 +0,0 @@\\n---x', '@@ -1 +0,0 @@\\n-abc'].join('\\n'),
+      sql: 'diff --git a/q.sql b/q.sql\\n--- a/q.sql\\n+++ b/q.sql\\n@@ -1 +1 @@\\n--- comment\\n+++ comment',
+      plus: '@@ -1 +1,2 @@\\n x\\n++++',
+      multi: 'diff --git a/foo b/bar.ts b/foo b/bar.ts\\n--- a/foo b/bar.ts\\n+++ b/foo b/bar.ts\\n@@ -1 +1 @@\\n-a\\n+b\\ndiff --git a/foo b/foo\\n--- a/foo\\n+++ b/foo\\n@@ -1 +1 @@\\n-c\\n+d',
+      equal: 'diff --git a/foo b/bar.ts b/foo b/bar.ts\\n@@ -1 +1 @@\\n-a\\n+b',
+      unknown: 'diff --git a/one b/two x\\n@@ -1 +1 @@\\n-a\\n+b',
+      quoted: 'diff --git "a/q x" "b/q x"\\n@@ -1 +1 @@\\n-a\\n+b',
+      truncated: '@@ -1,5 +1,5 @@\\n a\\n-b\\n+c\\n d',
+    };
+    const out = {};
+    for (const [k, v] of Object.entries(cases))
+      out[k] = richDiff(v, k === 'multi' ? ['foo b/bar.ts', 'foo'] : []).map((r) => [r.segs.map((x) => x.text).join(''), r.fill ?? r.segs[0]?.tone ?? '']);
+    console.log(JSON.stringify(out));`;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { timeout: 5000, encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr);
+  const r = JSON.parse(run.stdout);
+  const del = '37;48;5;52', add = '37;48;5;22';
+  assert.deepEqual(r.dashLine, [['x.md ', '1;33'], ['@@ -1,2 +1 @@', '36'], ['----', del], [' Title', '']]);
+  assert.deepEqual(r.bare.filter(([, t]) => t === del).map(([x]) => x), ['---', '----', '---x', '-abc']);
+  assert.deepEqual(r.sql.slice(1), [['@@ -1 +1 @@', '36'], ['--- comment', del], ['+++ comment', add]]);
+  assert.deepEqual(r.plus, [['@@ -1 +1,2 @@', '36'], [' x', ''], ['++++', add]]);
+  // Paths containing " b/": known paths win; without them the header is shown as written.
+  assert.deepEqual(r.multi.filter(([, t]) => t === '1;33').map(([x]) => x), ['foo b/bar.ts ', 'foo ']);
+  assert.deepEqual(r.multi.filter(([, t]) => t === del || t === add).map(([x]) => x), ['-a', '+b', '-c', '+d']);
+  // The service diffs with --no-renames, so both halves name the same path: equal halves split exactly.
+  assert.equal(r.equal[0][0], 'foo b/bar.ts ');
+  // Halves that do not match are never guessed at: the header is shown as Git wrote it.
+  assert.equal(r.unknown[0][0], 'a/one b/two x ');
+  assert.equal(r.quoted[0][0], '"a/q x" "b/q x" ');
+  assert.deepEqual(r.truncated.map(([x]) => x), ['@@ -1,5 +1,5 @@', ' a', '-b', '+c', ' d']);
+  // The same lines through the workbench: shown in the preview, tinted, within bounds.
+  const api = fakeGit();
+  api.gitDiff = async (t) => ({ project_id: 'proj', path: t.path, staged: t.staged, has_changes: true, truncated: true, diff: 'diff --git a/src/api.ts b/src/api.ts\n--- a/src/api.ts\n+++ b/src/api.ts\n@@ -1,3 +1,2 @@\n----\n--- comment\n+++ comment', stats: { additions: 1, deletions: 2 } });
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  const text = plain(s, 120, 24).join('\n');
+  for (const l of ['│----', '│--- comment', '│+++ comment', '差异已截短']) assert(text.includes(l), `${l}\n${text}`);
+  bounds(render(s, 120, 24, true), 120, 24);
+  pass('P0-1 richDiff: ---- / -- comment / +++ / multi-file / " b/" paths / truncated tail all shown and tinted, no hang (child process, 5 s)');
+}
+
+// P0-2. A click acts on what was drawn. If the list changed since (new file, reorder, file
+// turned into a group header), nothing is written and the user is asked to click again.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  await press(s, 'b');
+  render(s, 120, 18);
+  const drawn = s.git.rows.find((r) => r.tab === 'changes' && r.check);
+  const drawnPath = s.gitChanges[drawn.index].file.path;
+  // Another terminal adds A.ts under the same module; a status read lands, the screen does not redraw.
+  api.external({ files: (fs) => [file('A.ts', { working: 'M', unstaged: true, modules: [mod('api', '接口层')] }), ...fs] });
+  await s.refreshGit();
+  assert.notEqual(s.gitChanges[drawn.index]?.file?.path, drawnPath, 'the row index now holds another entry');
+  const before = api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length;
+  await click(s, drawn.check.x + 1, drawn.check.y);
+  assert.equal(api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length, before, 'stale checkbox: 0 writes');
+  assert.match(s.notice, /列表已更新，请重新点击/);
+  // Same in the focused panel, and for a plain row click (no Enter on a different target).
+  await press(s, 'tab');
+  await press(s, 'tab');
+  render(s, 120, 18);
+  const rowA = s.git.rows.find((r) => r.tab === 'changes' && s.gitChanges[r.index]?.kind === 'file');
+  api.external({ files: (fs) => fs.filter((f) => f.path !== 'A.ts') });
+  await s.refreshGit();
+  await click(s, rowA.check.x + 1, rowA.check.y);
+  assert.equal(api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length, before, 'focused stale checkbox: 0 writes');
+  // A file row whose index is now a group header: refused, never a whole-group write.
+  // One module with a/b/c (rows: group, a, b, c); the drawn row is index 2 (b). Then b and c
+  // move to another module, so index 2 becomes that module's group header.
+  const abc = (m) => ['a', 'b', 'c'].map((n) => file(`src/${n}.ts`, { working: 'M', unstaged: true, modules: [mod(m[n], m[n] === 'api' ? '接口层' : '代码感知')] }));
+  api.external({ files: () => abc({ a: 'api', b: 'api', c: 'api' }) });
+  await s.refreshGit();
+  render(s, 120, 18);
+  const fileRow = s.git.rows.find((r) => r.tab === 'changes' && r.index === 2);
+  assert.equal(s.gitChanges[2].kind, 'file');
+  assert.equal(s.gitChanges[2].file.path, 'src/b.ts');
+  assert(fileRow?.check, 'index 2 drawn with a checkbox');
+  api.external({ files: () => abc({ a: 'api', b: 'scan', c: 'scan' }) });
+  await s.refreshGit();
+  assert.equal(s.gitChanges[2].kind, 'group', 'index 2 is now a group header');
+  const groupWrites = api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length;
+  await click(s, fileRow.check.x + 1, fileRow.check.y);
+  assert.equal(api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length, groupWrites, 'file→group: 0 writes');
+  assert.match(s.notice, /列表已更新/);
+  // After a redraw the same click works.
+  render(s, 120, 18);
+  const fresh = s.git.rows.find((r) => r.tab === 'changes' && r.check && s.gitChanges[r.index].file.unstaged);
+  const stagesBefore = api.calls.filter((c) => c[0] === 'stage').length;
+  await click(s, fresh.check.x + 1, fresh.check.y);
+  assert.equal(api.calls.filter((c) => c[0] === 'stage').length, stagesBefore + 1, 'fresh click writes once');
+  // Branches: a row drawn as main@abc is refused once its HEAD moved; Enter needs the same target.
+  await press(s, 'b');
+  render(s, 120, 18);
+  const branchRow = s.git.rows.find((r) => r.tab === 'branches' && r.index === 1);
+  await click(s, branchRow.x + 3, branchRow.y);
+  assert.equal(s.git.index.branches, 1);
+  s.git.branches = { ...s.git.branches, branches: s.git.branches.branches.map((b, i) => (i === 1 ? { ...b, head: 'f00f00f' } : b)) };
+  s.git.epoch++;
+  await click(s, branchRow.x + 3, branchRow.y);
+  assert.equal(last(api, 'checkout'), undefined, 'Enter on a moved branch: 0 checkouts');
+  assert.match(s.notice, /列表已更新/);
+  pass('P0-2 stale hit areas: new file / removal / file→group / moved branch HEAD → 0 writes and a retry hint; fresh redraw writes once');
+}
+
+// P0-3. A discard or push confirmation is only executed on the reply of its own, latest read.
+{
+  for (const action of ['discard', 'push']) {
+    const api = fakeGit();
+    const { s } = await workbench(api, 'git');
+    await press(s, '4');
+    if (action === 'discard') {
+      s.git.index.changes = s.gitChanges.findIndex((r) => r.kind === 'file' && r.file.path === 'src/api.ts');
+      await press(s, 'u');
+    } else await press(s, 'P');
+    assert.equal(s.panel?.kind, 'confirm');
+    // The branch moves; y starts read A, a background refresh starts read B.
+    api.external({ branch: 'feat/tree', head: 'def5678' });
+    const g = gate(api, 'gitStatus');
+    const y = s.handle({ text: 'y' });
+    await settle();
+    // A repeated y while A runs does nothing.
+    await s.handle({ text: 'y' });
+    const b = s.refreshGit();
+    await settle();
+    assert.equal(g.waiting.length, 2, 'A and B in flight');
+    // A returns first (with the moved branch); B is still pending.
+    await g.release(0);
+    await y;
+    assert.equal(api.calls.filter((c) => c[0] === action).length, 0, `${action}: A lost ownership → 0 writes`);
+    assert.notEqual(s.panel?.kind, 'confirm');
+    assert.match(s.notice, /已取消，请重新确认/);
+    await g.release(0);
+    await b;
+    g.restore();
+    // Request failure: cancelled, nothing written.
+    if (action === 'discard') {
+      s.git.index.changes = s.gitChanges.findIndex((r) => r.kind === 'file' && r.file.path === 'src/api.ts');
+      await press(s, 'u');
+    } else await press(s, 'P');
+    const f = gate(api, 'gitStatus');
+    const y2 = s.handle({ text: 'y' });
+    await settle();
+    await f.fail(0);
+    await y2;
+    f.restore();
+    assert.equal(api.calls.filter((c) => c[0] === action).length, 0, `${action}: failed read → 0 writes`);
+    assert.match(s.notice, /无法确认 Git 状态/);
+  }
+  pass('P0-3 confirmations: out-of-order A/B reads, repeated y and failed reads → 0 stale discard / push');
+}
+
+// P1-2. Rounds: entering starts status, branches and log together; older replies, replies after
+// leaving the workbench, and duplicate reads of the same round never touch the screen.
+{
+  const api = fakeGit();
+  const s = new State(snapshot(), api, 'arch');
+  s.connected = true;
+  const gs = gate(api, 'gitStatus'), gb = gate(api, 'gitBranches'), gl = gate(api, 'gitLog');
+  const enter = s.handle({ text: '4' });
+  await settle();
+  // All three are in flight before any is released.
+  assert.deepEqual([gs.waiting.length, gb.waiting.length, gl.waiting.length], [1, 1, 1], 'concurrent start');
+  // b / l during the first round share its reads (they wait on them, so do not await yet).
+  const keyB = s.handle({ text: 'b' });
+  const keyL = s.handle({ text: 'l' });
+  await settle();
+  assert.deepEqual([gb.waiting.length, gl.waiting.length], [1, 1], 'same-round reads merged');
+  // Release in reverse order; each lands as it comes.
+  await gl.release();
+  await gb.release();
+  await gs.release();
+  // Preview reads started by b / l are not gated.
+  await Promise.all([enter, keyB, keyL]);
+  assert.match(plain(s, 140, 28).join('\n'), /\* main ✓/);
+  // A write starts a new round; the old (still pending) reads may not overwrite its results.
+  gb.restore();
+  gl.restore();
+  gs.restore();
+  // Old round: hold a branches read, then leave the workbench, then release it.
+  const gb2 = gate(api, 'gitBranches');
+  const gd = gate(api, 'gitDiff');
+  const again = s.handle({ text: '4' });
+  await settle();
+  await s.handle({ text: '2' });
+  assert.equal(s.view, 'journey');
+  api.external({ branch: 'zzz' });
+  const diffsBefore = api.calls.filter((c) => c[0] === 'diff').length;
+  while (gb2.waiting.length) await gb2.release();
+  while (gd.waiting.length) await gd.release();
+  await again;
+  await settle();
+  assert.equal(api.calls.filter((c) => c[0] === 'diff').length, diffsBefore, 'no preview read after leaving');
+  assert.notEqual(s.git.branches.current, 'zzz', 'reply after leaving ignored');
+  gb2.restore();
+  gd.restore();
+  // Old success after a newer one: the newer list stays.
+  api.external({ branch: 'main' });
+  await press(s, '4');
+  const gb3 = gate(api, 'gitBranches');
+  const stale = s.handle({ text: '4' });
+  await settle();
+  const old = gb3.waiting.shift();
+  api.external({ branch: 'feat/tree' });
+  // A newer round starts its own read; release it before awaiting the key that waits on it.
+  const newer = s.handle({ text: '4' });
+  await settle();
+  // Re-entering may queue more than one newer read (entry and the status change): release them all.
+  while (gb3.waiting.length) await gb3.release();
+  await newer;
+  assert.equal(s.git.branches.current, 'feat/tree');
+  api.external({ branch: 'main' });
+  old.run();
+  await old.d.promise.catch(() => {});
+  await settle();
+  await stale;
+  assert.equal(s.git.branches.current, 'feat/tree', 'older reply never overwrites the newer list');
+  gb3.restore();
+  pass('P1-2 rounds: status/branches/log start together, b/l reuse in-flight reads, late replies after leaving or after a newer read are dropped, no preview after leaving');
+}
+
+// P1-3. Branch or HEAD moved under cached lists: they are refreshed; a failed refresh shows
+// (过期) and blocks checkout from the stale list.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  const branchReads = api.calls.filter((c) => c[0] === 'branches').length;
+  api.external({ branch: 'feat/tree', head: 'def5678' });
+  await s.refreshGit();
+  await settle();
+  assert(api.calls.filter((c) => c[0] === 'branches').length > branchReads, 'moved HEAD refreshes branches');
+  await press(s, 'b');
+  assert.match(plain(s, 140, 28).join('\n'), /\* feat\/tree/);
+  // Now the refresh fails: the old list stays, marked (过期), and Enter does not check out.
+  api.gitBranches = async () => {
+    throw new ApiError(503, 'OFFLINE', 'offline branch');
+  };
+  api.external({ branch: 'main', head: 'abc1234' });
+  await s.refreshGit();
+  await settle();
+  const text = plain(s, 140, 28).join('\n');
+  assert.match(text, /\[b\]─本地分支 \(过期\)/, text);
+  assert.match(plain(s, 140, 28)[1], /列表可能已过期/);
+  s.git.index.branches = 1;
+  await press(s, 'enter');
+  assert.equal(last(api, 'checkout'), undefined, 'no checkout from a stale list');
+  assert.match(s.notice, /分支列表可能已过期/);
+  pass('P1-3 moved branch/HEAD refreshes branches and log; failed refresh keeps the old list marked (过期) and refuses checkout');
+}
+
+// P1-4. Checkboxes are buttons only when fully drawn; a stale status blocks every write.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  for (let w = 3; w <= 14; w++) {
+    const rows = plain(s, w, 18);
+    for (const r of s.git.rows.filter((x) => x.check)) {
+      const text = [...rows[r.y]].join('');
+      // The three cells of the hit area show a whole [ ], [●] or [◐].
+      let x = 0, cells = '';
+      for (const { segment } of new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(text)) {
+        if (x >= r.check.x && x < r.check.x + 3) cells += segment;
+        x += displayWidth(segment);
+      }
+      assert.match(cells, /^\[[ ●◐]\]$/, `${w}: check at ${r.check.x} shows ${JSON.stringify(cells)} in ${text}`);
+    }
+  }
+  // 7 cols: the box does not fit next to a readable path, so nothing is clickable.
+  render(s, 7, 18);
+  assert(!s.git.rows.some((r) => r.check), '7 cols: no checkbox hit areas');
+  // Line counts give way before the path at narrow widths.
+  assert.doesNotMatch(plain(s, 20, 18).join('\n'), /\+2 -2/);
+  // 76×18 with branches focused: a failed status shows in the context strip, and no write starts.
+  await press(s, 'b');
+  api.gitStatus = async () => {
+    throw new ApiError(503, 'OFFLINE', 'offline');
+  };
+  await s.refreshGit();
+  const rows = plain(s, 76, 18);
+  assert.match(rows[1], /刷新失败，数据可能过期/);
+  assert.match(rows.join('\n'), /文件 · 变更 \(过期\)/);
+  const writes = () => api.calls.filter((c) => ['stage', 'unstage', 'commit'].includes(c[0])).length;
+  const before = writes();
+  const check = s.git.rows.find((r) => r.tab === 'changes' && r.check);
+  if (check) await click(s, check.check.x + 1, check.check.y);
+  await press(s, 'tab');
+  await press(s, 'tab');
+  for (const k of ['s', ' ', 'S', 'c']) await press(s, k);
+  assert.equal(writes(), before, 'stale status: 0 writes from clicks and keys');
+  assert.match(s.notice, /无法确认 Git 状态/);
+  pass('P1-4 checkbox hit areas only on a whole [ ] (3..14 cols), stats yield first, stale status visible in every panel and blocks click / s / S / c');
+}
+
+// P1-5. The write lock covers the write and its status only. A slow branches/log refresh does
+// not block the next write or hide the result; a busy lock says so.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  const gb = gate(api, 'gitBranches'), gl = gate(api, 'gitLog');
+  s.git.index.changes = s.gitChanges.findIndex((r) => r.kind === 'file' && r.file.path === 'src/watch.ts');
+  await press(s, 's');
+  assert.equal(s.writing, false, 'lock released while lists still load');
+  assert.match(s.notice, /已暂存 src\/watch\.ts/);
+  assert(gb.waiting.length >= 1 && gl.waiting.length >= 1, 'lists refresh in the background');
+  // The next write goes through at once.
+  await press(s, 's');
+  assert.deepEqual(last(api, 'unstage'), ['unstage', { paths: ['src/watch.ts'] }]);
+  // A failing background read reports itself as a read failure.
+  while (gb.waiting.length) await gb.fail(0);
+  while (gl.waiting.length) await gl.release(0);
+  assert.doesNotMatch(s.notice, /失败.*暂存|暂存失败/);
+  gb.restore();
+  gl.restore();
+  // While a real write is running, another key says it is busy.
+  const gs = gate(api, 'gitStage');
+  s.git.index.changes = s.gitChanges.findIndex((r) => r.kind === 'file' && r.file.path === 'src/watch.ts');
+  const first = s.handle({ text: 's' });
+  await settle();
+  await s.handle({ text: 'S' });
+  assert.match(s.notice, /上一个 Git 操作还在进行/);
+  await gs.release();
+  await first;
+  gs.restore();
+  pass('P1-5 write lock: released before branches/log refresh, next write runs at once, read failures stay reads, busy lock gives a hint');
+}
+
+// P1-6. Large diffs and lists: parsing and wrapping are cached, long lines are sliced linearly,
+// only visible list rows are formatted.
+{
+  const api = fakeGit();
+  const long = 'x'.repeat(120 * 1024);
+  api.gitDiff = async (t) => ({ project_id: 'proj', path: t.path, staged: t.staged, has_changes: true, truncated: false, diff: `@@ -1 +1 @@\n-${long}\n+${long}y`, stats: { additions: 1, deletions: 1 } });
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  const t0 = performance.now();
+  render(s, 120, 18, true);
+  const first = performance.now() - t0;
+  const t1 = performance.now();
+  for (let i = 0; i < 5; i++) {
+    s.git.diffScroll += 3;
+    render(s, 120, 18, true);
+  }
+  const later = (performance.now() - t1) / 5;
+  assert(first < 400, `120 KiB line first frame ${first.toFixed(0)} ms`);
+  assert(later < 50, `cached frames ${later.toFixed(1)} ms`);
+  // 10,000 changed files: a frame stays cheap.
+  const many = Array.from({ length: 10000 }, (_, i) => file(`src/f${i}.ts`, { working: 'M', unstaged: true, additions: 1, deletions: 1 }));
+  api.external({ files: () => many });
+  await s.refreshGit();
+  const t2 = performance.now();
+  for (let i = 0; i < 3; i++) render(s, 120, 18, true);
+  const list = (performance.now() - t2) / 3;
+  assert(list < 150, `10k files frame ${list.toFixed(0)} ms`);
+  console.log(`  perf: 120 KiB line ${first.toFixed(0)} ms then ${later.toFixed(1)} ms/frame; 10k files ${list.toFixed(0)} ms/frame`);
+  pass('P1-6 a 120 KiB single-line diff and a 10,000-file list render without second-long frames (cached parse, linear slicing, visible rows only)');
+}
+
+// P2-2 / P2-3. The connection state is never cut; the status box and empty space ignore the wheel.
+{
+  for (const [label, demo, live, color] of [['● 实时', false, true, true], ['○ 重连中', false, false, true], ['快照', false, true, false], ['示例只读', true, true, true]]) {
+    const s = new State({ ...snapshot(), is_demo: demo }, fakeGit(), 'arch');
+    s.connected = live;
+    for (let w = 1; w <= 160; w++) {
+      const top = stripAnsi(render(s, w, 12, color)[0]);
+      assert(displayWidth(top) <= w);
+      const head = [...label].slice(0, 2).join('');
+      if (top.includes(head)) assert(top.includes(label), `${w}: ${label} cut: ${top}`);
+    }
+  }
+  const { s } = await workbench(fakeGit(), 'git');
+  await press(s, '4');
+  await press(s, 'b');
+  render(s, 120, 30);
+  const box = s.git.statusBox;
+  assert(box, 'status box drawn at 30 rows');
+  const sel = s.git.index.branches;
+  await wheel(s, box.x + 3, box.y + 1);
+  assert.equal(s.git.index.branches, sel, 'wheel over the status box moves nothing');
+  pass('P2-2/P2-3 connection state never cut at 1..160 cols (live, reconnecting, snapshot, demo); status box ignores the wheel');
+}
+
+// ---- T-1230-09 regressions -------------------------------------------------------------------
+// Q0. 1–3 columns × long lines (4096 and 120,000 chars, ASCII and mixed) × file and commit
+// previews: no endless wrap, no stack overflow, every row within the width. Child process, 20 s.
+{
+  const { spawnSync } = await import('node:child_process');
+  const probe = `
+    const base = ${JSON.stringify(join(root, 'cli/dist/cli/tui/'))};
+    const { State } = await import(base + 'state.js');
+    const { render } = await import(base + 'render.js');
+    const { displayWidth, stripAnsi } = await import(base + 'width.js');
+    const snap = { project_id: 'p', project_name: 'p', is_demo: false, runs: [], requests: [], node_freshness: {}, boards: {} };
+    const files = [{ path: 'a.ts', index: ' ', working: 'M', staged: false, unstaged: true, untracked: false, modules: [] }];
+    const api = (diff) => ({
+      gitStatus: async () => ({ is_git: true, branch: 'main', head: 'h', detached: false, ahead: 0, behind: 0, staged_count: 0, unstaged_count: 1, untracked_count: 0, files }),
+      gitDiff: async (t) => ({ path: t.path ?? '', commit: t.commit, truncated: false, has_changes: true, stats: { additions: 1, deletions: 0 }, files_changed: t.commit ? [{ path: 'a.ts', status: 'M', additions: 1, deletions: 0 }] : undefined, diff }),
+      gitBranches: async () => ({ is_git: true, current: 'main', branches: [], worktrees: [] }),
+      gitLog: async () => ({ is_git: true, commits: [{ hash: 'c1', short_hash: 'c1', subject: 's', author: 'a', relative_time: 'now', files: ['a.ts'], modules: [] }] }),
+      file: async () => ({}),
+    });
+    let frames = 0;
+    for (const body of ['x'.repeat(4096), 'x'.repeat(120000), '甲' + 'x'.repeat(120000)])
+      for (const kind of ['file', 'commit']) {
+        const s = new State(snap, api('@@ -0,0 +1 @@\\n+' + body), 'arch');
+        await s.handle({ text: '4' });
+        if (kind === 'commit') await s.handle({ text: 'l' });
+        for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+        for (const w of [1, 2, 3])
+          for (const color of [false, true]) {
+            const rows = render(s, w, 18, color);
+            for (const r of rows) if (displayWidth(stripAnsi(r)) > w) throw new Error('over ' + w + ': ' + stripAnsi(r));
+            frames++;
+          }
+      }
+    console.log(frames);`;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { timeout: 20000, encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(Number(run.stdout.trim()), 3 * 2 * 3 * 2);
+  pass('Q0 1–3 cols × 4096 / 120,000-char ASCII and mixed lines × file and commit previews: no hang, no stack overflow, within bounds (child, 20 s)');
+}
+
+// Q1. A preview whose read was dropped by a round change is read again; a write that failed
+// while the first lists were loading restarts them. Never a permanent loading text.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'l');
+  const gd = gate(api, 'gitDiff');
+  // j waits on the gated diff: do not await it before releasing.
+  const moving = s.handle('j');
+  await settle();
+  await press(s, '2');
+  while (gd.waiting.length) await gd.release();
+  gd.restore();
+  await moving;
+  const reads = api.calls.filter((c) => c[0] === 'diff' && c[1].commit).length;
+  await press(s, '4');
+  await settle();
+  assert(api.calls.filter((c) => c[0] === 'diff' && c[1].commit).length > reads, 'the dropped preview is read again');
+  assert.doesNotMatch(plain(s, 140, 28).join('\n'), /正在读取差异/);
+  assert.match(plain(s, 140, 28).join('\n'), /\+提交后/);
+  // First branches/log still pending, a write fails with 409: the lists are read again.
+  const api2 = fakeGit();
+  const s2 = new State(snapshot(), api2, 'arch');
+  const gb = gate(api2, 'gitBranches'), gl = gate(api2, 'gitLog');
+  api2.gitStage = async () => {
+    throw new ApiError(409, 'CONFLICT', '冲突');
+  };
+  const enter = s2.handle({ text: '4' });
+  await settle();
+  s2.git.index.changes = s2.gitChanges.findIndex((r) => r.kind === 'file' && r.file.path === 'src/watch.ts');
+  // The write fails at once; its recovery reads must not wait on the gated first round.
+  await s2.handle({ text: 's' });
+  await settle();
+  assert.match(s2.notice, /冲突/);
+  gb.restore();
+  gl.restore();
+  // The original reads land late and are dropped; the restarted ones fill the lists.
+  while (gb.waiting.length) await gb.release();
+  while (gl.waiting.length) await gl.release();
+  await enter;
+  await settle();
+  const text = plain(s2, 140, 28).join('\n');
+  assert.doesNotMatch(text, /正在读取分支|正在读取提交历史/, text);
+  assert.match(text, /\* main ✓/);
+  assert.match(text, /c0ffee0 改进代码感知/);
+  pass('Q1 a preview dropped by leaving / re-entering is read again; a 409 during the first list reads restarts them; no permanent loading text');
+}
+
+// Q2. After the log changes under the selection, the preview follows the selected commit:
+// never the new commit's title over the old commit's files or diff.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'l');
+  assert.equal(s.git.preview.key, 'c:c0ffee0000');
+  // Another branch whose history has none of the old commits.
+  api.gitLog = async (limit) => (api.calls.push(['log', limit]), { project_id: 'proj', is_git: true, commits: [{ hash: 'abcdef123456', short_hash: 'abcdef1', subject: '另一条分支的提交', author: 'Dev', relative_time: '刚刚', files: ['x.ts'], modules: [] }] });
+  const commitDiff = api.gitDiff;
+  api.gitDiff = async (t) => (t.commit === 'abcdef123456' ? { ...(await commitDiff(t)), diff: '@@ -1 +1 @@\n-新分支前\n+新分支后', files_changed: [{ path: 'x.ts', status: 'M', additions: 1, deletions: 1 }] } : commitDiff(t));
+  api.external({ branch: 'feat/tree', head: 'def5678' });
+  await s.refreshGit();
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(s.git.log.commits[s.git.index.log].hash, 'abcdef123456');
+  assert.equal(s.git.preview?.key, 'c:abcdef123456', 'preview re-read for the new selection');
+  const text = plain(s, 140, 28).join('\n');
+  assert.match(text, /abcdef1 另一条分支的提交/);
+  assert.match(text, /\+新分支后/);
+  assert.doesNotMatch(text, /\+提交后|src\/scan\.ts {2}\+1 -1/, 'old commit diff never shown');
+  // Render-time guard: a mismatched preview is never drawn.
+  s.git.preview = { key: 'c:c0ffee0000', data: { diff: '@@ -1 +1 @@\n-旧\n+旧提交的差异', files_changed: [{ path: 'old.ts', status: 'M', additions: 1, deletions: 1 }], truncated: false } };
+  const guarded = plain(s, 140, 28).join('\n');
+  assert.doesNotMatch(guarded, /旧提交的差异|old\.ts/);
+  pass('Q2 log changed under the selection: the preview is cleared and re-read for the new commit; a mismatched preview is never rendered');
+}
+
+// Q3. Enter in the commit box checks the status first: stale → no commit, message kept.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'c');
+  await s.handle({ text: 'N' });
+  api.gitStatus = async () => {
+    throw new ApiError(503, 'OFFLINE', 'offline');
+  };
+  await s.refreshGit();
+  assert.equal(s.gitStale, true);
+  await press(s, 'enter');
+  assert.equal(last(api, 'commit'), undefined, 'no commit on a stale status');
+  assert.equal(s.panel?.kind, 'commit', 'commit box stays open');
+  assert.equal(s.panel.text, 'N', 'message kept');
+  assert.match(s.notice, /已过期，未提交/);
+  // Status recovers: the same Enter commits once.
+  api.gitStatus = async () => (api.calls.push(['status']), statusOf(initialFiles()));
+  await s.refreshGit();
+  await press(s, 'enter');
+  assert.deepEqual(last(api, 'commit'), ['commit', 'N']);
+  pass('Q3 commit Enter on a stale status: no gitCommit, the box and message stay, a refresh is started; after recovery Enter commits once');
+}
+
+// Q4. 10 columns, CJK names cut to "…": no checkbox, a click only selects.
+{
+  const api = fakeGit();
+  api.external({ files: () => [file('中文文件.ts', { working: 'M', unstaged: true }), file('中文文档.ts', { working: 'M', unstaged: true })] });
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  const rows = plain(s, 10, 18);
+  const fileRows = s.git.rows.filter((r) => r.tab === 'changes' && s.gitChanges[r.index]?.kind === 'file');
+  assert(fileRows.length >= 1);
+  for (const r of fileRows) {
+    assert.match(rows[r.y], /│\[ \] M …\s*│/, rows[r.y]);
+    assert.equal(r.check, undefined, '10 cols: no checkbox hit area');
+  }
+  const writes = () => api.calls.filter((c) => c[0] === 'stage' || c[0] === 'unstage').length;
+  const before = writes();
+  await click(s, 2, fileRows[0].y);
+  assert.equal(writes(), before, '10 cols: click on [ ] writes nothing');
+  // 11 columns shows the first character: then the box is a button again.
+  render(s, 11, 18);
+  assert(s.git.rows.some((r) => r.tab === 'changes' && r.check), '11 cols: checkbox back');
+  pass('Q4 10 cols with CJK names cut to …: no checkbox hit area and 0 writes; 11 cols shows 中… and the box works');
+}
+
+// Q5. Mixed long lines are wrapped in linear time; the cache is a true LRU of 16 entries.
+{
+  const { diffRows, diffCacheSize } = await import('../cli/dist/cli/tui/gitView.js');
+  const mixed = `@@ -0,0 +1 @@\n+甲${'x'.repeat(120000)}`;
+  let t = performance.now();
+  const rows = diffRows('q5', mixed, 72);
+  const cold = performance.now() - t;
+  t = performance.now();
+  diffRows('q5', mixed, 50);
+  const resize = performance.now() - t;
+  assert(cold < 300 && resize < 300, `mixed line: cold ${cold.toFixed(0)} ms, resize ${resize.toFixed(0)} ms`);
+  // Rows are whole: the CJK character is kept in one piece and no row exceeds the width.
+  assert.equal(rows[1].segs.map((x) => x.text).join('').slice(0, 2), '+甲');
+  for (const r of rows) assert(displayWidth(r.segs.map((x) => x.text).join('')) <= 72);
+  // LRU: fill 16, touch the first, add one more: the first stays, the second is evicted.
+  for (let i = 0; i < 20; i++) diffRows(`lru-${i}`, `@@ -1 +1 @@\n-${i}\n+${i}`, 40);
+  assert(diffCacheSize().entries <= 16, `entries ${diffCacheSize().entries}`);
+  for (let i = 0; i < 16; i++) diffRows(`k-${i}`, '@@ -1 +1 @@\n-a\n+b', 40);
+  const firstRows = diffRows('k-0', '@@ -1 +1 @@\n-a\n+b', 40);
+  diffRows('k-new', '@@ -1 +1 @@\n-a\n+b', 40);
+  assert.equal(diffRows('k-0', '@@ -1 +1 @@\n-a\n+b', 40), firstRows, 'recently used entry kept');
+  assert.equal(diffCacheSize().entries, 16);
+  console.log(`  perf: mixed 120 KiB line cold ${cold.toFixed(1)} ms, resize ${resize.toFixed(1)} ms`);
+  pass('Q5 mixed (+甲 + 120k x) line wraps in linear time cold and after resize; diff cache is a true LRU of 16');
+}
+
+// Q9 (extends Q5). Mixed long lines keep every grapheme whole across the ASCII / non-ASCII
+// boundary and lose no character: keycap, combining accent, long ZWJ / combining sequences.
+{
+  const { diffRows } = await import('../cli/dist/cli/tui/gitView.js');
+  const added = (label, body, w) =>
+    diffRows(label, `@@ -0,0 +1 @@\n+${body}`, w)
+      .filter((r) => r.fill === '37;48;5;22')
+      .map((r) => r.segs.map((x) => x.text).join(''));
+  const keycap = '1️⃣' + 'a'.repeat(68) + 'CD' + 'y'.repeat(4100);
+  const k = added('q9-keycap', keycap, 72);
+  for (const r of k) assert(displayWidth(r) <= 72, `keycap row ${displayWidth(r)} > 72`);
+  assert.equal(k.join(''), '+' + keycap, 'keycap line intact');
+  assert(k[0].startsWith('+1️⃣'), 'keycap cluster kept whole');
+  // The full workbench at 120×18 (inner width 72), color and plain: C and D both on screen.
+  const api = fakeGit();
+  api.gitDiff = async (t) => ({ project_id: 'proj', path: t.path, staged: t.staged, has_changes: true, truncated: false, diff: `@@ -0,0 +1 @@\n+${keycap}`, stats: { additions: 1, deletions: 0 } });
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  for (const color of [false, true]) {
+    const rows = render(s, 120, 18, color).map(stripAnsi);
+    bounds(render(s, 120, 18, color), 120, 18);
+    const pane = s.git.pane;
+    const inner = rows.slice(pane.y + 1, pane.y + pane.height - 1).map((r) => {
+      let x = 0, out = '';
+      for (const { segment } of new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(r)) {
+        if (x > pane.x && x < pane.x + pane.width - 1) out += segment;
+        x += displayWidth(segment);
+      }
+      return out;
+    });
+    for (const r of inner) assert(displayWidth(r) <= pane.width - 2, `color=${color}: ${displayWidth(r)} > ${pane.width - 2}`);
+    const text = inner.join('');
+    assert(text.includes('aC') && text.includes('Dy'), `color=${color}: C and D both shown`);
+    assert(!/a…\s*y/.test(text), `color=${color}: nothing cut between the a run and the y run`);
+  }
+  // Inner width 6: the accent stays with its e.
+  const accent = 'abcdé' + 'z'.repeat(4100);
+  const a = added('q9-accent', accent, 6);
+  assert.equal(a[0], '+abcdé');
+  assert.equal(a.join(''), '+' + accent);
+  for (const r of a) assert(displayWidth(r) <= 6);
+  // A ZWJ family and an e with 17 combining marks (more than 16 UTF-16 units) stay whole.
+  const family = '\u{1F468}‍\u{1F469}‍\u{1F467}‍\u{1F466}';
+  const marks = 'e' + Array.from({ length: 17 }, (_, i) => String.fromCharCode(0x301 + i)).join('');
+  const long = family + marks + 'q'.repeat(4100);
+  const z = added('q9-zwj', long, 10);
+  assert.equal(z.join(''), '+' + long);
+  assert(z[0].startsWith('+' + family + marks), 'long clusters on one row, unsplit');
+  for (const r of z) assert(displayWidth(r) <= 10);
+  // Surrogate-pair boundary at 16 UTF-16 units & 19-unit toned ZWJ family at row wrap.
+  const tailBody = 'a'.repeat(4102) + 'e' + '\u0301'.repeat(14) + '\u{1D165}';
+  const tailRows = added('q9-surrogate-tail', tailBody, 72);
+  assert.equal(tailRows.join(''), '+' + tailBody, 'trailing astral combining mark preserved');
+  assert(tailRows.at(-1).endsWith('e' + '\u0301'.repeat(14) + '\u{1D165}'), 'cluster never split across rows');
+  for (const r of tailRows) assert(displayWidth(r) <= 72);
+  const tonedFamily = '\u{1F468}\u{1F3FF}\u200D\u{1F469}\u{1F3FF}\u200D\u{1F467}\u{1F3FF}\u200D\u{1F466}\u{1F3FF}';
+  const wrapBody = 'a'.repeat(69) + tonedFamily + 'y'.repeat(4100);
+  const wrapRows = added('q9-toned-zwj', wrapBody, 72);
+  assert.equal(wrapRows.join(''), '+' + wrapBody, '19-unit toned ZWJ preserved');
+  assert(wrapRows[0].endsWith(tonedFamily) || wrapRows[1].startsWith(tonedFamily), '19-unit toned ZWJ never split across line wrap');
+  for (const r of wrapRows) assert(displayWidth(r) <= 72);
+  // Still linear: cold and resize of the 120 KiB mixed line.
+  const mixed = `@@ -0,0 +1 @@\n+1️⃣${'x'.repeat(120000)}é`;
+  let t = performance.now();
+  diffRows('q9-mixed', mixed, 72);
+  const cold = performance.now() - t;
+  t = performance.now();
+  diffRows('q9-mixed', mixed, 51);
+  const resize = performance.now() - t;
+  assert(cold < 100 && resize < 100, `cold ${cold.toFixed(1)} ms, resize ${resize.toFixed(1)} ms`);
+  console.log(`  perf: keycap + 120k x + é cold ${cold.toFixed(1)} ms, resize ${resize.toFixed(1)} ms`);
+  pass('Q9 mixed long lines: keycap 1️⃣ / e + U+0301 / ZWJ family / 17 combining marks stay whole, C and D both shown at 120×18, zero lost characters, still < 100 ms');
+}
+
+// Q10. HEAD moves while the first branch/log reads are still running: those old reads are
+// dropped, a fresh refresh fills the lists, and checkout back to main works.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  await press(s, 'b');
+  // Re-enter on main and hold this entry's branch and log reads (they describe main).
+  const gb = gate(api, 'gitBranches'), gl = gate(api, 'gitLog');
+  const again = s.handle({ text: '4' });
+  await settle();
+  // Whatever reads are now in flight were started before the move.
+  if (!gb.waiting.length) void s['loadTab']('branches', true);
+  if (!gl.waiting.length) void s['loadTab']('log', true);
+  await settle();
+  assert(gb.waiting.length >= 1 && gl.waiting.length >= 1, 'old reads held');
+  const old = { b: gb.waiting.splice(0), l: gl.waiting.splice(0) };
+  // Another terminal checks out feat/tree with a new commit; the TUI sees it in the status.
+  const newCommit = { hash: 'abcdef1234567', short_hash: 'abcdef1', subject: '另一条分支的新提交', author: 'Dev', relative_time: '刚刚', files: ['x.ts'], modules: [] };
+  const realLog = api.gitLog;
+  gl.restore();
+  gb.restore();
+  api.external({ branch: 'feat/tree', head: 'abcdef1' });
+  api.gitLog = async (limit) => (api.calls.push(['log', limit]), { project_id: 'proj', is_git: true, commits: [newCommit] });
+  await s.refreshGit();
+  for (let i = 0; i < 5; i++) await settle();
+  // The old replies (taken before the move: main, old log) arrive last.
+  api.external({ branch: 'main' });
+  for (const w of old.b) w.run();
+  api.external({ branch: 'feat/tree' });
+  api.gitLog = realLog;
+  for (const w of old.l) w.run();
+  await Promise.all([...old.b, ...old.l].map((w) => w.d.promise.catch(() => {})));
+  for (let i = 0; i < 5; i++) await settle();
+  await again;
+  const text = plain(s, 140, 28).join('\n');
+  assert.equal(s.git.branches.current, 'feat/tree', 'branches from after the move');
+  assert.match(text, /\* feat\/tree/);
+  assert.equal(s.git.log.commits[0].hash, 'abcdef1234567', 'log from after the move');
+  assert.deepEqual(s.git.stale, {}, 'stale cleared by the fresh reads only');
+  // Enter on main really checks out.
+  s.git.index.branches = s.git.branches.branches.findIndex((b) => b.name === 'main');
+  await press(s, 'enter');
+  assert.deepEqual(last(api, 'checkout'), ['checkout', 'main']);
+  assert.doesNotMatch(s.notice, /已在分支 main 上/);
+  pass('Q10 HEAD moved while old branch/log reads were held: late replies dropped, * feat/tree + new log, stale cleared, Enter on main checks out');
+}
+
+// Q6. Header paths: an exact two-sided match first, then one unambiguous rename pair.
+{
+  const { headerPath } = await import('../cli/dist/cli/tui/gitView.js');
+  const h = 'diff --git a/foo b/bar.ts b/foo b/bar.ts';
+  assert.equal(headerPath(h, ['bar.ts', 'foo b/bar.ts']), 'foo b/bar.ts');
+  assert.equal(headerPath(h, ['foo b/bar.ts', 'bar.ts']), 'foo b/bar.ts');
+  assert.equal(headerPath(h, ['bar.ts']), 'foo b/bar.ts', 'a suffix alone is not trusted; equal halves are');
+  assert.equal(headerPath('diff --git a/old.ts b/new.ts', ['new.ts', 'old.ts']), 'new.ts');
+  assert.equal(headerPath('diff --git a/x b/y', ['y']), 'a/x b/y', 'unknown pair kept as written');
+  pass('Q6 headerPath: exact two-sided match, then a unique known rename pair, else the header as written');
+}
+
+// Q7. One checkout reads branches and the log once each; a stale status on checkout Enter
+// re-reads the status so the user can recover.
+{
+  const api = fakeGit();
+  const { s } = await workbench(api, 'git');
+  await press(s, '4');
+  await press(s, 'b');
+  await press(s, 'j');
+  const count = (k) => api.calls.filter((c) => c[0] === k).length;
+  const [b0, l0] = [count('branches'), count('log')];
+  await press(s, 'enter');
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(s.git.status.branch, 'feat/tree');
+  assert.equal(count('branches') - b0, 1, 'branches read once after checkout');
+  assert.equal(count('log') - l0, 1, 'log read once after checkout');
+  // Stale status: Enter refreshes the status (not only branches); after recovery checkout works.
+  const real = api.gitStatus;
+  api.gitStatus = async () => {
+    throw new ApiError(503, 'OFFLINE', 'offline');
+  };
+  await s.refreshGit();
+  assert.equal(s.gitStale, true);
+  api.gitStatus = real;
+  s.git.index.branches = s.git.branches.branches.findIndex((x) => x.name === 'main');
+  await press(s, 'enter');
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(s.gitStale, false, 'Enter re-read the status');
+  assert.equal(last(api, 'checkout')[1], 'feat/tree', 'no checkout while stale');
+  await press(s, 'enter');
+  assert.deepEqual(last(api, 'checkout'), ['checkout', 'main']);
+  pass('Q7 checkout refreshes branches and log once each; Enter on a stale status re-reads it, and the next Enter checks out');
+}
+
+// Q8. --once --view git: one 5 s budget for entering the workbench and the first preview. A
+// slower diff is drawn as loading, with a notice; a normal one is drawn in full.
+{
+  const { spawnSync } = await import('node:child_process');
+  const script = (ms) => `
+    const base = ${JSON.stringify(join(root, 'cli/dist/cli/tui/'))};
+    const client = await import(base + 'client.js');
+    const later = (v, t) => new Promise((r) => setTimeout(() => r(v), t));
+    const files = [{ path: 'a.ts', index: ' ', working: 'M', staged: false, unstaged: true, untracked: false, modules: [] }];
+    Object.assign(client.Client.prototype, {
+      boards: async () => ({ project_id: 'p', project_name: 'p', is_demo: false, runs: [], requests: [], node_freshness: {}, boards: {} }),
+      gitStatus: async () => ({ is_git: true, branch: 'main', head: 'h', detached: false, ahead: 0, behind: 0, staged_count: 0, unstaged_count: 1, untracked_count: 0, files }),
+      gitDiff: (t) => later({ path: t.path, truncated: false, stats: { additions: 1, deletions: 1 }, diff: '@@ -1 +1 @@\\n-a\\n+b' }, ${ms}),
+      gitBranches: async () => ({ is_git: true, current: 'main', branches: [], worktrees: [] }),
+      gitLog: async () => ({ is_git: true, commits: [] }),
+    });
+    const { runTui } = await import(base + 'index.js');
+    const t = Date.now();
+    await runTui(1, 'p', { once: true, view: 'git', width: 80, height: 14 });
+    process.stderr.write('ELAPSED ' + (Date.now() - t));
+    process.exit(0);`;
+  const run = (ms) => spawnSync(process.execPath, ['--input-type=module', '-e', script(ms)], { timeout: 15000, encoding: 'utf8' });
+  const slow = run(5300);
+  assert.ifError(slow.error);
+  const elapsed = Number(/ELAPSED (\d+)/.exec(slow.stderr)[1]);
+  assert(elapsed >= 4900 && elapsed < 5400, `slow diff: ${elapsed} ms`);
+  assert.match(slow.stdout, /5 秒内未全部读到/);
+  assert.doesNotMatch(slow.stdout, /\x1b/);
+  const fast = run(100);
+  assert.match(fast.stdout, /\+b/);
+  assert.doesNotMatch(fast.stdout, /5 秒内未全部读到|正在读取差异/);
+  pass(`Q8 --once --view git: one 5 s budget (slow diff returned after ${elapsed} ms with a notice), a normal diff is drawn in full`);
 }
 
 // 12. 7 banned terms: 0 in TUI sources, the built TUI and the CLI entry.
