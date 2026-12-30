@@ -1545,7 +1545,8 @@ for action in ['q','ctrl-c','SIGTERM','SIGINT','SIGHUP','exit']:
         wait_for('选卡片'.encode())
         if action=='q':
             buf.clear()
-            os.write(master,b'\x1b[<0;125;1M\x1b[<0;125;1m')
+            # Tabs read [1] [2] [3] [4 Git ⎇ master ✎1] at 128 cols: [3 系统架构] is columns 96..108.
+            os.write(master,b'\x1b[<0;100;1M\x1b[<0;100;1m')
             wait_for('▸[3 系统架构]'.encode())
         if action=='exit': child.send_signal(signal.SIGUSR2)
         elif action.startswith('SIG'): child.send_signal(getattr(signal,action))

@@ -252,19 +252,39 @@ async function workbench(api = fakeGit(), view = 'arch') {
 }
 const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
 
-// 1. Top-bar badge and card change marks; the 1/2/3 tabs keep their places.
+// 1. Top-bar badge and card change marks; tabs read 1 2 3 4 from left to right.
 {
   const { s } = await workbench();
   const rows = plain(s, 140, 18);
-  assert.match(rows[0], /\[4 Git ⎇ main ↑1 ✎3 ●2\] \[1 工作白盒\] \[2 用户全流程\]▸\[3 系统架构\]$/);
+  assert.match(rows[0], /\[1 工作白盒\] \[2 用户全流程\]▸\[3 系统架构\] \[4 Git ⎇ main ↑1 ✎3 ●2\]$/);
   // Cards: 代码感知 has one staged and one working-tree file; 接口层 has one of each.
   assert.match(rows.join('\n'), /代码感知.*✎1 ●1/);
   assert.match(rows.join('\n'), /接口层.*✎1 ●1/);
-  // Narrow: the badge yields first, the map tabs stay.
+  // Narrow: the badge yields first (Git ⎇ … → Git → [4]), then the map names; 1 2 3 4 always.
+  const order = (top) => [...top.matchAll(/\[(\d)/g)].map((m) => m[1]).join('');
+  let stage = 0;
+  for (let w = 160; w >= 1; w--) {
+    const top = plain(s, w, 14)[0];
+    assert(displayWidth(top) <= w, `${w}: ${top}`);
+    const seen = order(top);
+    assert('1234'.startsWith(seen), `${w}: tabs out of order: ${top}`);
+    if (w >= 24) assert.equal(seen, '1234', `${w}: all four tabs: ${top}`);
+    // The badge goes before any map tab shortens.
+    const now = /\[4 Git ⎇/.test(top) ? 0 : /\[4 Git\]/.test(top) ? 1 : 2;
+    assert(now >= stage, `${w}: badge came back: ${top}`);
+    stage = now;
+    if (/\[4 Git ⎇/.test(top)) assert.match(top, /\[1 工作白盒\] \[2 用户全流程\]▸\[3 系统架构\]/, `${w}: map names before the badge`);
+    // Click areas sit exactly on the painted tabs.
+    for (const t of s.tabs) {
+      const cell = [...top].reduce((acc, ch) => { if (acc.x < t.x) acc.x += displayWidth(ch), acc.i++; return acc; }, { x: 0, i: 0 });
+      const label = [...top].slice(cell.i).join('');
+      // A tab cut by the edge (`[…`) still sends its own view.
+      assert.match(label, new RegExp(`^[▸ ]?(\\[${['work', 'journey', 'arch', 'git'].indexOf(t.view) + 1}|\\[?…)`), `${w}: ${t.view} hit at ${t.x}: ${top}`);
+    }
+  }
   for (const w of [80, 56, 48]) {
     const top = plain(s, w, 14)[0];
-    assert.match(top, /\[3( 系统架构| 架构)?\]$/, top);
-    assert(displayWidth(top) <= w);
+    assert.match(top, /\[1[^\]]*\] \[2[^\]]*\]▸\[3[^\]]*\] \[4[^\]]*\]$/, top);
   }
   // Not a repository, or a service without Git: no badge and no card marks.
   const none = new State(snapshot(), { ...fakeGit(), gitStatus: async () => statusOf([], { is_git: false, branch: null }) }, 'arch');
@@ -272,9 +292,9 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   assert.doesNotMatch(plain(none, 140, 18).join('\n'), /⎇|✎|●\d/);
   const legacy = new State(snapshot(), { file: async () => ({}) }, 'arch');
   await legacy.refreshGit();
-  assert.match(plain(legacy, 140, 18)[0], /\[4 Git\] \[1 工作白盒\]/);
+  assert.match(plain(legacy, 140, 18)[0], /\[3 系统架构\] \[4 Git\]$/);
   frames(s, /代码感知/);
-  pass('top-bar Git badge (⎇ main ↑1 ✎3 ●2), card marks ✎N/●N, map tabs unchanged, legacy service degrades');
+  pass('top bar reads [1] [2] [3] [4 Git ⎇ main ↑1 ✎3 ●2]; badge yields before map names; 1..160 cols bounded with exact hit areas; card marks; legacy degrades');
 }
 
 // 2. [4 Git] by key and by mouse; [变更][分支][日志] by Tab, b/l and mouse.
@@ -291,7 +311,7 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   assert.equal(s.git.tab, 'branches');
   await click(s, find(rows, '[日志]').col + 1, 1);
   assert.equal(s.git.tab, 'log');
-  assert.deepEqual(last(api, 'log'), ['log', 25]);
+  assert.deepEqual(last(api, 'log'), ['log', 30]);
   await press(s, 'tab');
   assert.equal(s.git.tab, 'changes');
   await press(s, 'b');
@@ -318,7 +338,7 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   await press(s, '4');
   const rows = plain(s, 140, 24);
   const body = rows.join('\n');
-  for (const group of ['◆ 接口层 (1)', '◆ 代码感知 (2)', '◆ 其他文件 (1)']) assert(body.includes(group), group);
+  for (const group of ['── ◆ 接口层 (1)', '── ◆ 代码感知 (2)', '── ◆ 其他文件 (1)']) assert(body.includes(group), group);
   assert.match(body, /\[◐\] M src\/api\.ts +\+2 -2/);
   assert.match(body, /\[●\] M src\/scan\.ts +\+12 -3/);
   assert.match(body, /\[ \] M src\/watch\.ts +\+4 -1/);
@@ -327,7 +347,8 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   for (const f of initialFiles()) assert(body.includes(f.path), f.path);
   // Wide: two columns. The first file is selected; its working-tree diff is on the right.
   assert.equal(s.gitChanges[s.git.index.changes].file.path, 'src/api.ts');
-  assert.match(rows[2], /│M src\/api\.ts · 未暂存的改动  t 切换/);
+  assert.match(rows[2], /╮╭─\[0\]─未暂存改动─/);
+  assert.match(rows[3], /││M src\/api\.ts · 未暂存的改动  t 切换 +│$/);
   assert.match(body, /-工作区旧/);
   assert.deepEqual(last(api, 'diff'), ['diff', { path: 'src/api.ts', staged: false }]);
   // t shows the staged side of a partly staged file.
@@ -344,12 +365,13 @@ const last = (api, kind) => api.calls.filter((c) => c[0] === kind).at(-1);
   await wheel(s, pane.x + 2, pane.y + 3);
   assert.equal(s.git.diffScroll, 3);
   assert.equal(s.git.index.changes, index);
-  // The wheel over the list moves the selection.
-  await wheel(s, 2, 4);
+  // The wheel over the focused list moves the selection.
+  await wheel(s, 2, s.git.rows.find((r) => r.tab === 'changes').y);
   assert.notEqual(s.git.index.changes, index);
   // Narrow: list on top, detail below.
   const narrow = plain(s, 60, 20).join('\n');
-  assert.match(narrow, /─ 详情 ─/);
+  assert.match(narrow, /╭─\[2\]─文件 · 变更─/);
+  assert.match(narrow, /╭─\[0\]─/);
   frames(s, /\[变更\]/);
   pass('变更 grouped by module (◆ 接口层 / ◆ 代码感知 / ◆ 其他文件), all files, right-pane diff, t side, J/K and wheel scroll');
 }
@@ -1088,6 +1110,257 @@ const pickFile = (s, path) => {
     for (const row of rows) assert(displayWidth(row) <= w, `${w}: ${stripAnsi(row)}`);
   }
   pass('404 for a real commit keeps its message (only Not found: <route> means unsupported); checkout reads status.branch; sub-tabs fit 1..40 cols');
+}
+
+// L1. Lazygit layout, tall (140×32): status + files + branches + commits on the left, one preview on the right.
+{
+  const { s, api } = await workbench(fakeGit(), 'arch');
+  await press(s, '4');
+  // Entering loads status, branches and the log together.
+  for (const kind of ['status', 'branches', 'log']) assert(api.calls.some((c) => c[0] === kind), `${kind} loaded on entry`);
+  const rows = plain(s, 140, 32);
+  const text = rows.join('\n');
+  bounds(render(s, 140, 32, true), 140, 32);
+  for (const title of ['╭─[1]─状态─', '╭─[2]─文件 · 变更─', '╭─[3]─本地分支─', '╭─[4]─提交历史─', '╭─[0]─未暂存改动─'])
+    assert(text.includes(title), `${title}\n${text}`);
+  assert.match(text, /│● 演示项目 → main ↑1 ✎3 ●2/);
+  assert.match(text, /│\* main ✓/);
+  assert.match(text, /│○ c0ffee0 改进代码感知 \[代码感知\] +2 小时前│/);
+  // Each list ends in a `N of M` counter; the files counter follows the selection.
+  assert.match(text, /─2 of 7─╯/);
+  assert.match(text, /─1 of 2─╯/);
+  // The left column is about 38% wide, within 30..54; both columns are rounded boxes.
+  const files = s.git.panels.find((p) => p.tab === 'changes');
+  assert(files.width >= 30 && files.width <= 54, `left width ${files.width}`);
+  assert.equal(s.git.pane.x, files.width);
+  // Body = rows minus the top bar, the context strip and the footer.
+  assert.equal(s.git.pane.height, 32 - 3);
+  // Focus: bright green border on the focused panel, grey on the others.
+  const colored = render(s, 140, 32, true);
+  const at = (p) => colored[p.y];
+  assert(at(files).startsWith('\x1b[1;32m╭'), JSON.stringify(at(files).slice(0, 20)));
+  const branches = s.git.panels.find((p) => p.tab === 'branches');
+  assert(at(branches).startsWith('\x1b[90m╭'), JSON.stringify(at(branches).slice(0, 20)));
+  // The selected row is a bright bar; other panels mark their current row in reverse.
+  assert(colored.some((r) => r.includes('\x1b[1;97;44m[◐] M src/api.ts')), 'focused selection bar');
+  assert(colored.some((r) => r.includes('\x1b[7m* main ✓')), 'unfocused current row in reverse');
+  // Tab moves the focus; the border colors follow.
+  await press(s, 'tab');
+  const after = render(s, 140, 32, true);
+  assert(after[s.git.panels.find((p) => p.tab === 'branches').y].startsWith('\x1b[1;32m╭'));
+  assert.match(stripAnsi(after.join('\n')), /╭─\[0\]─分支与工作树─/);
+  await press(s, 'tab');
+  assert.match(plain(s, 140, 32).join('\n'), /╭─\[0\]─提交详情─/);
+  pass('L1 140×32: [1]状态 [2]文件 [3]本地分支 [4]提交历史 + [0] preview, rounded boxes, N of M counters, focus colors, concurrent load');
+}
+
+// L2. Short screen (120×18, tmux bottom pane): no status box; the focused panel gets the room,
+// the other two keep 3 rows (top, current row, counter) and stay clickable.
+{
+  const { s } = await workbench(fakeGit(), 'arch');
+  await press(s, '4');
+  const rows = plain(s, 120, 18);
+  const text = rows.join('\n');
+  bounds(render(s, 120, 18, true), 120, 18);
+  assert(!text.includes('[1]─状态'), 'no status box under 20 rows');
+  const p = Object.fromEntries(s.git.panels.map((x) => [x.tab, x]));
+  assert.equal(p.branches.height, 3);
+  assert.equal(p.log.height, 3);
+  // 18 rows leave a 15-row body: 9 for the focused panel, 3 + 3 for the others.
+  assert.equal(p.changes.height, 15 - 6);
+  assert.equal(p.changes.y + p.changes.height + p.branches.height + p.log.height, 2 + 15);
+  assert.match(rows[p.branches.y + 1], /│\* main ✓/);
+  assert.match(rows[p.log.y + 1], /│○ c0ffee0 /);
+  // Focusing the log gives it the room instead.
+  await click(s, p.log.x + 3, p.log.y);
+  assert.equal(s.git.tab, 'log');
+  render(s, 120, 18);
+  const q = Object.fromEntries(s.git.panels.map((x) => [x.tab, x]));
+  assert.equal(q.log.height, 9);
+  assert.equal(q.changes.height, 3);
+  // Between 11 and 19 rows the layout keeps both columns; under 11 it stacks.
+  // Body heights: 14 rows → 11 (two columns), 13 rows → 10 (single column).
+  for (const h of [14, 17, 22]) {
+    render(s, 120, h);
+    assert.equal(s.git.panels.length, 3, `${h}: three panels`);
+    bounds(render(s, 120, h, true), 120, h);
+  }
+  render(s, 120, 13);
+  assert.equal(s.git.panels.length, 1, '10-row body: single column');
+  pass('L2 120×18 accordion: no status box, focused panel 9 rows, others 3 rows each, click on a frame refocuses');
+}
+
+// L3. A clean working tree still shows branches and commits; the preview has an overview.
+{
+  const api = fakeGit();
+  api.external({ files: () => [] });
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  for (const [w, h] of [[140, 32], [140, 28], [120, 18]]) {
+    const text = plain(s, w, h).join('\n');
+    assert.match(text, /│✓ 工作区干净/, `${w}x${h}`);
+    assert.match(text, /\* main ✓/, `${w}x${h} branches`);
+    assert.match(text, /c0ffee0 改进代码感知/, `${w}x${h} commits`);
+    assert.match(text, /╭─\[0\]─提交详情─/, `${w}x${h}`);
+    assert.match(text, /工作区干净，没有未提交的改动/, `${w}x${h}`);
+    assert.match(text, /最新提交 c0ffee0 改进代码感知/, `${w}x${h}`);
+  }
+  // Moving to a branch or commit shows its own details at once.
+  await press(s, 'b');
+  assert.match(plain(s, 140, 28).join('\n'), /╭─\[0\]─分支与工作树─[\s\S]*工作树 \(2\)/);
+  await press(s, 'l');
+  assert.match(plain(s, 140, 28).join('\n'), /\+提交后/);
+  pass('L3 clean tree: ✓ 工作区干净 in the files box, branches and commits stay visible, overview then branch / commit details');
+}
+
+// L4. Mouse: clicks focus across panels and select the row; the wheel scrolls the panel under it.
+{
+  const api = fakeGit();
+  const many = Array.from({ length: 30 }, (_, i) => ({ hash: `h${i}`.padEnd(10, '0'), short_hash: `h${String(i).padStart(6, '0')}`, subject: `提交 ${i}`, author: 'Dev', relative_time: `${i} 天前`, files: [], modules: [] }));
+  api.gitLog = async (limit) => (api.calls.push(['log', limit]), { project_id: 'proj', is_git: true, commits: many });
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  let rows = plain(s, 140, 32);
+  // Click a branch row while files are focused: focus moves and that row is selected.
+  const branchRow = s.git.rows.find((r) => r.tab === 'branches' && r.index === 1);
+  await click(s, branchRow.x + 4, branchRow.y);
+  assert.equal(s.git.tab, 'branches');
+  assert.equal(s.git.index.branches, 1);
+  assert.match(plain(s, 140, 32).join('\n'), /feat\/tree/);
+  // Clicking the selected row again acts like Enter (checkout). Focus resized the panel: re-read its rows.
+  render(s, 140, 32);
+  const again = s.git.rows.find((r) => r.tab === 'branches' && r.index === 1);
+  await click(s, again.x + 4, again.y);
+  assert.deepEqual(last(api, 'checkout'), ['checkout', 'feat/tree']);
+  // Click a commit row: focus and selection in one step, its diff on the right.
+  rows = plain(s, 140, 32);
+  const commit = s.git.rows.find((r) => r.tab === 'log' && r.index === 2);
+  await click(s, commit.x + 3, commit.y);
+  assert.equal(s.git.tab, 'log');
+  assert.equal(s.git.index.log, 2);
+  assert.deepEqual(last(api, 'diff'), ['diff', { commit: many[2].hash }]);
+  // Click a file box frame: focus goes back to files.
+  render(s, 140, 32);
+  const filesBox = s.git.panels.find((p) => p.tab === 'changes');
+  await click(s, filesBox.x + 1, filesBox.y);
+  assert.equal(s.git.tab, 'changes');
+  // A checkbox in an unfocused panel still stages that file directly.
+  await press(s, 'b');
+  render(s, 140, 32);
+  // The unfocused files box is shorter: take any visible file row with working-tree changes.
+  const visible = s.git.rows.find((r) => r.tab === 'changes' && r.check && (s.gitChanges[r.index]?.file?.unstaged || s.gitChanges[r.index]?.file?.untracked));
+  assert(visible, 'a stageable file row is visible in the unfocused files box');
+  const path = s.gitChanges[visible.index].file.path;
+  await click(s, visible.check.x + 1, visible.check.y);
+  assert.deepEqual(last(api, 'stage'), ['stage', { paths: [path] }]);
+  assert.equal(s.git.tab, 'changes');
+  // Wheel over the unfocused commits panel scrolls that panel only.
+  render(s, 140, 32);
+  const log = s.git.panels.find((p) => p.tab === 'log');
+  const focusBefore = s.git.tab, selBefore = s.git.index.log, filesSel = s.git.index.changes;
+  await wheel(s, log.x + 3, log.y + 2);
+  await wheel(s, log.x + 3, log.y + 2);
+  render(s, 140, 32);
+  assert.equal(s.git.listScroll.log, 2, 'commits panel scrolled by itself');
+  assert.equal(s.git.tab, focusBefore);
+  assert.equal(s.git.index.log, selBefore);
+  assert.equal(s.git.index.changes, filesSel);
+  assert.match(plain(s, 140, 32)[log.y + 1], /h000002/);
+  // Wheel over the preview scrolls the diff; over the focused panel it moves the selection.
+  const pane = s.git.pane;
+  const diffBefore = s.git.diffScroll;
+  await wheel(s, pane.x + 5, pane.y + 5);
+  assert.equal(s.git.diffScroll, diffBefore + 3);
+  const files = s.git.panels.find((p) => p.tab === 'changes');
+  await wheel(s, files.x + 3, files.y + 2);
+  assert.notEqual(s.git.index.changes, filesSel);
+  // Keyboard is unchanged: Tab cycles, b / l jump, j / k select, J / K scroll the diff.
+  await press(s, 'tab');
+  assert.equal(s.git.tab, 'branches');
+  await press(s, 'l');
+  assert.equal(s.git.tab, 'log');
+  await press(s, 'j');
+  assert.equal(s.git.index.log, selBefore + 1);
+  render(s, 140, 32);
+  const d = s.git.diffScroll;
+  await press(s, 'J');
+  assert(s.git.diffScroll >= d);
+  pass('L4 mouse: row click focuses its panel and selects it, again = Enter, frame click focuses, checkbox stages, wheel scrolls the panel / preview under it');
+}
+
+// L5. Rich diff: gold file header with a rule, cyan @@, tinted -/+ lines and word highlights.
+{
+  const api = fakeGit();
+  const diff = [
+    'diff --git a/src/api.ts b/src/api.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/api.ts',
+    '+++ b/src/api.ts',
+    '@@ -1,4 +1,5 @@ func main',
+    ' func main() {',
+    '-  http.HandleFunc("/", handleIndex)',
+    '+  http.HandleFunc("/", logged(handleIndex))',
+    '   log.Fatal(listen())',
+    '+// 中文注释：记录每一次请求的方法和路径，以便排查问题',
+    '-old\x1b[31mred\x1b[0m',
+    ' }',
+  ].join('\n');
+  api.gitDiff = async (t) => ({ project_id: 'proj', path: t.path, staged: t.staged, has_changes: true, truncated: false, diff, stats: { additions: 2, deletions: 2 } });
+  const { s } = await workbench(api, 'arch');
+  await press(s, '4');
+  const colored = render(s, 140, 32, true);
+  const all = colored.join('\n');
+  assert(all.includes('\x1b[1;33msrc/api.ts'), 'gold file header');
+  assert(/\x1b\[1;33msrc\/api\.ts\x1b\[0m \x1b\[33m─{10,}/.test(all), 'gold rule after the file header');
+  assert(all.includes('\x1b[36m@@ -1,4 +1,5 @@ func main'), 'cyan hunk header');
+  assert(!stripAnsi(all).includes('index 1111111'), 'git bookkeeping lines hidden');
+  // Paired -/+ lines: whole line tinted, the changed part brighter.
+  assert(all.includes('\x1b[37;48;5;52m-  http.HandleFunc("/", '), 'removed line base');
+  assert(all.includes('\x1b[37;48;5;22m+  http.HandleFunc("/", \x1b[0m\x1b[1;97;48;5;28mlogged(handleIndex)\x1b[0m\x1b[37;48;5;22m)'), 'word highlight on +');
+  // The tint fills the rest of the row too.
+  assert(/\x1b\[37;48;5;22m +\x1b\[0m\x1b\[90m│/.test(all), 'added line background to the edge');
+  // Project escape codes are text, never terminal control.
+  assert(!all.includes('\x1b[31mred'), 'no injected SGR');
+  assert(stripAnsi(all).includes('-oldred'), 'escape sequence stripped by clean()');
+  // CJK lines wrap inside the box and keep their tint; borders never move.
+  const plainRows = colored.map(stripAnsi);
+  for (const [i, row] of plainRows.entries()) {
+    assert(displayWidth(row) <= 140, `row ${i}`);
+    if (i >= 2 && i < 31) assert.match(row, /│$|╮$|╯$/, `right border on row ${i}: ${row}`);
+  }
+  assert(plainRows.some((r) => r.includes('+// 中文注释')), 'CJK diff line shown');
+  // Narrow box: a long CJK line wraps to several rows, all tinted, all inside the frame.
+  const narrow = render(s, 76, 30, true);
+  const cjk = narrow.filter((r) => stripAnsi(r).includes('中文') || /记录|方法|排查/.test(stripAnsi(r)));
+  assert(cjk.length >= 1);
+  for (const r of narrow) assert(displayWidth(stripAnsi(r)) <= 76);
+  // Without color: plain text only.
+  const mono = render(s, 140, 32, false).join('\n');
+  assert(!/\x1b/.test(mono), 'no ANSI without color');
+  assert.match(mono, /src\/api\.ts ─+│/);
+  pass('L5 rich diff: gold header + rule, cyan @@, dark red / green lines, bright word highlights, injected escapes as text, CJK in frame, no ANSI without color');
+}
+
+// L6. Every width 1..160 at several heights: within bounds, plain and colored, all four tabs.
+{
+  const { s } = await workbench(fakeGit(), 'arch');
+  await press(s, '4');
+  // A CJK project name and paths with wide characters.
+  s.data.project_name = '演示项目名称很长的中文工程';
+  for (const tab of ['changes', 'branches', 'log']) {
+    if (s.git.tab !== tab) await press(s, tab === 'branches' ? 'b' : tab === 'log' ? 'l' : 'tab');
+    for (const h of [6, 10, 11, 18, 20, 32])
+      for (let w = 1; w <= 160; w++)
+        for (const color of [false, true]) {
+          const rows = render(s, w, h, color);
+          assert.equal(rows.length, h);
+          for (const row of rows) {
+            assert(displayWidth(row) <= w, `${tab} ${w}x${h} color=${color}: ${stripAnsi(row)}`);
+            assert.doesNotMatch(stripAnsi(row), banned);
+          }
+        }
+  }
+  pass('L6 1..160 cols × 6 heights × 3 panels, plain and colored: every row within the width, CJK names never break the frames');
 }
 
 // 12. 7 banned terms: 0 in TUI sources, the built TUI and the CLI entry.

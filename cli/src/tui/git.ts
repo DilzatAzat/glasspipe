@@ -32,27 +32,39 @@ export interface GitState {
   log?: GitLog;
   errors: Partial<Record<GitTab, string>>;
   index: Record<GitTab, number>;
-  listScroll: number;
+  /** First visible row of each left panel; each panel scrolls on its own. */
+  listScroll: Record<GitTab, number>;
   preview?: GitPreview;
   /** Which side of a file's diff the user chose with `t`; reset when the selection moves. */
   side?: { path: string; staged: boolean };
   diffScroll: number;
   diffMax: number;
-  /** Filled by the renderer (screen coordinates). */
-  rows: (Rect & { index: number; check?: Rect })[];
+  /** Filled by the renderer (screen coordinates). Rows of every visible left panel. */
+  rows: (Rect & { index: number; tab: GitTab; check?: Rect })[];
   tabs: (Rect & { tab: GitTab })[];
+  /** Left panel boxes (frame and title included): a click focuses, the wheel scrolls it. */
+  panels: (Rect & { tab: GitTab })[];
+  /** The preview box on the right (or below when narrow). */
   pane?: Rect;
+  /** Selection and height each panel was last drawn with: a wheel scroll survives redraws. */
+  drawn: Partial<Record<GitTab, { sel: number; view: number }>>;
 }
 export const gitState = (): GitState => ({
   tab: 'changes',
   errors: {},
   index: { changes: 0, branches: 0, log: 0 },
-  listScroll: 0,
+  listScroll: { changes: 0, branches: 0, log: 0 },
   diffScroll: 0,
   diffMax: 0,
   rows: [],
   tabs: [],
+  panels: [],
+  drawn: {},
 });
+/** Rows a left panel lists, for selection bounds. */
+export function gitSize(g: GitState, changes: number) {
+  return { changes, branches: g.branches?.branches.length ?? 0, log: g.log?.commits.length ?? 0 };
+}
 
 export const moduleKey = (m: ModuleRef) => `${m.board_id}:${m.node_id}`;
 function unique(modules: ModuleRef[] = []) {

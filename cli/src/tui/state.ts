@@ -7,6 +7,7 @@ import {
   changeRows,
   fullyStaged,
   gitState,
+  gitSize,
   gitTabs,
   hasWorkingChange,
   moduleChanges,
@@ -542,9 +543,19 @@ export class State {
       }
       if (!p && this.view === 'git') {
         if (horizontal) return;
-        const pane = this.git.pane;
-        if (pane && contains(pane, col, row)) this.git.diffScroll = Math.max(0, Math.min(this.git.diffScroll + delta, this.git.diffMax));
-        else return this.gitMove(Math.sign(delta));
+        const g = this.git;
+        const pane = g.pane;
+        if (pane && contains(pane, col, row)) {
+          g.diffScroll = Math.max(0, Math.min(g.diffScroll + delta, g.diffMax));
+          return;
+        }
+        const panel = g.panels.find((p) => contains(p, col, row));
+        // The focused panel (or anywhere outside the boxes) moves the selection, as before.
+        if (!panel || panel.tab === g.tab) return this.gitMove(Math.sign(delta));
+        // Another panel scrolls its own list without taking focus or moving the selection.
+        const size = gitSize(g, this.gitChanges.length)[panel.tab];
+        const view = Math.max(1, panel.height - 2);
+        g.listScroll[panel.tab] = Math.max(0, Math.min(g.listScroll[panel.tab] + Math.sign(delta), Math.max(0, size - view)));
         return;
       }
       if (p?.kind === 'search' && p.hits) p.index = Math.max(0, Math.min(p.index + delta, p.hits.length - 1));
@@ -978,7 +989,8 @@ export class State {
     const g = this.git;
     g.diffScroll = 0;
     if (!this.gitApi.gitStatus) g.errors.changes = unsupported;
-    await Promise.all([this.refreshGit(), this.loadTab(g.tab)]);
+    // Every left panel is on screen at once: read status, branches and log together.
+    await Promise.all([this.refreshGit(), this.loadTab('branches'), this.loadTab('log')]);
     await this.loadPreview();
   }
   private async loadTab(tab: GitTab) {
@@ -997,7 +1009,7 @@ export class State {
         if (g.index.branches >= data.branches.length || (g.index.branches === 0 && current > 0))
           g.index.branches = Math.max(0, current);
       } else {
-        const data = await api.gitLog!.call(this.api, 25);
+        const data = await api.gitLog!.call(this.api, 30);
         g.log = data;
         g.index.log = Math.min(g.index.log, Math.max(0, data.commits.length - 1));
       }
@@ -1010,9 +1022,9 @@ export class State {
     const g = this.git;
     g.tab = tab;
     g.diffScroll = 0;
-    g.listScroll = 0;
     g.preview = undefined;
-    await this.loadTab(tab);
+    // Panels keep their own scroll and selection; only a panel never loaded is read now.
+    if (tab !== 'changes' && !(tab === 'branches' ? g.branches : g.log)) await this.loadTab(tab);
     await this.loadPreview();
   }
   private selectedChange() {
@@ -1082,7 +1094,28 @@ export class State {
     const tab = g.tabs.find((t) => contains(t, col, row));
     if (tab) return tab.tab === g.tab ? undefined : this.switchGitTab(tab.tab);
     const item = g.rows.find((r) => contains(r, col, row));
-    if (!item) return;
+    if (!item) {
+      // A panel's frame, title or empty space focuses it.
+      const panel = g.panels.find((p) => contains(p, col, row));
+      if (panel && panel.tab !== g.tab) return this.switchGitTab(panel.tab);
+      return;
+    }
+    if (item.tab !== g.tab) {
+      // Another panel: focus it and select the row in one click.
+      g.tab = item.tab;
+      g.diffScroll = 0;
+      g.preview = undefined;
+      g.index[item.tab] = item.index;
+      g.side = undefined;
+      if (item.check && contains(item.check, col, row)) {
+        const target = this.gitChanges[item.index];
+        const plan = target && this.stagePlan(target);
+        void this.loadPreview().then(() => this.changed?.());
+        if (plan) return this.runStage(plan);
+        return;
+      }
+      return this.loadPreview();
+    }
     if (item.check && contains(item.check, col, row)) {
       // Decide what to write from the row that was clicked, before anything can move the
       // selection. The preview loads alongside and never delays or retargets the write.
@@ -1325,7 +1358,8 @@ export class State {
       if (this.git.log) delete this.git.log;
       await after?.();
       if (this.view === 'git') {
-        if (this.git.tab === 'log') await this.loadTab('log');
+        // All panels stay visible: refresh branches and the log alongside the new status.
+        await Promise.all([this.loadTab('log'), after ? undefined : this.loadTab('branches')]);
         void this.loadPreview().then(() => this.changed?.());
       }
       this.notice = result.hash ? `已提交 ${result.hash.slice(0, 7)} ${result.subject ?? ''}`.trim() : success;

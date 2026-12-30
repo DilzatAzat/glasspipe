@@ -34,3 +34,71 @@ export function spread(left: string, right: string, width: number) {
   if (!r || room < 2) return pad(left, width);
   return pad(left, room - 1) + ' ' + r;
 }
+
+// ---- Segmented lines: one row of text in several tones (Git workbench, diffs) ----
+/** A run of text in one tone. Text is cleaned when the segment is built. */
+export type Seg = { text: string; tone?: string };
+/** A row of segments; `fill` paints the padding up to the full width (diff line backgrounds). */
+export type Rich = { segs: Seg[]; fill?: string; rule?: string };
+export const seg = (text: string, tone?: string): Seg => ({ text: clean(text), tone });
+export const rich = (text: string, tone?: string, fill?: string): Rich => ({ segs: [seg(text, tone)], fill });
+const graphemes = new Intl.Segmenter('zh', { granularity: 'grapheme' });
+export const clusters = (text: string) => Array.from(graphemes.segment(text), (g) => g.segment);
+export const segsWidth = (segs: Seg[]) => segs.reduce((n, s) => n + displayWidth(s.text), 0);
+export const segsText = (segs: Seg[]) => segs.map((s) => s.text).join('');
+
+/** At most `width` cells; anything cut ends with `…`. Never splits a wide character. */
+export function fitSegs(segs: Seg[], width: number): Seg[] {
+  if (width < 1) return [];
+  if (segsWidth(segs) <= width) return segs;
+  const out: Seg[] = [];
+  let used = 0;
+  for (const s of segs) {
+    let text = '';
+    for (const c of clusters(s.text)) {
+      const n = displayWidth(c);
+      if (used + n > width - 1) {
+        if (text) out.push({ text, tone: s.tone });
+        out.push({ text: '…', tone: s.tone });
+        return out;
+      }
+      text += c;
+      used += n;
+    }
+    if (text) out.push({ text, tone: s.tone });
+  }
+  return out;
+}
+
+/** Splits a row into rows of at most `width` cells, keeping each segment's tone. */
+export function wrapSegs(segs: Seg[], width: number): Seg[][] {
+  if (width < 1) return [[]];
+  const rows: Seg[][] = [[]];
+  let used = 0;
+  for (const s of segs)
+    for (const c of clusters(s.text)) {
+      let n = displayWidth(c);
+      let text = c;
+      if (n > width) {
+        text = '…';
+        n = 1;
+      }
+      if (used && used + n > width) {
+        rows.push([]);
+        used = 0;
+      }
+      const row = rows.at(-1)!;
+      const last = row.at(-1);
+      if (last && last.tone === s.tone) last.text += text;
+      else row.push({ text, tone: s.tone });
+      used += n;
+    }
+  return rows;
+}
+
+/** Exactly `width` cells: the segments, then padding in the fill tone. Plain text without color. */
+export function paintSegs(segs: Seg[], width: number, color: boolean, fill?: string) {
+  const shown = fitSegs(segs, width);
+  const rest = Math.max(0, width - segsWidth(shown));
+  return shown.map((s) => paint(s.text, s.tone, color)).join('') + paint(' '.repeat(rest), rest ? fill : undefined, color);
+}
