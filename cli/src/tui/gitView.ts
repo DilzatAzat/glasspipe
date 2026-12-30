@@ -247,13 +247,21 @@ function wrapLong(text: string, tone: string | undefined, width: number): Seg[][
       }
       continue;
     }
-    // One grapheme starting here. The segmenter sees a short window; when the window holds a
-    // single cluster that may continue past it (long ZWJ or combining sequences), widen it.
+    // One grapheme starting here. Never slice through a surrogate pair, and widen the window
+    // until at least 3 clusters (or end of string) are seen so a truncated tail cannot split
+    // a long ZWJ or combining sequence across the boundary.
     let span = 16;
-    let parts = clusters(text.slice(i, i + span));
-    while (parts.length === 1 && i + span < text.length) {
+    const windowEnd = (n: number) => {
+      let sEnd = Math.min(text.length, i + n);
+      if (sEnd < text.length && (text.charCodeAt(sEnd - 1) & 0xfc00) === 0xd800) sEnd++;
+      return sEnd;
+    };
+    let sliceEnd = windowEnd(span);
+    let parts = clusters(text.slice(i, sliceEnd));
+    while (parts.length < 3 && sliceEnd < text.length) {
       span *= 2;
-      parts = clusters(text.slice(i, i + span));
+      sliceEnd = windowEnd(span);
+      parts = clusters(text.slice(i, sliceEnd));
     }
     const g = parts[0];
     i += g.length;
@@ -268,7 +276,7 @@ function wrapLong(text: string, tone: string | undefined, width: number): Seg[][
     used += n;
     if (used === width) flush();
   }
-  if (used || !rows.length) flush();
+  if (row || !rows.length) flush();
   return rows;
 }
 /** Rich rows wrapped to `width`; a tinted line keeps its tint on every wrapped row. */

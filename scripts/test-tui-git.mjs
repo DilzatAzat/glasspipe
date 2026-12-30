@@ -2050,6 +2050,18 @@ function gate(api, name) {
   assert.equal(z.join(''), '+' + long);
   assert(z[0].startsWith('+' + family + marks), 'long clusters on one row, unsplit');
   for (const r of z) assert(displayWidth(r) <= 10);
+  // Surrogate-pair boundary at 16 UTF-16 units & 19-unit toned ZWJ family at row wrap.
+  const tailBody = 'a'.repeat(4102) + 'e' + '\u0301'.repeat(14) + '\u{1D165}';
+  const tailRows = added('q9-surrogate-tail', tailBody, 72);
+  assert.equal(tailRows.join(''), '+' + tailBody, 'trailing astral combining mark preserved');
+  assert(tailRows.at(-1).endsWith('e' + '\u0301'.repeat(14) + '\u{1D165}'), 'cluster never split across rows');
+  for (const r of tailRows) assert(displayWidth(r) <= 72);
+  const tonedFamily = '\u{1F468}\u{1F3FF}\u200D\u{1F469}\u{1F3FF}\u200D\u{1F467}\u{1F3FF}\u200D\u{1F466}\u{1F3FF}';
+  const wrapBody = 'a'.repeat(69) + tonedFamily + 'y'.repeat(4100);
+  const wrapRows = added('q9-toned-zwj', wrapBody, 72);
+  assert.equal(wrapRows.join(''), '+' + wrapBody, '19-unit toned ZWJ preserved');
+  assert(wrapRows[0].endsWith(tonedFamily) || wrapRows[1].startsWith(tonedFamily), '19-unit toned ZWJ never split across line wrap');
+  for (const r of wrapRows) assert(displayWidth(r) <= 72);
   // Still linear: cold and resize of the 120 KiB mixed line.
   const mixed = `@@ -0,0 +1 @@\n+1️⃣${'x'.repeat(120000)}é`;
   let t = performance.now();
